@@ -53,10 +53,15 @@ function validateMemlimit(section_id, value) {
 
 return view.extend({
 	load: function() {
-		return L.resolveDefault(fs.exec_direct(SCRIPT, [ 'status' ]), '');
+		return Promise.all([
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'chain' ]), ''),
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'status' ]), '')
+		]);
 	},
 
-	render: function(status) {
+	render: function(data) {
+		var chain = (data && data[0]) || '';
+		var status = (data && data[1]) || '';
 		var m, s, o;
 
 		m = new form.Map('qos-mt6000', _('GL-MT6000 QoS'),
@@ -68,6 +73,7 @@ return view.extend({
 		s.addremove = false;
 		s.tab('qdisc', _('Root qdisc'));
 		s.tab('tuning', _('cake_mq tuning'));
+		s.tab('chain', _('Download chain'));
 
 		o = s.taboption('qdisc', form.Flag, 'enabled', _('Enable'),
 			_('When off, the root qdisc is left untouched.'));
@@ -262,6 +268,19 @@ return view.extend({
 		o.datatype = 'range(0,100)';
 		o.placeholder = '100';
 		o.optional = true;
+
+		o = s.taboption('chain', form.DummyValue, '_chain', _('Download chain'),
+			_('Stages of the download path: the ifb4eth1 and its mirred (rc.local), the QDMA cap and the ' +
+			  'LAN queues (qdma-autorate). Read-only: this service does not own them.'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			var esc = function(v) {
+				return v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+			};
+
+			return '<pre style="overflow:auto">' +
+				(chain && chain.trim() ? esc(chain) : _('No chain available.')) + '</pre>';
+		};
 
 		return m.render().then(function(node) {
 			return E('div', {}, [
