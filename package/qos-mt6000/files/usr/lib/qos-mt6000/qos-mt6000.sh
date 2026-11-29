@@ -535,8 +535,9 @@ chain_check() {
 	if [ -r "$QDMA_PARAM/reg" ]; then
 		q=$(head -n 1 "$QDMA_PARAM/reg" 2> /dev/null)
 		case "$q" in
-		*mode=scheduler*) chain_line ok "qdma mode" "scheduler" ;;
-		*) chain_line ko "qdma mode" "'$q'" ;;
+		*mode=scheduler*) chain_line ok "qdma mode" "scheduler (plafond agrege)" ;;
+		*mode=queue*) chain_line ok "qdma mode" "queue (plafond par file)" ;;
+		*) chain_line ko "qdma mode" "inconnu : '$q'" ;;
 		esac
 		case "$q" in
 		*capped=1*) chain_line ok "qdma cap" "arme" ;;

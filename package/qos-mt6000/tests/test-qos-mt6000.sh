@@ -472,6 +472,18 @@ run status
 expect_out "chaine (lecture seule)" "status inclut la chaine"
 teardown
 
+setup
+echo "mode=queue capped=1 rate_mbps=2200 writes=1 corrections=0" > "$T/qdma/reg"
+run chain
+expect_out "queue (plafond par file)" "le mode queue est accepte et nomme"
+teardown
+
+setup
+echo "mode=bogus capped=1 rate_mbps=2200 writes=1 corrections=0" > "$T/qdma/reg"
+run chain
+expect_out "inconnu" "un mode inconnu est signale"
+teardown
+
 echo "[usage]"
 setup
 run bogus
