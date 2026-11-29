@@ -1198,6 +1198,86 @@
 			"description": "WNM-Sleep Mode GTK/IGTK workaround",
 			"type": "boolean"
 		},
+		"wmm_ac_bk_aifs": {
+			"description": "EDCA Background Arbitration inter-frame space",
+			"type": "number"
+		},
+		"wmm_ac_bk_cwmin": {
+			"description": "EDCA Background Minimum contention window (2^n-1)",
+			"type": "number"
+		},
+		"wmm_ac_bk_cwmax": {
+			"description": "EDCA Background Maximum contention window (2^n-1)",
+			"type": "number"
+		},
+		"wmm_ac_bk_txop_limit": {
+			"description": "EDCA Background TXOP limit in microseconds",
+			"type": "number"
+		},
+		"wmm_ac_bk_acm": {
+			"description": "EDCA Background Admission control mandatory",
+			"type": "boolean"
+		},
+		"wmm_ac_be_aifs": {
+			"description": "EDCA Best effort Arbitration inter-frame space",
+			"type": "number"
+		},
+		"wmm_ac_be_cwmin": {
+			"description": "EDCA Best effort Minimum contention window (2^n-1)",
+			"type": "number"
+		},
+		"wmm_ac_be_cwmax": {
+			"description": "EDCA Best effort Maximum contention window (2^n-1)",
+			"type": "number"
+		},
+		"wmm_ac_be_txop_limit": {
+			"description": "EDCA Best effort TXOP limit in microseconds",
+			"type": "number"
+		},
+		"wmm_ac_be_acm": {
+			"description": "EDCA Best effort Admission control mandatory",
+			"type": "boolean"
+		},
+		"wmm_ac_vi_aifs": {
+			"description": "EDCA Video Arbitration inter-frame space",
+			"type": "number"
+		},
+		"wmm_ac_vi_cwmin": {
+			"description": "EDCA Video Minimum contention window (2^n-1)",
+			"type": "number"
+		},
+		"wmm_ac_vi_cwmax": {
+			"description": "EDCA Video Maximum contention window (2^n-1)",
+			"type": "number"
+		},
+		"wmm_ac_vi_txop_limit": {
+			"description": "EDCA Video TXOP limit in microseconds",
+			"type": "number"
+		},
+		"wmm_ac_vi_acm": {
+			"description": "EDCA Video Admission control mandatory",
+			"type": "boolean"
+		},
+		"wmm_ac_vo_aifs": {
+			"description": "EDCA Voice Arbitration inter-frame space",
+			"type": "number"
+		},
+		"wmm_ac_vo_cwmin": {
+			"description": "EDCA Voice Minimum contention window (2^n-1)",
+			"type": "number"
+		},
+		"wmm_ac_vo_cwmax": {
+			"description": "EDCA Voice Maximum contention window (2^n-1)",
+			"type": "number"
+		},
+		"wmm_ac_vo_txop_limit": {
+			"description": "EDCA Voice TXOP limit in microseconds",
+			"type": "number"
+		},
+		"wmm_ac_vo_acm": {
+			"description": "EDCA Voice Admission control mandatory",
+			"type": "boolean"
+		},
 		"wpa_disable_eapol_key_retries": {
 			"description": "Workaround for key reinstallation attacks",
 			"type": "boolean",
