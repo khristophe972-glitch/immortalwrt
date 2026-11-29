@@ -27,7 +27,16 @@ X
 	cat > "$T/bin/tc" <<'X'
 #!/bin/sh
 echo "$*" >> "$QOS_T/tc.log"
-[ "$1 $2" = "qdisc show" ] && { [ -f "$QOS_T/state" ] && cat "$QOS_T/state"; exit 0; }
+if [ "$1 $2" = "qdisc show" ]; then
+	dev=$4
+	[ -n "$dev" ] && [ -f "$QOS_T/state.$dev" ] && { cat "$QOS_T/state.$dev"; exit 0; }
+	[ -f "$QOS_T/state" ] && cat "$QOS_T/state"
+	exit 0
+fi
+if [ "$1 $2" = "filter show" ]; then
+	[ -f "$QOS_T/filter.$4" ] && cat "$QOS_T/filter.$4"
+	exit 0
+fi
 if [ "$1 $2" = "qdisc replace" ]; then
 	[ -n "$TC_FAIL" ] && { echo "RTNETLINK answers: Invalid argument" >&2; exit 2; }
 	dev=$4; type=$6; shift 6
@@ -50,8 +59,20 @@ X
 	for k in sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct; do : > "$T/dbg/$k"; done
 	printf '0' > "$T/wnd"
 	printf '0' > "$T/dim"
+	# chaine : ifb + mirred (rc.local), cap QDMA + files LAN (qdma-autorate)
+	mkdir -p "$T/sys/ifb4eth1" "$T/qdma"
+	echo 0x1003 > "$T/sys/ifb4eth1/flags"
+	echo "qdisc cake 800f: root refcnt 2 bandwidth 2350Mbit diffserv4 nat nowash ingress" > "$T/state.ifb4eth1"
+	echo "qdisc clsact ffff: parent ffff:fff1" >> "$T/state.ifb4eth1"
+	echo "qdisc mq 1: root" > "$T/state.eth0"
+	echo "qdisc cake 8001: parent 1:4 bandwidth unlimited besteffort" >> "$T/state.eth0"
+	echo "filter protocol all pref 10 u32 chain 0" > "$T/filter.eth1"
+	echo "  action order 2: mirred (Egress Redirect to device ifb4eth1) stolen" >> "$T/filter.eth1"
+	echo "qdma_rl 24576 0 - Live 0x0000000000000000" > "$T/modules"
+	echo "mode=scheduler capped=1 rate_mbps=2300 writes=1 corrections=0" > "$T/qdma/reg"
 	export QOS_T="$T" QOS_TC="$T/bin/tc" QOS_UCI="$T/bin/uci" QOS_SYSNET="$T/sys" \
 		QOS_DEBUGFS="$T/dbg" QOS_WND_PARAM="$T/wnd" QOS_MTK_DIM_PARAM="$T/dim" \
+		QOS_QDMA_PARAM="$T/qdma" QOS_PROC_MODULES="$T/modules" \
 		QOS_LOCKDIR="$T/lock" \
 		QOS_LOCK_TRIES=2 PATH="$T/bin:$PATH"
 	unset TC_FAIL
@@ -385,6 +406,70 @@ set_cfg qdma_tx_dim 2
 run check
 expect_rc 1 "valeur hors 0/1 refusee"
 expect_out "qdma_tx_dim invalide" "le message nomme l option"
+teardown
+
+echo "[chaine]"
+setup
+run chain
+expect_rc 0 "chain reussit"
+expect_out "chaine complete" "chaine nominale complete"
+case "$OUT" in *"KO"*) ko "un etage signale KO sur la chaine nominale" ;; *) ok "aucun KO sur la chaine nominale" ;; esac
+teardown
+
+setup
+rm -rf "$T/sys/ifb4eth1"
+run chain
+expect_out "KO" "ifb absent est signale"
+expect_out "absent (rc.local" "le remede est nomme (rc.local)"
+teardown
+
+setup
+echo 0x1002 > "$T/sys/ifb4eth1/flags"
+run chain
+expect_out "present mais DOWN" "ifb sans IFF_UP est signale"
+teardown
+
+setup
+printf 'qdisc cake 800f: root bandwidth 2350Mbit diffserv4\n' > "$T/state.ifb4eth1"
+run chain
+expect_out "SANS ingress" "cake sans ingress est signale"
+teardown
+
+setup
+: > "$T/filter.eth1"
+run chain
+expect_out "mirred eth1" "mirred absent est signale"
+teardown
+
+setup
+: > "$T/modules"
+run chain
+expect_out "kmod qdma_rl" "module qdma_rl absent est signale"
+teardown
+
+setup
+echo "mode=scheduler capped=0 rate_mbps=0 writes=0 corrections=0" > "$T/qdma/reg"
+run chain
+expect_out "non arme" "cap non arme est signale"
+teardown
+
+setup
+echo "qdisc cake 8001: parent 1:4 bandwidth unlimited" > "$T/state.eth0"
+run chain
+expect_out "pas de mq" "eth0 sans mq est signale"
+teardown
+
+setup
+run chain
+case "$(cat "$T/tc.log")" in
+*replace*|*"qdisc add"*|*"filter add"*) ko "chain ecrit dans tc" ;;
+*) ok "chain ne fait aucune ecriture tc" ;;
+esac
+teardown
+
+setup
+run status
+expect_out "chaine (lecture seule)" "status inclut la chaine"
 teardown
 
 echo "[usage]"

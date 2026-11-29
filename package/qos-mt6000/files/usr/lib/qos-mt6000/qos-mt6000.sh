@@ -26,6 +26,11 @@ DEBUGFS=${QOS_DEBUGFS:-/sys/kernel/debug/cake_mq}
 WND_PARAM=${QOS_WND_PARAM:-/sys/module/sch_cake/parameters/wnd_clamp}
 # mtk_eth: QDMA TX interrupt moderation layout (999-2731). Global, not per qdisc.
 MTK_DIM_PARAM=${QOS_MTK_DIM_PARAM:-/sys/module/mtk_eth/parameters/qdma_tx_dim}
+# Chaine du descendant, posee par rc.local et qdma-autorate : qos-mt6000 en donne la
+# vue mais n'en est PAS le proprietaire (regle 10 : un seul ecrivain par objet).
+IFB=${QOS_IFB:-ifb4eth1}
+QDMA_PARAM=${QOS_QDMA_PARAM:-/sys/module/qdma_rl/parameters}
+PROC_MODULES=${QOS_PROC_MODULES:-/proc/modules}
 SYSNET=${QOS_SYSNET:-/sys/class/net}
 LOCKDIR=${QOS_LOCKDIR:-/tmp/qos-mt6000.lock}
 LOCK_TRIES=${QOS_LOCK_TRIES:-15}
@@ -470,6 +475,89 @@ do_check() {
 	return 0
 }
 
+# Vue LECTURE SEULE de la chaine que ce service ne possede pas : l'ifb et son mirred
+# (rc.local), le cap QDMA et les files LAN (qdma-autorate). Aucune ecriture, aucun
+# demarrage : au moment ou S26 demarre, la moitie de cette chaine n'existe pas encore.
+chain_line() {
+	if [ "$1" = ok ]; then
+		printf '  ok  %-24s %s\n' "$2" "$3"
+	else
+		printf '  KO  %-24s %s\n' "$2" "$3"
+		CHAIN_KO=$((CHAIN_KO + 1))
+	fi
+}
+
+chain_check() {
+	local st q f
+	CHAIN_KO=0
+	printf '== chaine (lecture seule) ==\n'
+	if [ -e "$SYSNET/$IFB" ]; then
+		# un ifb n'a pas de porteuse : son operstate reste "unknown". Le seul
+		# critere juste est le drapeau IFF_UP (bit 0 de flags).
+		st=$(cat "$SYSNET/$IFB/flags" 2> /dev/null)
+		case "$st" in
+		0x*|0X*) st=$((st)) ;; *) st=0 ;;
+		esac
+		if [ $((st & 1)) -eq 1 ]; then
+			chain_line ok "$IFB" "present, IFF_UP"
+		else
+			chain_line ko "$IFB" "present mais DOWN (flags $st)"
+		fi
+		q=$("$TC" qdisc show dev "$IFB" 2> /dev/null)
+		case "$q" in
+		*cake*) f=$(printf '%s\n' "$q" | grep -c ingress)
+			[ "$f" -ge 1 ] && chain_line ok "$IFB qdisc" "cake, mode ingress" ||
+				chain_line ko "$IFB qdisc" "cake SANS ingress (le clamp ne marc ! pas)"
+			;;
+		*) chain_line ko "$IFB qdisc" "pas de cake" ;;
+		esac
+		case "$q" in
+		*clsact*) chain_line ok "$IFB clsact" "present" ;;
+		*) chain_line ko "$IFB clsact" "absent" ;;
+		esac
+	else
+		chain_line ko "$IFB" "absent (rc.local l.57-60)"
+	fi
+	if "$TC" filter show dev "$DEV" ingress 2> /dev/null | grep -q "mirred.*$IFB"; then
+		chain_line ok "mirred $DEV" "redirect vers $IFB"
+	else
+		chain_line ko "mirred $DEV" "absent (rc.local l.144)"
+	fi
+	if [ -r "$PROC_MODULES" ]; then
+		if grep -q "^qdma_rl " "$PROC_MODULES"; then
+			chain_line ok "kmod qdma_rl" "charge"
+		else
+			chain_line ko "kmod qdma_rl" "absent (apk add kmod-qdma-rl)"
+		fi
+	else
+		chain_line ko "kmod qdma_rl" "$PROC_MODULES illisible"
+	fi
+	if [ -r "$QDMA_PARAM/reg" ]; then
+		q=$(head -n 1 "$QDMA_PARAM/reg" 2> /dev/null)
+		case "$q" in
+		*mode=scheduler*) chain_line ok "qdma mode" "scheduler" ;;
+		*) chain_line ko "qdma mode" "'$q'" ;;
+		esac
+		case "$q" in
+		*capped=1*) chain_line ok "qdma cap" "arme" ;;
+		*) chain_line ko "qdma cap" "non arme" ;;
+		esac
+	else
+		chain_line ko "qdma parametres" "$QDMA_PARAM absent"
+	fi
+	q=$("$TC" qdisc show dev eth0 2> /dev/null)
+	case "$q" in
+	*mq*) chain_line ok "eth0" "mq present" ;;
+	*) chain_line ko "eth0" "pas de mq (qdma-autorate)" ;;
+	esac
+	f=$(printf '%s\n' "$q" | grep -c cake)
+	[ "$f" -ge 1 ] && chain_line ok "eth0 cake" "$f file(s)" ||
+		chain_line ko "eth0 cake" "aucune (qdma-autorate)"
+	[ "$CHAIN_KO" -eq 0 ] && echo "  -> chaine complete" ||
+		echo "  -> $CHAIN_KO etage(s) en defaut"
+	return 0
+}
+
 do_status() {
 	local k
 	load_config
@@ -494,11 +582,12 @@ do_status() {
 			echo "$k=$(cat "$DEBUGFS/$k")"
 		fi
 	done
+	chain_check
 	return 0
 }
 
 usage() {
-	echo "usage : $0 start | stop | check | status" >&2
+	echo "usage : $0 start | stop | check | status | chain" >&2
 }
 
 case "$1" in
@@ -517,6 +606,11 @@ check)
 status)
 	do_status
 	exit $?
+	;;
+chain)
+	load_config
+	chain_check
+	exit 0
 	;;
 *)
 	usage
