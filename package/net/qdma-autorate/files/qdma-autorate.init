@@ -39,6 +39,7 @@ load_cfg() {
 	config_get LAN main lan_dev eth0
 	config_get QUEUES main queues 3,4,5,6,8
 	config_get WD main watchdog_ms 2000
+	config_get QMODE main mode scheduler
 	config_get ARGS main args ""
 	config_get TARGET main target wired
 	config_get WPHY main wifi_phy phy1
@@ -128,7 +129,14 @@ start_service() {
 			log notice "kmod-qdma-rl not installed: idle (apk add kmod-qdma-rl to arm)"
 			return 0
 		fi
-		insmod qdma_rl mode=scheduler queues="$QUEUES" watchdog_ms="$WD" || {
+		case "$QMODE" in
+		queue | scheduler) ;;
+		*)
+			log err "mode invalide : '$QMODE' (queue ou scheduler)"
+			return 1
+			;;
+		esac
+		insmod qdma_rl mode="$QMODE" queues="$QUEUES" watchdog_ms="$WD" || {
 			log err "insmod qdma_rl failed"
 			return 1
 		}
