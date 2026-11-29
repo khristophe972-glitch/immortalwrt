@@ -188,6 +188,14 @@ function iface_setup(config) {
 		'spp_amsdu', 'multicast_to_unicast', 'preamble', 'proxy_arp', 'per_sta_vif', 'mbo',
 		'bss_transition', 'wnm_sleep_mode', 'wnm_sleep_mode_no_keys', 'qos_map_set', 'max_listen_int',
 		'dtim_period', 'wmm_enabled', 'start_disabled', 'na_mcast_to_ucast', 'no_probe_resp_if_max_sta',
+		/* EDCA (WMM) parameters under hostapd's own names. They travel
+		 * hostapd -> nl80211 set_txq_params -> mt7915_conf_tx -> BSS_CHANGED_QOS
+		 * -> mt7915_mcu_set_tx, so the firmware gets them. Unset keys emit
+		 * nothing (append() skips null) and keep hostapd's defaults. */
+		'wmm_ac_bk_aifs', 'wmm_ac_bk_cwmin', 'wmm_ac_bk_cwmax', 'wmm_ac_bk_txop_limit', 'wmm_ac_bk_acm',
+		'wmm_ac_be_aifs', 'wmm_ac_be_cwmin', 'wmm_ac_be_cwmax', 'wmm_ac_be_txop_limit', 'wmm_ac_be_acm',
+		'wmm_ac_vi_aifs', 'wmm_ac_vi_cwmin', 'wmm_ac_vi_cwmax', 'wmm_ac_vi_txop_limit', 'wmm_ac_vi_acm',
+		'wmm_ac_vo_aifs', 'wmm_ac_vo_cwmin', 'wmm_ac_vo_cwmax', 'wmm_ac_vo_txop_limit', 'wmm_ac_vo_acm',
 	]);
 }
 
