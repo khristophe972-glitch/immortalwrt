@@ -346,16 +346,29 @@ return view.extend({
 			_('Logical interface whose ifup restarts the service.'));
 		o.datatype = 'string';
 
-		o = s2.option(form.Value, 'wifi_phy', _('Wi-Fi phy'), _('Phy whose AQL limits the loop drives.'));
+		o = s2.option(form.Value, 'wifi_phy', _('Wi-Fi phy'),
+			_('Radio whose per-station queue depth the loop reads and whose AQL limits it writes, ' +
+			  'by mac80211 name: phy0 is the 2.4 GHz radio, phy1 the 5 GHz one here. Only one radio ' +
+			  'is driven at a time, and the name is used as given: a wrong one makes every write ' +
+			  'fail silently and the loop runs idle. The names are the directories under ' +
+			  '/sys/kernel/debug/ieee80211/.'));
 		o.datatype = 'string';
 		o.placeholder = 'phy1';
 
 		o = s2.option(form.Value, 'wifi_target_us', _('Wi-Fi queue target (us)'),
-			_('Airtime queued per station above which the loop lowers the AQL limit.'));
+			_('Airtime, in microseconds, queued for a station above which the loop lowers the AQL ' +
+			  'limits; under half of it, it raises them again. Measured per station in .../stations/' +
+			  '<mac>/aql, so it is a real queue depth, not an estimate.'));
 		o.datatype = 'range(100,60000)';
 		o.placeholder = '2000';
 
-		o = s2.option(form.Value, 'wifi_tick', _('Wi-Fi tick (s)'));
+		o = s2.option(form.Value, 'wifi_tick', _('Wi-Fi tick (s)'),
+			_('Seconds between two corrections: each tick reads the queue depth per station, compares ' +
+			  'it with the target below and moves the AQL limits by 10 % (down when above the target, ' +
+			  'up when below half of it, hold in between). A shorter tick reacts faster but re-reads ' +
+			  'debugfs more often; a longer one lets a latency rise last several seconds. All it sets ' +
+			  'is the rate: the step is fixed and the bounds come from the aql_txq_limit rc.local ' +
+			  'poses. logread -e qdma-autorate shows depth=…us limits=…/… action=inc|dec|hold.'));
 		o.datatype = 'range(1,60)';
 		o.placeholder = '1';
 
