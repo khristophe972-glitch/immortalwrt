@@ -76,6 +76,7 @@ static bool saved, capped;
 static int rate_mbps;
 static int watchdog_ms = 2000;
 static char mode_str[16] = "queue";
+static unsigned int weight;		/* 0 = keep the driver's QTX_SCH weight */
 static unsigned long watchdog_trips, writes, corrections;
 static u32 last_w0;	/* last value written to tx_sch_rate word 0 */
 static struct delayed_work wd_work;
@@ -183,6 +184,19 @@ static void assert_reg(u32 ofs, u32 val, u32 *last)
 	*last = val;
 }
 
+/* The WFQ weight of the queues we touch, when the knob is set. MAX_RATE_WEIGHT is
+ * bits 15:12 of QTX_SCH; with WFQ on (MTK_QDMA_TX_SCH_MAX_WFQ, set by the driver)
+ * the queues of one scheduler share it in proportion to their weights. The driver
+ * sets 1 for a slow port and 10 for a gigabit one; 0 here leaves that untouched.
+ */
+static u32 qdma_with_weight(u32 val)
+{
+	if (!weight)
+		return val;
+
+	return (val & ~MAX_RATE_WEIGHT) | FIELD_PREP(MAX_RATE_WEIGHT, weight);
+}
+
 /* RTNL held. LAN queues -> scheduler 1, scheduler 1 rate = mbps; scheduler 0 half and word 1 untouched. */
 static int apply_sched(int mbps)
 {
@@ -193,7 +207,9 @@ static int apply_sched(int mbps)
 		return -EINVAL;
 	encode(mbps, &man, &exp);
 	for (i = 0; i < nq; i++)
-		assert_reg(sch_ofs(qlist[i]), qdma_set_sel(orig_sch[i], LAN_SCHED), &last_sch[i]);
+		assert_reg(sch_ofs(qlist[i]),
+			    qdma_with_weight(qdma_set_sel(orig_sch[i], LAN_SCHED)),
+			    &last_sch[i]);
 	half = qdma_sched_half(orig_tx_sch_rate[0] >> 16, man, exp);
 	w0 = qdma_sched_word(rd(QDMA_TX_SCH_RATE), LAN_SCHED, half);
 	assert_reg(QDMA_TX_SCH_RATE, w0, &last_w0);
@@ -226,9 +242,10 @@ static int apply_rate(int mbps)
 	encode(mbps, &man, &exp);
 	for (i = 0; i < nq; i++) {
 		val = orig_sch[i] & ~MAX_RATE_FIELDS;	/* keeps TX_SEL_V2, min rate, weight */
-		if (!FIELD_GET(MAX_RATE_WEIGHT, val))
+		if (!weight && !FIELD_GET(MAX_RATE_WEIGHT, val))
 			val |= FIELD_PREP(MAX_RATE_WEIGHT, 10); /* driver uses 10 for its 1G setting */
 		val |= MAX_RATE_EN | FIELD_PREP(MAX_RATE_MAN, man) | FIELD_PREP(MAX_RATE_EXP, exp);
+		val = qdma_with_weight(val);
 		assert_reg(sch_ofs(qlist[i]), val, &last_sch[i]);	/* re-asserted on every write */
 	}
 	if (!capped)
@@ -426,6 +443,27 @@ static const struct kernel_param_ops allq_ops = { .get = allq_get };
 module_param_cb(queues, &queues_ops, NULL, 0644);
 MODULE_PARM_DESC(queues, "comma list of QDMA TX queues to cap (default 3,4,5,6,8 = LAN ports; 1 refused)");
 module_param_cb(mode, &mode_ops, NULL, 0644);
+
+static int weight_set(const char *s, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int err;
+
+	err = kstrtouint(s, 0, &v);
+	if (err)
+		return err;
+	if (v > 15)		/* MAX_RATE_WEIGHT is a 4-bit field */
+		return -EINVAL;
+	weight = v;
+	return 0;
+}
+
+static const struct kernel_param_ops weight_ops = {
+	.set = weight_set,
+	.get = param_get_uint,
+};
+module_param_cb(weight, &weight_ops, &weight, 0644);
+MODULE_PARM_DESC(weight, "WFQ weight for the listed queues, 0..15 (0 = keep the driver's value)");
 MODULE_PARM_DESC(mode, "queue (per-queue max rate) | scheduler (LAN queues -> scheduler 1, scheduler 1 rate-limited)");
 module_param_cb(rate_mbps, &rate_ops, &rate_mbps, 0644);
 MODULE_PARM_DESC(rate_mbps, "max rate in Mbit/s for every listed queue, 0 = restore all saved registers");
