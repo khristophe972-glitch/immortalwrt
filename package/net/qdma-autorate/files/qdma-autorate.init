@@ -40,6 +40,7 @@ load_cfg() {
 	config_get QUEUES main queues 3,4,5,6,8
 	config_get WD main watchdog_ms 2000
 	config_get QMODE main mode scheduler
+	config_get QWEIGHT main weight ""
 	config_get ARGS main args ""
 	config_get TARGET main target wired
 	config_get WPHY main wifi_phy phy1
@@ -136,7 +137,21 @@ start_service() {
 			return 1
 			;;
 		esac
-		insmod qdma_rl mode="$QMODE" queues="$QUEUES" watchdog_ms="$WD" || {
+		case "$QWEIGHT" in
+		"") ;;
+		*[!0-9]*)
+			log err "weight invalide : '$QWEIGHT' (0..15)"
+			return 1
+			;;
+		*)
+			[ "$QWEIGHT" -le 15 ] || {
+				log err "weight invalide : '$QWEIGHT' (0..15)"
+				return 1
+			}
+			;;
+		esac
+		insmod qdma_rl mode="$QMODE" queues="$QUEUES" watchdog_ms="$WD" \
+			${QWEIGHT:+weight="$QWEIGHT"} || {
 			log err "insmod qdma_rl failed"
 			return 1
 		}
