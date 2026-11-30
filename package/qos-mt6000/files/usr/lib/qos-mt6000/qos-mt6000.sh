@@ -453,7 +453,7 @@ do_check() {
 	echo "tc qdisc replace dev $DEV root $(tc_kind "$QDISC") $ARGS"
 	[ -e "$WND_PARAM" ] && echo "printf '$([ "$QDISC" = cake-wnd ] && echo 1 || echo 0)' > $WND_PARAM"
 	[ -e "$MTK_DIM_PARAM" ] && echo "printf '$QDMA_DIM' > $MTK_DIM_PARAM"
-	if [ "$(tc_kind "$QDISC")" = cake_mq ]; then
+	if [ "$(tc_kind "$QDISC")" = cake_mq ] && [ -z "$SKIP_KNOBS" ]; then
 		for k in $KNOBS; do
 			v=$(cfg "$k")
 			[ -z "$v" ] || echo "printf '$v' > $DEBUGFS/$k"
@@ -563,7 +563,8 @@ do_status() {
 	local k
 	load_config
 	echo "== configuration =="
-	do_check
+	SKIP_KNOBS=1 do_check
+	SKIP_KNOBS=
 	echo "== qdisc reel sur $DEV =="
 	current_qdisc
 	echo "== clamp (sch_cake) =="
@@ -579,8 +580,13 @@ do_status() {
 	fi
 	echo "== reglages debugfs =="
 	for k in $KNOBS; do
-		if [ -r "$DEBUGFS/$k" ]; then
-			echo "$k=$(cat "$DEBUGFS/$k")"
+		[ -r "$DEBUGFS/$k" ] || continue
+		v=$(cat "$DEBUGFS/$k")
+		want=$(cfg "$k")
+		if [ -n "$want" ] && [ "$want" != "$v" ]; then
+			echo "$k=$v  (!) la config demande $want"
+		else
+			echo "$k=$v"
 		fi
 	done
 	chain_check

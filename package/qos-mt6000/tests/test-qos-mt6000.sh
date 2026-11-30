@@ -484,6 +484,40 @@ run chain
 expect_out "inconnu" "un mode inconnu est signale"
 teardown
 
+echo "[status : fusion des knobs]"
+setup
+set_cfg enabled 1
+set_cfg bandwidth 850Mbit
+set_cfg rebalance 2
+printf '0' > "$T/dbg/rebalance"
+run status
+expect_out "rebalance=0  (!) la config demande 2" "un ecart config/debugfs est signale"
+teardown
+
+setup
+set_cfg enabled 1
+set_cfg bandwidth 850Mbit
+set_cfg rebalance 2
+printf '2' > "$T/dbg/rebalance"
+run status
+case "$OUT" in
+*"(!)"*) ko "ecart signale alors que les valeurs concordent" ;;
+*) ok "aucun ecart signale quand tout concorde" ;;
+esac
+teardown
+
+setup
+set_cfg enabled 1
+set_cfg bandwidth 850Mbit
+set_cfg rebalance 2
+printf '2' > "$T/dbg/rebalance"
+run status
+case "$OUT" in
+*"printf '2' > "*"rebalance"*) ko "status liste encore les printf des knobs" ;;
+*) ok "status ne liste plus les printf des knobs" ;;
+esac
+teardown
+
 echo "[usage]"
 setup
 run bogus
