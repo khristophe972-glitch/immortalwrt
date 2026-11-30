@@ -290,9 +290,93 @@ return view.extend({
 				(chain && chain.trim() ? esc(chain) : _('No chain available.')) + '</pre>';
 		};
 
-		return m.render().then(function(node) {
+		var m2 = new form.Map('qdma-autorate', _('QDMA offload (qdma-autorate)'),
+			_('Hardware cap of the LAN queues (kmod-qdma-rl) and the Wi-Fi AQL loop. Every value is ' +
+			  'checked again by the service before it reaches the hardware.'));
+		var s2 = m2.section(form.NamedSection, 'main', 'qdma-autorate');
+		s2.addremove = false;
+
+		o = s2.option(form.Flag, 'enabled', _('Enabled'),
+			_('Run at boot. The service itself must be enabled too (it is, unless you disabled it).'));
+		o.default = '1';
+		o.rmempty = true;
+
+		o = s2.option(form.ListValue, 'target', _('Direction'),
+			_('wired drives the QDMA cap, wifi the AQL limiter, both run on their own hardware path.'));
+		o.value('wired', _('Wired only'));
+		o.value('wifi', _('Wi-Fi only'));
+		o.value('wired wifi', _('Wired and Wi-Fi'));
+
+		o = s2.option(form.ListValue, 'mode', _('QDMA mode'),
+			_('What the rate means: per queue, or shared by the queues of one scheduler.'));
+		o.value('queue', _('queue: each queue gets its own cap (the aggregate is N times it)'));
+		o.value('scheduler', _('scheduler: the queues share one cap (the aggregate is the rate)'));
+
+		o = s2.option(form.Value, 'queues', _('LAN queues'),
+			_('QDMA TX queues of the LAN ports, comma separated (DSA p0-p3, p5 = 3,4,5,6,8).'));
+		o.datatype = 'string';
+		o.placeholder = '3,4,5,6,8';
+		o.validate = function(section_id, value) {
+			if (value == null || value === '')
+				return _('Required');
+			return /^[0-9]+(,[0-9]+)*$/.test(value) ? true
+				: _('Use a comma separated list such as 3,4,5,6,8.');
+		};
+		o.rmempty = false;
+
+		o = s2.option(form.Value, 'weight', _('WFQ weight'),
+			_('Weight of the listed queues, 0 to 15, shared by the queues of one scheduler when ' +
+			  'they contend. It arbitrates between queues, never between flows. Leave empty to ' +
+			  'keep the driver value (1 for a slow port, 10 for a gigabit one).'));
+		o.datatype = 'range(0,15)';
+		o.optional = true;
+		o.placeholder = _('empty: driver value');
+
+		o = s2.option(form.Value, 'watchdog_ms', _('Watchdog (ms)'),
+			_('The module restores the original registers when the controller stops writing for ' +
+			  'this long. A rate set once by hand is reverted after it.'));
+		o.datatype = 'range(1,60000)';
+		o.placeholder = '2000';
+
+		o = s2.option(form.Value, 'lan_dev', _('LAN device'),
+			_('Device carrying the LAN behind the switch (eth0).'));
+		o.datatype = 'string';
+
+		o = s2.option(form.Value, 'wan', _('WAN interface'),
+			_('Logical interface whose ifup restarts the service.'));
+		o.datatype = 'string';
+
+		o = s2.option(form.Value, 'wifi_phy', _('Wi-Fi phy'), _('Phy whose AQL limits the loop drives.'));
+		o.datatype = 'string';
+		o.placeholder = 'phy1';
+
+		o = s2.option(form.Value, 'wifi_target_us', _('Wi-Fi queue target (us)'),
+			_('Airtime queued per station above which the loop lowers the AQL limit.'));
+		o.datatype = 'range(100,60000)';
+		o.placeholder = '2000';
+
+		o = s2.option(form.Value, 'wifi_tick', _('Wi-Fi tick (s)'));
+		o.datatype = 'range(1,60)';
+		o.placeholder = '1';
+
+		o = s2.option(form.TextValue, 'args', _('Controller flags'),
+			_('Passed to the controller as-is; they set its start, floor and ceiling rates.'));
+		o.optional = true;
+		o.rows = 3;
+		o.monospace = true;
+
+		o = s2.option(form.DummyValue, 'sqm_download_orig', _('SQM download rate before the service'),
+			_('Recorded by the init script, restored when the service stops.'));
+		o.optional = true;
+
+		o = s2.option(form.DummyValue, 'sqm_section', _('SQM section'),
+			_('Recorded by the init script alongside the rate.'));
+		o.optional = true;
+
+		return Promise.all([ m.render(), m2.render() ]).then(function(nodes) {
 			return E('div', {}, [
-				node,
+				nodes[0],
+				nodes[1],
 				E('h3', {}, _('Status')),
 				E('pre', { 'style': 'overflow:auto' }, (status && status.trim()) || _('No status available.'))
 			]);
