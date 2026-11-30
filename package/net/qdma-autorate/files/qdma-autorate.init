@@ -150,11 +150,26 @@ start_service() {
 			}
 			;;
 		esac
-		insmod qdma_rl mode="$QMODE" queues="$QUEUES" watchdog_ms="$WD" \
-			${QWEIGHT:+weight="$QWEIGHT"} || {
+		# A kmod-qdma-rl older than the weight knob refuses the parameter, and
+		# insmod fails as a whole: the cap would stay unarmed, silently (the
+		# 24/11 failure mode). modinfo cannot tell -- it lists only the plain
+		# module_param, not the module_param_cb ones this module uses -- so the
+		# option is attempted and the load retried without it when refused.
+		APPLIED=
+		if [ -n "$QWEIGHT" ]; then
+			if insmod qdma_rl mode="$QMODE" queues="$QUEUES" watchdog_ms="$WD" \
+					weight="$QWEIGHT"; then
+				APPLIED=1
+			else
+				log notice "qdma_rl refused weight=$QWEIGHT: loading without it"
+				QWEIGHT=
+			fi
+		fi
+		if [ -z "$APPLIED" ] &&
+		   ! insmod qdma_rl mode="$QMODE" queues="$QUEUES" watchdog_ms="$WD"; then
 			log err "insmod qdma_rl failed"
 			return 1
-		}
+		fi
 	fi
 	lan_qdiscs || {
 		log err "LAN qdisc setup on $LAN failed"
