@@ -44,3 +44,6 @@ config global 'global'
 	option v1_headroom_shift '2'
 	option v1_sat_shift '3'
 	option v2_spare_pct '100'
+	# 0 = part egale entre instances saturees (defaut amont), 1 = pondere
+	# par les flux bulk de chaque instance. Sans effet si rebalance = 0.
+	option flow_weight '0'

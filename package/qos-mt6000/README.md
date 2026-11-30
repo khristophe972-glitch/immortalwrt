@@ -38,6 +38,9 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   `active_hold`, `tin_share`, `tin_hold`, `tin_cap`, `rebalance`, `ewma_shift`,
   `v1_headroom_shift`, `v1_sat_shift`, `v2_spare_pct`) sont ecrits avec `printf` apres le
   qdisc. Une option absente ou vide n'est pas ecrite.
+* `flow_weight` : `0` (defaut) partage egal entre instances saturees ; `1` pondere par le nombre
+  de flux bulk de chacune (compteur `bulk_flow_count` de cake). Sans effet si `rebalance = 0`.
+  Corrige l'ecart par flux quand deux flux partagent une instance et un seul en occupe une autre.
 * `rebalance` : `0` partage egal amont (defaut du paquet), `1` v1 (une instance non saturee
   reserve sa marge disponible), `2` v2 (une instance saturee ne descend jamais sous la part
   egale). Hors `0`, le partage est recalcule a chaque synchronisation.

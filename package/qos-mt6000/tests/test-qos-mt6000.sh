@@ -56,7 +56,7 @@ exit 1
 X
 	printf '#!/bin/sh\nexit 0\n' > "$T/bin/logger"
 	chmod +x "$T/bin/uci" "$T/bin/tc" "$T/bin/logger"
-	for k in sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct; do : > "$T/dbg/$k"; done
+	for k in sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct flow_weight; do : > "$T/dbg/$k"; done
 	printf '0' > "$T/wnd"
 	printf '0' > "$T/dim"
 	# chaine : ifb + mirred (rc.local), cap QDMA + files LAN (qdma-autorate)

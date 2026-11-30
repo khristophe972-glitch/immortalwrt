@@ -269,6 +269,14 @@ return view.extend({
 		o.placeholder = '100';
 		o.optional = true;
 
+		o = s.taboption('tuning', form.ListValue, 'flow_weight', _('Flow-weighted share'),
+			_('Among the saturated instances, split the rate by the bulk flows each one carries ' +
+			  'instead of equally. Only applies when demand rebalance is on.'));
+		o.value('0', _('Off: equal share'));
+		o.value('1', _('On: weighted by bulk flows'));
+		o.default = '0';
+		o.optional = true;
+
 		o = s.taboption('chain', form.DummyValue, '_chain', _('Download chain'),
 			_('Stages of the download path: the ifb4eth1 and its mirred (rc.local), the QDMA cap and the ' +
 			  'LAN queues (qdma-autorate). Read-only: this service does not own them.'));
