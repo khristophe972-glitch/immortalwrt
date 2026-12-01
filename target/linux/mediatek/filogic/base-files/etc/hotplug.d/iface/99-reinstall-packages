@@ -34,21 +34,28 @@ while read -r pkg; do
 	[ -z "$pkg" ] && continue
 	# Liste de noms nus (apk info) — déjà installé ?
 	apk info -e "$pkg" >/dev/null 2>&1 && continue
-	# apk add avec retry 3x / sleep 10s
+	# apk add avec retry 3x / sleep 10s. A bare name cannot select a package
+	# that lives in a tagged feed -- @tiers and @upstream are masked, and only
+	# the tag selects them (luci-app-fwlive failed that way on r43112) -- so
+	# each attempt tries the bare name, then @tiers, then @upstream.
 	i=0
-	while [ "$i" -lt 3 ]; do
+	ok=0
+	while [ "$i" -lt 3 ] && [ "$ok" -eq 0 ]; do
 		i=$((i+1))
-		if apk add "$pkg"; then
-			logger -t 99-reinstall-packages "installé: $pkg (tentative $i)"
-			n=$((n+1))
-			break
-		fi
-		[ "$i" -lt 3 ] && {
+		for spec in "$pkg" "$pkg@tiers" "$pkg@upstream"; do
+			if apk add "$spec"; then
+				logger -t 99-reinstall-packages "installé: $pkg (tentative $i)"
+				n=$((n+1))
+				ok=1
+				break
+			fi
+		done
+		[ "$ok" -eq 0 ] && [ "$i" -lt 3 ] && {
 			logger -t 99-reinstall-packages "échec $pkg (tentative $i/3), nouvel essai dans 10s"
 			sleep 10
 		}
 	done
-	[ "$i" -eq 3 ] && logger -t 99-reinstall-packages "ÉCHEC APRÈS 3 TENTATIVES: $pkg"
+	[ "$ok" -eq 0 ] && logger -t 99-reinstall-packages "ÉCHEC APRÈS 3 TENTATIVES: $pkg"
 done < "$LIST"
 
 # Réactiver les services custom : apk add ne crée PAS les symlinks rc.d
