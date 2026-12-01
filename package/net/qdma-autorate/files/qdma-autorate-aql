@@ -26,6 +26,12 @@ case "$MODE" in
 	PHY=${1:-phy1}
 	TGT=${2:-5000}
 	TICK=${3:-1}
+	# Per-AC percentage of the loop's limits, in the kernel's AC order VO,VI,BE,BK
+	# (ieee80211_ac_numbers: VO=0). The loop
+	# still decides on the base values; this only shapes what is written, so a
+	# class can be kept short (less queued ahead of it, lower latency) while
+	# another keeps room for bursts. 100 for every class changes nothing.
+	SCALE=${4:-100,100,100,100}
 	;;
 esac
 
@@ -39,11 +45,37 @@ HI_MIN=1500
 
 log() { logger -t qdma-autorate -p "daemon.$1" "$2"; }
 
+scale_for() {
+	local s
+
+	s=$(printf "%s\n" "$SCALE" | cut -d, -f$(( $1 + 1 )) 2>/dev/null)
+	case "$s" in
+	'' | *[!0-9]*) s=100 ;;
+	esac
+	[ "$s" -gt 400 ] && s=400
+	printf "%s\n" "$s"
+}
+
+# The loop's limits scaled per class. One line per write: the node rejects
+# several at once. It also returns EINVAL after storing the value, so the rc
+# is meaningless.
 set_limits() {
+	local ac lo hi s
+	for ac in 0 1 2 3; do
+		s=$(scale_for "$ac")
+		lo=$(( $1 * s / 100 ))
+		hi=$(( $2 * s / 100 ))
+		[ "$lo" -lt "$LO_MIN" ] && lo=$LO_MIN
+		[ "$hi" -lt "$HI_MIN" ] && hi=$HI_MIN
+		printf "%s %s %s\n" "$ac" "$lo" "$hi" > "$LIM" 2>/dev/null
+	done
+}
+
+# Restore writes the recorded ceilings as they were read: scaling them back
+# would leave the node at something other than what rc.local poses.
+set_limits_exact() {
 	local ac
 	for ac in 0 1 2 3; do
-		# One line per write: the node rejects several at once. It also
-		# returns EINVAL after storing the value, so the rc is meaningless.
 		printf "%s %s %s\n" "$ac" "$1" "$2" > "$LIM" 2>/dev/null
 	done
 }
@@ -52,7 +84,7 @@ restore() {
 	local lo hi
 	read lo hi < "$CEIL_FILE" 2>/dev/null
 	[ -n "$lo" ] && [ -n "$hi" ] || return 0
-	set_limits "$lo" "$hi"
+	set_limits_exact "$lo" "$hi"
 	log notice "limits restored to $lo/$hi ($1)"
 }
 
