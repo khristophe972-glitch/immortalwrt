@@ -126,6 +126,10 @@ jobs:
           # qos-mt6000 + page LuCI : paquets du fork (package/), hors feed
           echo "CONFIG_PACKAGE_qos-mt6000=y" >> .config
           echo "CONFIG_PACKAGE_luci-app-qos-mt6000=y" >> .config
+          # ifb-local-bypass : filtre eBPF du fork (package/) qui laisse sortir de la
+          # chaine ingress d'eth1 le trafic termine sur un socket du routeur, avant le
+          # mirred vers ifb4eth1 ; hors DEFAULT_PACKAGES ⇒ jamais construit sans cette ligne
+          echo "CONFIG_PACKAGE_ifb-local-bypass=y" >> .config
           echo "CONFIG_PACKAGE_kmod-ifb=y" >> .config
           echo "CONFIG_PACKAGE_kmod-netem=y" >> .config
           echo "CONFIG_PACKAGE_kmod-veth=y" >> .config
@@ -181,6 +185,7 @@ jobs:
           echo "CONFIG_PACKAGE_bridger=y" >> .config
           echo "CONFIG_PACKAGE_qos-mt6000=y" >> .config
           echo "CONFIG_PACKAGE_luci-app-qos-mt6000=y" >> .config
+          echo "CONFIG_PACKAGE_ifb-local-bypass=y" >> .config
           echo "CONFIG_PACKAGE_irqbalance=y" >> .config
           echo "CONFIG_PACKAGE_luci-app-irqbalance=y" >> .config
           # qdma-autorate : DANS L'IMAGE (=y), choix de Christophe du 23/11 — le paquet
@@ -205,6 +210,8 @@ jobs:
           # Preuve que kconfig a garde qos-mt6000 et sa page LuCI (commit inerte)
           grep -q '^CONFIG_PACKAGE_qos-mt6000=y$' .config || { echo "ERREUR: CONFIG_PACKAGE_qos-mt6000 non pose ; .config porte :"; grep -n "qos-mt6000" .config; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-qos-mt6000=y$' .config || { echo "ERREUR: CONFIG_PACKAGE_luci-app-qos-mt6000 non pose ; .config porte :"; grep -n "qos-mt6000" .config; exit 1; }
+          # Preuve que kconfig a garde ifb-local-bypass (sinon le filtre BPF est absent de l'image)
+          grep -q '^CONFIG_PACKAGE_ifb-local-bypass=y$' .config || { echo "ERREUR: CONFIG_PACKAGE_ifb-local-bypass non pose ; .config porte :"; grep -n "ifb-local-bypass\|BPF_TOOLCHAIN" .config; exit 1; }
           # Preuve que kconfig a garde irqbalance + sa page LuCI : sinon page ABSENTE de l'image (commit inerte)
           grep -q '^CONFIG_PACKAGE_irqbalance=y$' .config || { echo "ERREUR: CONFIG_PACKAGE_irqbalance non pose ; .config porte :"; grep -n "irqbalance" .config; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-irqbalance=y$' .config || { echo "ERREUR: CONFIG_PACKAGE_luci-app-irqbalance non pose ; .config porte :"; grep -n "irqbalance" .config; exit 1; }
