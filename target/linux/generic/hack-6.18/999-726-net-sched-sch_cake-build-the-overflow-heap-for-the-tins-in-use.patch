@@ -1,0 +1,165 @@
+net/sched: sch_cake: build the overflow heap only for the tins in use
+
+cake_drop() builds the max-heap of queue backlogs at the first drop: it
+walks CAKE_MAX_TINS * CAKE_QUEUES entries, 8192, whatever the number of
+tins the qdisc has. Eight tins are the most cake offers, and besteffort --
+the default, and what a single-line SQM uses -- has one, so 7168 of the
+8192 entries carry a queue nothing can ever be queued in.
+
+Build only tin_cnt * CAKE_QUEUES entries, and bound the two sifting loops
+(cake_heapify(), cake_heapify_up()) by that count instead of the constant.
+If a drop then finds the heap disagrees with the counts -- the case the old
+code answered by rebuilding everything next time -- rebuild the whole array
+once and retry before giving up, so nothing is lost by having built less.
+
+Also fix cake_heapify(): after a swap, the children of the moved-down entry
+must be compared with that entry's backlog, not with the one that went up in
+its place; the loop continued with the latter (mb = ib now).
+
+Taken from OddBlueDog/openwrt, milkflint-25.12,
+760-01-net-sched-sch_cake-MilkFlint-changes.patch, reduced to the heap
+change (his version tracks the count in the struct and shares the rest of
+its series' layout changes). One addition of ours: a reconfigure changes
+the set of tins, so it resets overflow_timeout and lets the next drop
+rebuild.
+
+Observable fact, named before committing: the drop path builds tin_cnt *
+CAKE_QUEUES entries instead of CAKE_MAX_TINS * CAKE_QUEUES -- 1024 against
+8192 for besteffort, 4096 against 8192 for diffserv4 -- and sifts half that
+many; a fact of the code, the heap being built once per drop spell. The
+CPU time saved is a few dozen microseconds per rebuild (once per second
+under sustained drops at most): below /proc/stat noise, not claimed as an
+observable. There is no runtime knob: an A/B needs two builds, dropping
+the same volume above cake's rate.
+
+No upstream equivalent: upstream builds the full CAKE_MAX_TINS *
+CAKE_QUEUES heap in cake_drop().
+
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -321,6 +321,7 @@
+ 	u64		rate_ns;
+ 	u16		rate_shft;
+ 	u16		overflow_timeout;
++	u16		overflow_heap_len;	/* entries built by cake_heap_build_tins() */
+ 	u16		tin_cnt;
+ 
+ 	/* resource tracking */
+@@ -1605,9 +1606,9 @@
+ 
+ static void cake_heapify(struct cake_sched_data *q, u16 i)
+ {
+-	static const u32 a = CAKE_MAX_TINS * CAKE_QUEUES;
++	u32 a = q->overflow_heap_len;
+ 	u32 mb = cake_heap_get_backlog(q, i);
+-	u32 m = i;
++	u32 ib = mb, m = i;
+ 
+ 	while (m < a) {
+ 		u32 l = m + m + 1;
+@@ -1634,6 +1635,10 @@
+ 		if (m != i) {
+ 			cake_heap_swap(q, i, m);
+ 			i = m;
++			/* its children are compared with it, not
++			 * with the one that went up in its place
++			 */
++			mb = ib;
+ 		} else {
+ 			break;
+ 		}
+@@ -1642,7 +1647,7 @@
+ 
+ static void cake_heapify_up(struct cake_sched_data *q, u16 i)
+ {
+-	while (i > 0 && i < CAKE_MAX_TINS * CAKE_QUEUES) {
++	while (i > 0 && i < q->overflow_heap_len) {
+ 		u16 p = (i - 1) >> 1;
+ 		u32 ib = cake_heap_get_backlog(q, i);
+ 		u32 pb = cake_heap_get_backlog(q, p);
+@@ -1689,6 +1694,33 @@
+ 	return len;
+ }
+ 
++/* The overflow heap, built at the first drop of a spell over the queues of
++ * the tins in use, tin by tin; nothing is ever queued in the others. Eight
++ * tins are the most cake has, and besteffort, the default, uses one, so the
++ * old build made 8192 entries where 1024 carry a queue -- eight times the
++ * work for entries that are never picked. The heap is kept from then on
++ * while the spell lasts, as packets come and go.
++ */
++static void cake_heap_build_tins(struct cake_sched_data *q, u16 tin_cnt)
++{
++	u32 n = tin_cnt * CAKE_QUEUES, k;
++	int i;
++
++	for (k = 0; k < n; k++) {
++		q->overflow_heap[k].t = k / CAKE_QUEUES;
++		q->overflow_heap[k].b = k % CAKE_QUEUES;
++		q->tins[k / CAKE_QUEUES].overflow_idx[k % CAKE_QUEUES] = k;
++	}
++	q->overflow_heap_len = n;
++	for (i = n / 2 - 1; i >= 0; i--)
++		cake_heapify(q, i);
++}
++
++static void cake_heap_build(struct cake_sched_data *q)
++{
++	cake_heap_build_tins(q, q->tin_cnt);
++}
++
+ static unsigned int cake_drop(struct Qdisc *sch, struct sk_buff **to_free)
+ {
+ 	struct cake_sched_data *q = qdisc_priv(sch);
+@@ -1698,12 +1730,11 @@
+ 	struct cake_tin_data *b;
+ 	struct cake_flow *flow;
+ 	struct sk_buff *skb;
++	bool built = false;
+ 
+ 	if (!q->overflow_timeout) {
+-		int i;
+-		/* Build fresh max-heap */
+-		for (i = CAKE_MAX_TINS * CAKE_QUEUES / 2 - 1; i >= 0; i--)
+-			cake_heapify(q, i);
++		cake_heap_build(q);
++		built = true;
+ 	}
+ 	q->overflow_timeout = 65535;
+ 
+@@ -1716,9 +1747,23 @@
+ 	flow = &b->flows[idx];
+ 	skb = dequeue_head(flow);
+ 	if (unlikely(!skb)) {
+-		/* heap has gone wrong, rebuild it next time */
+-		q->overflow_timeout = 0;
+-		return idx + (tin << 16);
++		/* The counts and the heap disagree. The tins not in use were
++		 * never built, so try the whole array once before giving up.
++		 */
++		if (built && q->tin_cnt < CAKE_MAX_TINS) {
++			cake_heap_build_tins(q, CAKE_MAX_TINS);
++			qq  = q->overflow_heap[0];
++			tin = qq.t;
++			idx = qq.b;
++			b = &q->tins[tin];
++			flow = &b->flows[idx];
++			skb = dequeue_head(flow);
++		}
++		if (unlikely(!skb)) {
++			/* heap has gone wrong, rebuild it next time */
++			q->overflow_timeout = 0;
++			return idx + (tin << 16);
++		}
+ 	}
+ 
+ 	if (cobalt_queue_full(&flow->cvars, &b->cparams, now))
+@@ -3084,6 +3129,8 @@
+ 	}
+ 
+ 	if (!rate_adjust) {
++		/* the set of tins may change: rebuild the overflow heap */
++		qd->overflow_timeout = 0;
+ 		for (c = qd->tin_cnt; c < CAKE_MAX_TINS; c++) {
+ 			cake_clear_tin(sch, c);
+ 			qd->tins[c].cparams.mtu_time = qd->tins[ft].cparams.mtu_time;
