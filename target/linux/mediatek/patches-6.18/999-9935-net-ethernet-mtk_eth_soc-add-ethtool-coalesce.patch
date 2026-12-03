@@ -1,0 +1,219 @@
+net: ethernet: mtk_eth_soc: expose interrupt moderation through ethtool coalesce
+
+The driver keeps its interrupt moderation in the delay interrupt registers:
+each half carries an enable bit, a packet count (PINT) and a hold time
+(PTIME, in units of 20us), and mtk_dim_rx()/mtk_dim_tx() rewrite them from
+net_dim's profiles on every adaptation. Nothing reads them back, and a value
+written from outside is overwritten by the next adaptation without an error.
+
+Add get_coalesce/set_coalesce, following ena_ethtool.c (ena_get_coalesce()
+and ena_set_coalesce(), which expose use_adaptive_* next to the static
+values). A half whose use_adaptive_* is cleared is pinned: the matching DIM
+worker keeps measuring but no longer writes, and mtk_set_coalesce() writes
+all the registers the workers write -- PDMA, the RSS rings' LRO copies, or
+rx_delay_irq/tx_delay_irq where the rings are not rx_dma_v2, plus the QDMA
+copy with the layout qdma_tx_dim (999-2731) selects.
+
+Observable fact, named before committing: with the RX half pinned to zero and
+the TX half to a known hold time, `grep mtk_eth /proc/interrupts` taken
+before and after a fixed send shows which half of QDMA moderates the TX
+completions, settling what qdma_tx_dim only guesses. With the feature unused
+both halves stay adaptive and nothing is written.
+
+Limits, deliberate: the pin is not reprogrammed by mtk_hw_init() after a
+reset (assume it, re-apply after ifup); switching qdma_tx_dim at runtime
+while a half is pinned does not rewrite QDMA until `ethtool -C` is run again;
+get_coalesce() reads PDMA, which under qdma_tx_dim=0 is not what moderates
+the QDMA TX completions; and the registers are per controller, so setting one
+port sets all of them, as the DIM already does.
+
+No upstream equivalent: neither v6.18 nor the MediaTek 5.4 SDK implements
+coalesce for this driver. It depends on qdma_tx_dim (999-2731) and on the
+RSS workers (999-2711), so it is numbered after both.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1524,6 +1524,12 @@
+ 	u32				tx_bytes;
+ 	struct dim			tx_dim;
+ 
++	/* Set when ethtool coalesce pins a half of the delay interrupt
++	 * registers: the matching DIM worker then leaves them alone.
++	 */
++	bool				rx_coalesce_static;
++	bool				tx_coalesce_static;
++
+ 	int				ip_align;
+ 
+ 	struct metadata_dst		*dsa_meta[MTK_MAX_DSA_PORTS];
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4827,6 +4827,15 @@
+ 						dim->profile_ix);
+ 	spin_lock_bh(&eth->dim_lock);
+ 
++	/* Pinned through ethtool coalesce: keep measuring, leave the
++	 * registers to whoever pinned them.
++	 */
++	if (READ_ONCE(eth->rx_coalesce_static)) {
++		dim->state = DIM_START_MEASURE;
++		spin_unlock_bh(&eth->dim_lock);
++		return;
++	}
++
+ 	val = MTK_PDMA_DELAY_RX_EN;
+ 
+ 	cur = min_t(u32, DIV_ROUND_UP(cur_profile.usec, 20), MTK_PDMA_DELAY_PTIME_MASK);
+@@ -4870,6 +4879,15 @@
+ 						dim->profile_ix);
+ 	spin_lock_bh(&eth->dim_lock);
+ 
++	/* Pinned through ethtool coalesce: keep measuring, leave the
++	 * registers to whoever pinned them.
++	 */
++	if (READ_ONCE(eth->tx_coalesce_static)) {
++		dim->state = DIM_START_MEASURE;
++		spin_unlock_bh(&eth->dim_lock);
++		return;
++	}
++
+ 	val = MTK_PDMA_DELAY_TX_EN;
+ 
+ 	cur = min_t(u32, DIV_ROUND_UP(cur_profile.usec, 20), MTK_PDMA_DELAY_PTIME_MASK);
+@@ -6114,6 +6132,120 @@
+ 	return netif_set_real_num_tx_queues(dev, channels->tx_count);
+ }
+ 
++/* DIM's workers and ethtool coalesce both write the delay interrupt
++ * registers, and a caller may leave one half to the DIM while pinning the
++ * other: reproduce here exactly what mtk_dim_rx() and mtk_dim_tx() write,
++ * including QDMA's two possible layouts (see qdma_tx_dim) and the RSS rings'
++ * copies. Call with eth->dim_lock held.
++ */
++static void mtk_write_delay_irq(struct mtk_eth *eth, u32 rx, u32 tx)
++{
++	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_QDMA)) {
++		if (READ_ONCE(qdma_tx_dim)) {
++			mtk_m32(eth, MTK_PDMA_DELAY_RX_MASK, rx,
++				reg_map->qdma.delay_irq);
++			mtk_m32(eth, MTK_PDMA_DELAY_TX_MASK, tx,
++				reg_map->qdma.delay_irq);
++		} else {
++			mtk_m32(eth, MTK_PDMA_DELAY_TX_MASK,
++				rx << MTK_PDMA_DELAY_TX_PTIME_SHIFT,
++				reg_map->qdma.delay_irq);
++			mtk_m32(eth, MTK_PDMA_DELAY_RX_MASK,
++				tx >> MTK_PDMA_DELAY_TX_PTIME_SHIFT,
++				reg_map->qdma.delay_irq);
++		}
++	}
++
++	if (RX_DESC_OFS(eth, 1) == sizeof(struct mtk_rx_dma)) {
++		mtk_m32(eth, MTK_PDMA_DELAY_RX_MASK, rx, reg_map->pdma.delay_irq);
++		mtk_m32(eth, MTK_PDMA_DELAY_TX_MASK, tx, reg_map->pdma.delay_irq);
++		mtk_w32(eth, rx, reg_map->pdma.lro_rx1_dly_int);
++		mtk_w32(eth, rx, reg_map->pdma.lro_rx1_dly_int + 0x4);
++		mtk_w32(eth, rx, reg_map->pdma.lro_rx1_dly_int + 0x8);
++	} else {
++		mtk_w32(eth, rx | (rx << MTK_PDMA_DELAY_RX_RING_SHIFT),
++			reg_map->pdma.rx_delay_irq);
++		mtk_w32(eth, tx >> MTK_PDMA_DELAY_TX_PTIME_SHIFT,
++			reg_map->pdma.tx_delay_irq);
++	}
++}
++
++/* Each half holds an enable bit, a packet count and a hold time counted in
++ * units of 20us (MTK_PDMA_DELAY_*); ethtool speaks in microseconds and
++ * frames, and its maximums are the register's.
++ */
++static int mtk_get_coalesce(struct net_device *dev,
++			    struct ethtool_coalesce *ec,
++			    struct kernel_ethtool_coalesce *kernel_coal,
++			    struct netlink_ext_ack *extack)
++{
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	u32 val;
++
++	spin_lock_bh(&eth->dim_lock);
++	val = mtk_r32(eth, reg_map->pdma.delay_irq);
++	spin_unlock_bh(&eth->dim_lock);
++
++	ec->rx_max_coalesced_frames = (val >> MTK_PDMA_DELAY_RX_PINT_SHIFT) &
++				      MTK_PDMA_DELAY_PINT_MASK;
++	ec->rx_coalesce_usecs = ((val >> MTK_PDMA_DELAY_RX_PTIME_SHIFT) &
++				 MTK_PDMA_DELAY_PTIME_MASK) * 20;
++	ec->tx_max_coalesced_frames = (val >> MTK_PDMA_DELAY_TX_PINT_SHIFT) &
++				      MTK_PDMA_DELAY_PINT_MASK;
++	ec->tx_coalesce_usecs = ((val >> MTK_PDMA_DELAY_TX_PTIME_SHIFT) &
++				 MTK_PDMA_DELAY_PTIME_MASK) * 20;
++
++	ec->use_adaptive_rx_coalesce = !READ_ONCE(eth->rx_coalesce_static);
++	ec->use_adaptive_tx_coalesce = !READ_ONCE(eth->tx_coalesce_static);
++
++	return 0;
++}
++
++static int mtk_set_coalesce(struct net_device *dev,
++			    struct ethtool_coalesce *ec,
++			    struct kernel_ethtool_coalesce *kernel_coal,
++			    struct netlink_ext_ack *extack)
++{
++	struct mtk_mac *mac = netdev_priv(dev);
++	struct mtk_eth *eth = mac->hw;
++	u32 rx, tx;
++
++	/* Checked before dividing: DIV_ROUND_UP() would wrap around. */
++	if (ec->rx_coalesce_usecs > MTK_PDMA_DELAY_PTIME_MASK * 20 ||
++	    ec->tx_coalesce_usecs > MTK_PDMA_DELAY_PTIME_MASK * 20 ||
++	    ec->rx_max_coalesced_frames > MTK_PDMA_DELAY_PINT_MASK ||
++	    ec->tx_max_coalesced_frames > MTK_PDMA_DELAY_PINT_MASK) {
++		NL_SET_ERR_MSG_FMT_MOD(extack,
++				       "coalesce beyond the register's range (%u frames, %u us at most)",
++				       MTK_PDMA_DELAY_PINT_MASK,
++				       MTK_PDMA_DELAY_PTIME_MASK * 20);
++		return -EINVAL;
++	}
++
++	rx = MTK_PDMA_DELAY_RX_EN |
++	     (ec->rx_max_coalesced_frames << MTK_PDMA_DELAY_RX_PINT_SHIFT) |
++	     (DIV_ROUND_UP(ec->rx_coalesce_usecs, 20) << MTK_PDMA_DELAY_RX_PTIME_SHIFT);
++	tx = MTK_PDMA_DELAY_TX_EN |
++	     (ec->tx_max_coalesced_frames << MTK_PDMA_DELAY_TX_PINT_SHIFT) |
++	     (DIV_ROUND_UP(ec->tx_coalesce_usecs, 20) << MTK_PDMA_DELAY_TX_PTIME_SHIFT);
++
++	/* Written even when the half stays adaptive: the DIM takes the
++	 * register back on its next change, and this matches the drivers that
++	 * apply the static values unconditionally (ena, sfc).
++	 */
++	spin_lock_bh(&eth->dim_lock);
++	mtk_write_delay_irq(eth, rx, tx);
++	WRITE_ONCE(eth->rx_coalesce_static, !ec->use_adaptive_rx_coalesce);
++	WRITE_ONCE(eth->tx_coalesce_static, !ec->use_adaptive_tx_coalesce);
++	spin_unlock_bh(&eth->dim_lock);
++
++	return 0;
++}
++
+ static const struct ethtool_ops mtk_ethtool_ops = {
+ 	.get_link_ksettings	= mtk_get_link_ksettings,
+ 	.set_link_ksettings	= mtk_set_link_ksettings,
+@@ -6137,6 +6269,14 @@
+ 	.set_rxfh		= mtk_set_rxfh,
+ 	.get_eee		= mtk_get_eee,
+ 	.set_eee		= mtk_set_eee,
++	.get_coalesce		= mtk_get_coalesce,
++	.set_coalesce		= mtk_set_coalesce,
++	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS |
++				     ETHTOOL_COALESCE_RX_MAX_FRAMES |
++				     ETHTOOL_COALESCE_TX_USECS |
++				     ETHTOOL_COALESCE_TX_MAX_FRAMES |
++				     ETHTOOL_COALESCE_USE_ADAPTIVE_RX |
++				     ETHTOOL_COALESCE_USE_ADAPTIVE_TX,
+ };
+ 
+ static const struct net_device_ops mtk_netdev_ops = {
