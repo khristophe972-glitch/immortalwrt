@@ -1,0 +1,50 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: net: ethernet: mtk_eth_soc: RSS: select the PSE ring mode
+
+mtk_rss_init() ORs MTK_RING_PSE_MODE into MTK_LRO_CTRL_DW2_CFG(i)
+without clearing the two-bit mode field first. That field comes up as 3
+(auto-learn) on the MT7986 -- the driver only ever writes it in
+mtk_hwlro_rx_init(), and MT7986 has no MTK_HWLRO cap -- so the rings
+auto-learn their mode and PSE is never selected. Clear the field
+(MTK_RING_AUTO_LERAN_MODE is 3 << 6, MTK_RING_PSE_MODE 1 << 6: the same
+field) before setting PSE; every other bit of the word is kept.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+990-06-net-ethernet-mtk_eth_soc-RSS-on-the-non-DSA-MAC-*, measured there
+on a GL-MT6000 together with the CDMP change below.
+
+Companion, not in this patch: 999-9901, which made MTK_CDMP_STAG_EN
+unconditional for every netsys version, is removed with this. On an
+MT7986 the tag being on hashes the switch's tagged packets and sends
+every packet of the untagged non-DSA MAC -- eth1, the GL-MT6000's WAN --
+to ring 0, so a WAN download never leaves that ring whatever the
+indirection table says; nothing in the driver reads CDMP_STAG on netsys
+v2 (DSA there is software, and the PPE never looks at it), so removing
+it only gives up what the tag covers for the switch's own frames (eth0).
+Restoring the upstream guard is what 6.18.56 does natively, so no patch
+carries it; this note is the record of the decision.
+
+Observable fact: with the RSS table spread (`ethtool -X eth1 equal 4`),
+grep -i ethernet /proc/interrupts before and after a fixed eth1
+download -- with the tag gone, the rings' lines rise; they would stay
+flat (ring 0 only) with the tag on.
+
+No upstream equivalent: upstream sets the field here without clearing it.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4013,9 +4013,12 @@
+ 		rss_params->indirection_table[i] = i % eth->soc->rss_num;
+ 
+ 	if (RX_DESC_OFS(eth, 1) == sizeof(struct mtk_rx_dma)) {
+-		/* Set RSS rings to PSE modes */
++		/* Set RSS rings to PSE modes: the two-bit mode field comes up
++		 * as 3 (auto-learn) on the MT7986, so clear it first
++		 */
+ 		for (i = 1; i <= MTK_HW_LRO_RING_NUM; i++) {
+ 			val = mtk_r32(eth, MTK_LRO_CTRL_DW2_CFG(i));
++			val &= ~MTK_RING_AUTO_LERAN_MODE;
+ 			val |= MTK_RING_PSE_MODE;
+ 			mtk_w32(eth, val, MTK_LRO_CTRL_DW2_CFG(i));
+ 		}
