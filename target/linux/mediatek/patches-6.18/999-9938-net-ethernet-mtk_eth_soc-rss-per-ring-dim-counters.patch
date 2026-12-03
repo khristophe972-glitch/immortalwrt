@@ -1,0 +1,170 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: net: ethernet: mtk_eth_soc: RSS: per-ring DIM counters, atomic set_rxfh
+
+The four RX rings share one Net DIM and one interrupt delay, but their
+NAPI threads all increment eth->rx_packets/rx_bytes without any lock and
+under-count under load; and mtk_set_rxfh() writes the key and table with
+the RSS engine running, validating entries as it copies them, so a
+rejected table leaves half of it in rss_params.
+
+Keep each ring's counters in its own struct mtk_napi, written with
+WRITE_ONCE by that ring's IRQ handler and NAPI, and sum them for the DIM
+under a trylock -- the ring that loses it skips that sample, which
+net_dim tolerates. In mtk_set_rxfh(), check every entry before writing
+anything, return early when there is nothing to write, and pause the
+engine (MTK_RSS_CFG_REQ) around the writes as mtk_rss_init() does.
+
+Ported, reduced, from OddBlueDog/openwrt, milkflint-25.12,
+990-05-net-ethernet-mtk_eth_soc-RSS-off-until-asked-per-ring-DIM-6.12-ethtool.patch.
+Left out on purpose: "RSS off until asked" (every flow on ring 0 until
+ethtool -X spreads it) -- this tree spreads from probe on, and no script
+runs ethtool -X, so taking it would pin the WAN to one ring; the 6.12
+ethtool hunks (ETHTOOL_GRXRINGS is already answered, .get_rx_ring_count
+does not exist in 6.18); the MT7986 TX / MT7987 RX ring size changes,
+which 999-2711 sets on purpose; the status IRQ limited to ring 0, which
+a quiet ring 0 would delay.
+
+That patch also passes dim_sample by value to net_dim(); 6.18 takes a
+pointer, which the port fixes.
+
+Observable fact: under a 4-ring load, `ethtool -c eth1` (999-9935) no
+longer under-reports -- its profiles now follow the summed counters --
+and a rejected `ethtool -X` leaves the previous table in place
+(`ethtool -x eth1` after the error) instead of half of the new one.
+
+No upstream equivalent: neither the counters nor the pause exists in
+upstream mtk_eth.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1085,6 +1085,12 @@
+ 	struct napi_struct	napi;
+ 	struct mtk_eth		*eth;
+ 	struct mtk_rx_ring	*rx_ring;
++	/* This ring's Net DIM counters, summed for the one RX DIM: each is
++	 * written only by its ring's IRQ handler or NAPI.
++	 */
++	u32			rx_events;
++	u32			rx_packets;
++	u32			rx_bytes;
+ };
+ 
+ enum mkt_eth_capabilities {
+@@ -1512,6 +1518,7 @@
+ 	const struct mtk_soc_data	*soc;
+ 
+ 	spinlock_t			dim_lock;
++	spinlock_t			rx_dim_sample_lock;
+ 
+ 	u32				rx_buf_len;
+ 	u32				rx_events;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -3166,11 +3166,24 @@
+ 		mtk_update_rx_cpu_idx(eth, ring);
+ 	}
+ 
+-	eth->rx_packets += done;
+-	eth->rx_bytes += bytes;
+-	dim_update_sample(eth->rx_events, eth->rx_packets, eth->rx_bytes,
+-			  &dim_sample);
+-	net_dim(&eth->rx_dim, &dim_sample);
++	WRITE_ONCE(rx_napi->rx_packets, rx_napi->rx_packets + done);
++	WRITE_ONCE(rx_napi->rx_bytes, rx_napi->rx_bytes + bytes);
++	/* The rings share one interrupt delay, so one DIM samples them all:
++	 * whichever ring gets here first, the others skip that sample.
++	 */
++	if (spin_trylock(&eth->rx_dim_sample_lock)) {
++		u32 events = 0, packets = 0, rbytes = 0;
++		int i;
++
++		for (i = 0; i < MTK_RX_NAPI_NUM; i++) {
++			events += READ_ONCE(eth->rx_napi[i].rx_events);
++			packets += READ_ONCE(eth->rx_napi[i].rx_packets);
++			rbytes += READ_ONCE(eth->rx_napi[i].rx_bytes);
++		}
++		dim_update_sample(events, packets, rbytes, &dim_sample);
++		net_dim(&eth->rx_dim, &dim_sample);
++		spin_unlock(&eth->rx_dim_sample_lock);
++	}
+ 
+ 	if (xdp_flush)
+ 		xdp_do_flush();
+@@ -4444,7 +4457,7 @@
+ 	struct mtk_eth *eth = rx_napi->eth;
+ 	struct mtk_rx_ring *ring = rx_napi->rx_ring;
+ 
+-	eth->rx_events++;
++	WRITE_ONCE(rx_napi->rx_events, rx_napi->rx_events + 1);
+ 	if (unlikely(!(mtk_r32(eth, eth->soc->reg_map->pdma.irq_status) &
+ 		       mtk_r32(eth, eth->soc->reg_map->pdma.irq_mask) &
+ 		       MTK_RX_DONE_INT(ring->ring_no))))
+@@ -6163,6 +6176,7 @@
+ 	struct mtk_eth *eth = mac->hw;
+ 	struct mtk_rss_params *rss_params = &eth->rss_params;
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	u32 val;
+ 	int i;
+ 
+ 	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_RSS) || !eth->soc->rss_num) {
+@@ -6176,6 +6190,28 @@
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/* Everything is checked before anything is written: a rejected table
++	 * must not leave half of it in rss_params.
++	 */
++	if (rxfh->indir) {
++		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++) {
++			if (rxfh->indir[i] >= eth->soc->rss_num) {
++				NL_SET_ERR_MSG_MOD(extack,
++						   "RSS indirection table entry out of range");
++				return -EINVAL;
++			}
++		}
++	}
++
++	if (!rxfh->key && !rxfh->indir)
++		return 0;
++
++	/* Pause the engine around the key and table writes, as
++	 * mtk_rss_init() does.
++	 */
++	val = mtk_r32(eth, reg_map->pdma.rss_glo_cfg);
++	mtk_w32(eth, val | MTK_RSS_CFG_REQ, reg_map->pdma.rss_glo_cfg);
++
+ 	if (rxfh->key) {
+ 		memcpy(rss_params->hash_key, rxfh->key,
+ 		       sizeof(rss_params->hash_key));
+@@ -6185,19 +6221,15 @@
+ 	}
+ 
+ 	if (rxfh->indir) {
+-		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++) {
+-			if (rxfh->indir[i] >= eth->soc->rss_num) {
+-				NL_SET_ERR_MSG_MOD(extack,
+-						   "RSS indirection table entry out of range");
+-				return -EINVAL;
+-			}
++		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE; i++)
+ 			rss_params->indirection_table[i] = rxfh->indir[i];
+-		}
+ 		for (i = 0; i < MTK_RSS_MAX_INDIRECTION_TABLE / 16; i++)
+ 			mtk_w32(eth, mtk_rss_indr_table(rss_params, i),
+ 				MTK_RSS_INDR_TABLE_DW(i));
+ 	}
+ 
++	mtk_w32(eth, val & ~MTK_RSS_CFG_REQ, reg_map->pdma.rss_glo_cfg);
++
+ 	return 0;
+ }
+ 
+@@ -6907,6 +6939,7 @@
+ 	spin_lock_init(&eth->tx_irq_lock);
+ 	spin_lock_init(&eth->rx_irq_lock);
+ 	spin_lock_init(&eth->dim_lock);
++	spin_lock_init(&eth->rx_dim_sample_lock);
+ 	eth->rx_buf_len = MTK_MAX_RX_LENGTH;
+ 
+ 	eth->rx_dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_EQE;
