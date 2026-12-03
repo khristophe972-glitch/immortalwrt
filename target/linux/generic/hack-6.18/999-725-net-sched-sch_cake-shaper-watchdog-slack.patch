@@ -1,0 +1,120 @@
+net/sched: sch_cake: let the shaper's watchdog wake a little late
+
+The shaper schedules a watchdog for the exact time the next packet may go,
+so a rate-limited qdisc takes one timer interrupt and one qdisc run per
+packet. With cake_mq the rate is shared among the TX queues: each sub-cake
+sits at a share of the rate, holds nearly every packet back, and pays that
+cost per packet.
+
+Give the hrtimer a slack (wake_slack_us, default 300us, 0: exact timing).
+A qdisc run woken late sends every packet that came due meanwhile, and the
+shaper never sends ahead of its schedule, so the rate and the share hold: a
+packet waits up to the slack, twice if a later hold finds the timer already
+set. When the qdisc shares its rate with its peers (cake_mq), the next
+packet's due time is capped to one cake_mq sync tick, g_sync_time_ns
+(200us) -- the timescale on which cake_mq re-shares the rate -- so that a
+share that grows is used promptly; the slack applies on top of that cap,
+so the wake itself lands up to one tick plus the slack late.
+
+Taken from OddBlueDog/openwrt, milkflint-25.12,
+760-01-net-sched-sch_cake-MilkFlint-changes.patch (generated from the cake/
+tree), reduced to this one change: the rest of that series replaces
+cake_mq's rate sharing with its own bid-based controller, which we do not
+take.
+
+Note the default applies to every cake in the image, plain cake included:
+only a shared cake (cake_mq) gets the sync-tick cap, so plain cake's shaper
+may hold a packet up to the slack, twice in the worst case. wake_slack_us=0
+restores upstream's exact timing at any time.
+
+Observable fact, named before committing: with a fixed cake_mq rate well
+under the link (so the shaper holds every packet) and a fixed upload volume
+generated ON THE ROUTER -- forwarded traffic is offloaded to the PPE and
+never reaches cake_mq -- the CPU time of the run (user+system+softirq, from
+/proc/stat) falls with wake_slack_us=300 against wake_slack_us=0; delivered
+rate and loaded latency are measured, not assumed, and the added shaper
+latency is bounded by the slack. The two arms are the same image, toggled
+through the module parameter.
+
+No upstream equivalent: upstream schedules the watchdog at the exact due
+time (qdisc_watchdog_schedule_ns()).
+
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -1881,6 +1881,39 @@
+ 
+ static void cake_reconfigure(struct Qdisc *sch);
+ 
++/* How late the shaper's watchdog may wake, in microseconds (hrtimer slack).
++ * A shaper held back for each packet in turn takes a timer interrupt and a
++ * qdisc run per packet; the cake_mq sub-cakes, each at a share of the rate,
++ * wait for almost every one. Woken a little late, a qdisc run sends every
++ * packet that came due meanwhile, and the shaper never sends ahead of its
++ * schedule. Plain cake pays the same wait per held-back packet. 0 keeps the
++ * exact timing, as upstream.
++ */
++#define CAKE_WAKE_SLACK_US	300
++static unsigned int wake_slack_us __read_mostly = CAKE_WAKE_SLACK_US;
++module_param(wake_slack_us, uint, 0644);
++MODULE_PARM_DESC(wake_slack_us, "how late the shaper's watchdog may wake (us, 0: on time)");
++
++/* A grown share must not wait for the slack: when the qdisc shares its
++ * rate with peers, the next packet is sent within one cake_mq sync tick at
++ * the latest (g_sync_time_ns, 200us), the timescale on which that rate is
++ * re-shared.
++ */
++static u64 cake_mq_wake_by(struct cake_sched_data *q, u64 next, ktime_t now)
++{
++	if (!q->config->is_shared)
++		return next;
++	return min_t(u64, next,
++		     ktime_to_ns(now) + max_t(u64, READ_ONCE(g_sync_time_ns),
++					      NSEC_PER_USEC));
++}
++
++static void cake_watchdog(struct cake_sched_data *q, u64 expires)
++{
++	qdisc_watchdog_schedule_range_ns(&q->watchdog, expires,
++					 (u64)READ_ONCE(wake_slack_us) * NSEC_PER_USEC);
++}
++
+ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+ 			struct sk_buff **to_free)
+ {
+@@ -1921,7 +1954,7 @@
+ 					    ktime_to_ns(
+ 						   q->failsafe_next_packet));
+ 				sch->qstats.overlimits++;
+-				qdisc_watchdog_schedule_ns(&q->watchdog, next);
++				cake_watchdog(q, cake_mq_wake_by(q, next, now));
+ 			}
+ 		}
+ 	}
+@@ -2502,7 +2535,7 @@
+ 		 */
+ 		WRITE_ONCE(q->rb_demand, 1);
+ 		sch->qstats.overlimits++;
+-		qdisc_watchdog_schedule_ns(&q->watchdog, next);
++		cake_watchdog(q, cake_mq_wake_by(q, next, now));
+ 		return NULL;
+ 	}
+ 
+@@ -2714,7 +2747,7 @@
+ 		u64 next = min(ktime_to_ns(q->time_next_packet),
+ 			       ktime_to_ns(q->failsafe_next_packet));
+ 
+-		qdisc_watchdog_schedule_ns(&q->watchdog, next);
++		cake_watchdog(q, cake_mq_wake_by(q, next, now));
+ 	} else if (!sch->q.qlen) {
+ 		int i;
+ 
+@@ -2724,8 +2757,7 @@
+ 					ktime_add_ns(now,
+ 						     q->tins[i].cparams.target);
+ 
+-				qdisc_watchdog_schedule_ns(&q->watchdog,
+-							   ktime_to_ns(next));
++				cake_watchdog(q, ktime_to_ns(next));
+ 				break;
+ 			}
+ 		}
