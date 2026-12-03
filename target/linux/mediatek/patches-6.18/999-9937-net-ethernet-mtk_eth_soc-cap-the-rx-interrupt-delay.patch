@@ -1,0 +1,64 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: net: ethernet: mtk_eth_soc: cap the RX interrupt delay
+
+Adaptive RX moderation (net_dim, START_FROM_EQE) picks interrupt delays
+of up to 256 us -- 260 in the hardware's 20 us steps -- and mtk_dim_rx()
+writes one setting to every RX ring, so on a busy ring each packet can
+wait that long before its NAPI runs.
+
+rx_dim_max_us (module parameter, default 40, 0: as net_dim picks) caps
+it in the profile before it is written. A busy ring then interrupts more
+often and its packets wait less. The profiles it changes are the three
+highest (64, 128, 256 us), which all become one written value: above the
+cap the DIM can no longer trade interrupts for delay, so the interrupt
+rate under load can rise by up to 6.5x per ring. The cap is rounded up
+to the 20 us step, so the written delay can exceed it by up to 19 us.
+At low load it changes nothing (the low profiles are already under it).
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+990-14-net-ethernet-mtk_eth_soc-cap-the-RX-interrupt-delay.patch.
+
+Observable fact: grep -i ethernet /proc/interrupts over a fixed receive
+burst -- the RX lines' counts are higher with the cap. Two caveats, both
+by design: a half pinned through ethtool coalesce (999-9935) makes
+mtk_dim_rx() return before the cap applies, and under qdma_tx_dim=0
+(not our case) the QDMA's TX completions take RX's moderation, so the
+cap would reach them too.
+
+No upstream equivalent: upstream's mtk_dim_rx() takes net_dim's profile
+as it comes.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4989,16 +4989,30 @@
+ module_param(qdma_tx_dim, bool, 0644);
+ MODULE_PARM_DESC(qdma_tx_dim, "QDMA's TX completion delay from TX's adaptive moderation, as upstream (Y), or from RX's, as before (N)");
+ 
++/* The longest an RX interrupt is held back for more packets, in us, whatever
++ * adaptive moderation picks: its profiles go up to 256 us (260 in the 20 us
++ * steps of the hardware), and on a busy ring every packet can wait that long
++ * before its NAPI runs. One setting serves all the rings. 0: the moderation's
++ * own choice, as upstream. Values are rounded up to the hardware's step, so
++ * the written delay can exceed the cap by up to 19 us.
++ */
++static unsigned int rx_dim_max_us = 40;
++module_param(rx_dim_max_us, uint, 0644);
++MODULE_PARM_DESC(rx_dim_max_us, "The longest an RX interrupt is held back for more packets, in us (0: as adaptive moderation picks)");
++
+ static void mtk_dim_rx(struct work_struct *work)
+ {
+ 	struct dim *dim = container_of(work, struct dim, work);
+ 	struct mtk_eth *eth = container_of(dim, struct mtk_eth, rx_dim);
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	unsigned int cap = READ_ONCE(rx_dim_max_us);
+ 	struct dim_cq_moder cur_profile;
+ 	u32 val, cur;
+ 
+ 	cur_profile = net_dim_get_rx_moderation(eth->rx_dim.mode,
+ 						dim->profile_ix);
++	if (cap && cur_profile.usec > cap)
++		cur_profile.usec = cap;
+ 	spin_lock_bh(&eth->dim_lock);
+ 
+ 	/* Pinned through ethtool coalesce: keep measuring, leave the
