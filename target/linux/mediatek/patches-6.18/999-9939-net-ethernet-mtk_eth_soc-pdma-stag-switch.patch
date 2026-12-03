@@ -1,0 +1,110 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: net: ethernet: mtk_eth_soc: pdma_stag, the CDMP tag on netsys v2 and later
+
+The CDMP special tag is netsys v1's, as upstream, and 999-9936 left it
+that way after 999-9901 had made it unconditional -- on a GL-MT6000 the
+tag on sent every packet of the untagged non-DSA MAC (eth1, the WAN)
+to ring 0. But 999-9936 also fixed the RSS rings' PSE mode in the same
+build, so whether the tag alone keeps eth1 on ring 0 was never measured.
+
+pdma_stag (module parameter, off by default: the register as it comes
+up, as before this patch; writable at runtime) sets the tag on netsys v2
+and later when RSS is present. A ring's next poll applies a change
+(mtk_pdma_stag(): one compare per poll while it is settled), and
+mtk_hw_init() writes it again after a reset once it has ever been on.
+
+This is an instrument, not a feature: with the tag on, an eth1 download
+is expected to stay on ring 0 again, and if the frames are taken for the
+tagged MAC they are delivered to eth0 and the WAN is cut -- a network
+cut to announce before trying it, with pdma_stag=0 (applied at the next
+poll of any ring) or a reboot as the way back.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+990-18-net-ethernet-mtk_eth_soc-pdma_stag-the-CDMP-special-tag-on-netsys-v2-and-later.patch,
+with the struct field added on its own since we do not carry 990-17.
+
+Observable fact: with the A/B below, the rings carrying an eth1 download
+change with the switch, everything else unchanged.
+
+  ethtool -X eth1 equal 4
+  grep -i ethernet /proc/interrupts    # before
+  <fixed eth1 download>
+  grep -i ethernet /proc/interrupts    # after: rings 1-3 rise with pdma_stag=0
+                                       # and stay flat with pdma_stag=1
+
+No upstream equivalent: upstream has no such switch.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1520,6 +1520,11 @@
+ 	spinlock_t			dim_lock;
+ 	spinlock_t			rx_dim_sample_lock;
+ 
++	/* What pdma_stag last wrote to the CDMP special tag (netsys v2 and
++	 * later): false until it turns it on, as the register comes up
++	 */
++	bool				pdma_stag_hw;
++
+ 	u32				rx_buf_len;
+ 	u32				rx_events;
+ 	u32				rx_packets;
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2942,6 +2942,33 @@
+ 	return act;
+ }
+ 
++/* The CDMP special tag on netsys v2 and later, as netsys v1 always has it
++ * (upstream). 999-9936 left it off, where it sent every packet of the
++ * untagged MAC -- eth1, the GL-MT6000's WAN -- to ring 0, but fixed the RSS
++ * rings' PSE mode in the same build: whether the tag alone does that was
++ * never tried. With it on, RSS may also hash what the switch's ports receive
++ * (eth0's tagged frames, all on ring 0 otherwise). Writable at runtime: a
++ * ring's next poll writes it, and mtk_hw_init() writes it again after a
++ * reset once it has ever been on. Off by default: the register as it comes
++ * up, as before this patch.
++ */
++static bool pdma_stag;
++module_param(pdma_stag, bool, 0644);
++MODULE_PARM_DESC(pdma_stag, "The CDMP special tag on netsys v2 and later, as netsys v1 has it, for RSS on the DSA switch's frames");
++
++static void mtk_pdma_stag(struct mtk_eth *eth)
++{
++	bool want = READ_ONCE(pdma_stag);
++
++	if (likely(READ_ONCE(eth->pdma_stag_hw) == want) ||
++	    mtk_is_netsys_v1(eth) || !MTK_HAS_CAPS(eth->soc->caps, MTK_RSS))
++		return;
++	/* several rings' polls may get here at once: all write the same */
++	WRITE_ONCE(eth->pdma_stag_hw, want);
++	mtk_m32(eth, MTK_CDMP_STAG_EN, want ? MTK_CDMP_STAG_EN : 0,
++		MTK_CDMP_IG_CTRL);
++}
++
+ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		       struct mtk_eth *eth)
+ {
+@@ -2961,6 +2988,8 @@
+ 	if (unlikely(!ring))
+ 		goto rx_done;
+ 
++	mtk_pdma_stag(eth);
++
+ 	while (done < budget) {
+ 		unsigned int pktlen, *rxdcsum;
+ 		struct net_device *netdev;
+@@ -5463,6 +5492,13 @@
+ 		mtk_w32(eth, val | MTK_CDMP_STAG_EN, MTK_CDMP_IG_CTRL);
+ 
+ 		mtk_w32(eth, 1, MTK_CDMP_EG_CTRL);
++	} else if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS) &&
++		   (READ_ONCE(pdma_stag) || eth->pdma_stag_hw)) {
++		/* pdma_stag's, if it was ever on: whatever a reset left */
++		eth->pdma_stag_hw = READ_ONCE(pdma_stag);
++		mtk_m32(eth, MTK_CDMP_STAG_EN,
++			eth->pdma_stag_hw ? MTK_CDMP_STAG_EN : 0,
++			MTK_CDMP_IG_CTRL);
+ 	}
+ 
+ 	/* set interrupt delays based on current Net DIM sample */
