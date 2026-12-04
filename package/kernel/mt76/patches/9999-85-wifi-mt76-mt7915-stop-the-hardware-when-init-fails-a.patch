@@ -1,0 +1,129 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: stop the hardware when init fails after the DMA setup
+
+When mt7915_init_hardware() failed after mt7915_dma_init(), for example
+because the firmware is missing or doesn't answer, or the EEPROM can't
+be loaded, mt7915_register_device() went straight to freeing band 1's
+phy. WFDMA stayed enabled with its rings, NAPI contexts and page pools
+allocated, the firmware wasn't given back and the MT798x WMAC stayed
+on, while the probe's caller went on to free the device. Only the error
+paths after mt7915_init_hardware() called mt7915_stop_hardware().
+
+Stop the hardware in mt7915_init_hardware() itself for everything that
+fails once DMA is up.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0049-wifi-mt76-mt7915-stop-the-hardware-when-init-fails-a.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+Also guards mt7915_mac_reset_work() on hw_init_done, as mt7915_reset()
+already is: a reset work queued by an MCU timeout during the probe
+would tear the rings down next to mt7915_stop_hardware().
+
+---
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -903,6 +903,23 @@
+ 	return ret;
+ }
+ 
++static void mt7915_stop_hardware(struct mt7915_dev *dev)
++{
++	int i;
++
++	mt76_for_each_q_rx(&dev->mt76, i) {
++		if (!mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
++			napi_disable(&dev->mt76.napi[i]);
++	}
++	mt7915_mcu_exit(dev);
++	mt76_connac2_tx_token_put(&dev->mt76);
++	mt7915_dma_cleanup(dev);
++	tasklet_disable(&dev->mt76.irq_tasklet);
++
++	if (is_mt798x(&dev->mt76))
++		mt7986_wmac_disable(dev);
++}
++
+ static int
+ mt7915_init_hardware(struct mt7915_dev *dev, struct mt7915_phy *phy2)
+ {
+@@ -921,22 +938,24 @@
+ 
+ 	ret = mt7915_mcu_init(dev);
+ 	if (ret)
+-		return ret;
++		goto stop_hw;
+ 
+ 	ret = mt7915_eeprom_init(dev);
+ 	if (ret < 0)
+-		return ret;
++		goto stop_hw;
+ 
+ 	if (dev->cal) {
+ 		ret = mt7915_mcu_apply_group_cal(dev);
+ 		if (ret)
+-			return ret;
++			goto stop_hw;
+ 	}
+ 
+ 	/* Beacon and mgmt frames should occupy wcid 0 */
+ 	idx = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7915_WTBL_STA);
+-	if (idx)
+-		return -ENOSPC;
++	if (idx) {
++		ret = -ENOSPC;
++		goto stop_hw;
++	}
+ 
+ 	dev->mt76.global_wcid.idx = idx;
+ 	dev->mt76.global_wcid.hw_key_idx = -1;
+@@ -944,6 +963,11 @@
+ 	rcu_assign_pointer(dev->mt76.wcid[idx], &dev->mt76.global_wcid);
+ 
+ 	return 0;
++
++stop_hw:
++	/* DMA is up: stop it and free the rings, as the later error paths do */
++	mt7915_stop_hardware(dev);
++	return ret;
+ }
+ 
+ void mt7915_set_stream_vht_txbf_caps(struct mt7915_phy *phy)
+@@ -1285,23 +1309,6 @@
+ 	ieee80211_free_hw(mphy->hw);
+ }
+ 
+-static void mt7915_stop_hardware(struct mt7915_dev *dev)
+-{
+-	int i;
+-
+-	mt76_for_each_q_rx(&dev->mt76, i) {
+-		if (!mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
+-			napi_disable(&dev->mt76.napi[i]);
+-	}
+-	mt7915_mcu_exit(dev);
+-	mt76_connac2_tx_token_put(&dev->mt76);
+-	mt7915_dma_cleanup(dev);
+-	tasklet_disable(&dev->mt76.irq_tasklet);
+-
+-	if (is_mt798x(&dev->mt76))
+-		mt7986_wmac_disable(dev);
+-}
+-
+ int mt7915_register_device(struct mt7915_dev *dev)
+ {
+ 	struct mt7915_phy *phy2;
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1690,6 +1690,12 @@
+ 	if (test_bit(MT76_REMOVED, &dev->mphy.state))
+ 		return;
+ 
++	/* queued while probing: mt7915_stop_hardware() is taking the rings
++	 * and the NAPI contexts down, there is nothing to recover
++	 */
++	if (!dev->recovery.hw_init_done)
++		return;
++
+ 	/* chip full reset */
+ 	if (dev->recovery.restart) {
+ 		/* disable WA/WM WDT */
