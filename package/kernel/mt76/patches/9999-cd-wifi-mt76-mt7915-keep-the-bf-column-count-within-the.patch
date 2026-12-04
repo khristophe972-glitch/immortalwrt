@@ -1,0 +1,48 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: mt7915: keep the BF column count within the row
+ count
+
+mt7915_mcu_sta_bfer_vht() sets nrow to 1 for a 160 MHz peer after it
+took ncol from the streams of the peer. mt7915_mcu_sta_bfer_he() does
+not limit ncol_gt_bw80, the column count above 80 MHz, by nrow_gt_bw80.
+The firmware refuses a STA_REC_BF with more columns than rows. A peer
+with more streams at 160 MHz than the row count gets no profile.
+
+Limit the column count to the row count in both pairs, as the driver
+already does below 160 MHz.
+
+Fixes: 89029a85482c ("mt76: mt7915: add Tx beamformer support")
+Link: https://patch.msgid.link/20261125173616.3776951-4-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+(cherry picked from commit 3aa62cede95062054675b1288fe17897971e0c25)
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0212-wifi-mt76-mt7915-keep-the-BF-column-count-within-the.patch.
+Upstream: Felix Fietkau (20261125173616.3776951-4, cherry picked from
+3aa62cede950). Companion of 9999-c1: a 160 MHz peer with more streams than
+rows keeps a column count the firmware accepts. Inert unless explicit or
+implicit beamforming is on: without a beamformer the record is not built
+(implicit_txbf is off by default). Witness: tx_stats' iBF/eBF counts.
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1425,8 +1425,10 @@
+ 		bf->ncol = min_t(u8, nss_mcs, bf->nrow);
+ 		bf->ibf_ncol = bf->ncol;
+ 
+-		if (sta->deflink.bandwidth == IEEE80211_STA_RX_BW_160)
++		if (sta->deflink.bandwidth == IEEE80211_STA_RX_BW_160) {
+ 			bf->nrow = 1;
++			bf->ncol = min_t(u8, bf->ncol, bf->nrow);
++		}
+ 	} else {
+ 		bf->nrow = tx_ant;
+ 		bf->ncol = min_t(u8, nss_mcs, bf->nrow);
+@@ -1494,6 +1496,7 @@
+ 		     pe->phy_cap_info[4]);
+ 
+ 	bf->nrow_gt_bw80 = min_t(int, snd_dim, sts);
++	bf->ncol_gt_bw80 = min_t(u8, bf->ncol_gt_bw80, bf->nrow_gt_bw80);
+ }
+ 
+ static void
