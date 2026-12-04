@@ -1,0 +1,50 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: don't write 802.11 header bits into 802.3 power-save frames
+
+mt7915 sets SUPPORTS_TX_ENCAP_OFFLOAD, so the frames mac80211's txqs
+hold for a station are 802.3 (IEEE80211_TX_CTL_HW_80211_ENCAP) and the
+hardware builds the 802.11 header. mt76_release_buffered_frames()
+dequeues those for a PS-Poll or U-APSD trigger, and mt76_queue_ps_skb()
+treated skb->data as an 802.11 header anyway: MOREDATA went into the
+destination address, and for the last frame of a U-APSD service period
+the EOSP bit went into byte 24 or 30 of the frame, the IPv4 header
+checksum or an IPv6 source address byte.
+
+Skip both writes for 802.3 frames.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0076-wifi-mt76-don-t-write-802.11-header-bits-into-802.3-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/tx.c
++++ b/tx.c
+@@ -443,18 +443,26 @@
+ 	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	/*
++	 * With tx encapsulation offload, mac80211's txqs hold 802.3 frames:
++	 * skb->data is an Ethernet header, and the hardware writes the
++	 * 802.11 one. Writing frame control or QoS bits here would change
++	 * the destination address or the IP header instead.
++	 */
++	bool is_8023 = info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP;
+ 
+ 	info->control.flags |= IEEE80211_TX_CTRL_PS_RESPONSE;
+ 	if (last) {
+ 		info->flags |= IEEE80211_TX_STATUS_EOSP |
+ 			       IEEE80211_TX_CTL_REQ_TX_STATUS;
+ 
+-		if (reason == IEEE80211_FRAME_RELEASE_UAPSD &&
++		if (!is_8023 && reason == IEEE80211_FRAME_RELEASE_UAPSD &&
+ 		    ieee80211_is_data_qos(hdr->frame_control))
+ 			*ieee80211_get_qos_ctl(hdr) |= IEEE80211_QOS_CTL_EOSP;
+ 	}
+ 
+-	mt76_skb_set_moredata(skb, !last || more_data);
++	if (!is_8023)
++		mt76_skb_set_moredata(skb, !last || more_data);
+ 	__mt76_tx_queue_skb(phy, MT_TXQ_PSD, skb, wcid, sta, NULL);
+ }
+ 
