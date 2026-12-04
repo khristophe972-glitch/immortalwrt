@@ -1,0 +1,35 @@
+From: "allen.chien" <yung-lun.chien@mediatek.com>
+Subject: [PATCH] wifi: mt76: clamp channel power to the s8 range
+
+mt76_connac_get_ch_power() computes power as an int from
+2 * ch->max_reg_power and then compares it with target_power through
+min_t(s8, ...), which truncates the value to 8 bits. An out-of-range
+max_reg_power would wrap (e.g. 300 becomes 44) and could lower
+target_power wrongly.
+
+Clamp the value into the s8 range when it is calculated. Regulatory
+limits are far below that range, so valid input is not affected.
+
+Signed-off-by: allen.chien <yung-lun.chien@mediatek.com>
+Link: https://patch.msgid.link/20261111022749.784001-1-jb.tsai@mediatek.com
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+(cherry picked from commit 48ab251ed669f2218f84921e36485a368cbbcad6)
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0203-wifi-mt76-clamp-channel-power-to-the-s8-range.patch.
+Upstream: allen.chien / Felix Fietkau (20261111022749.784001-1, cherry picked
+from 48ab251ed669). Inert with valid regulatory data (limits far below the
+s8 range); it only changes an out-of-range max_reg_power, which would wrap.
+
+---
+--- a/mt76_connac_mcu.c
++++ b/mt76_connac_mcu.c
+@@ -2171,7 +2171,8 @@
+ 
+ 		if (ch->hw_value == chan->hw_value) {
+ 			if (!(ch->flags & IEEE80211_CHAN_DISABLED)) {
+-				int power = 2 * ch->max_reg_power;
++				int power = clamp_t(int, 2 * ch->max_reg_power,
++						    S8_MIN, S8_MAX);
+ 
+ 				if (is_mt7663(dev) && (power > 63 || power < -64))
+ 					power = 63;
