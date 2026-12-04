@@ -1,0 +1,42 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: count consumed rx events against the NAPI budget
+
+mt76_dma_rx_process() counted only the skbs it built. Buffers the
+driver consumes in rx_check (on mt7915 every tx-free and tx status
+event) were recycled without done++, so a poll of a tx-free ring never
+reached its budget: it ran until the ring was empty, up to 511 events
+of up to hundreds of MSDUs each, with BHs off and no cond_resched()
+(PREEMPT_NONE), and refilled the ring only at the end. After a burst
+that's milliseconds of BH-off time on a CPU that also runs RPS backlogs
+and the ifb tasklet.
+
+Count them like frames. A busy tx-free ring then gives NAPI its budget
+back after 64 events, the threaded NAPI loop lets softirqs run and
+resched between polls, and the ring is refilled every 64 events. The
+same events are processed, in the same order.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0086-wifi-mt76-count-consumed-rx-events-against-the-NAPI-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/dma.c
++++ b/dma.c
+@@ -1092,9 +1092,16 @@
+ 			continue;
+ 		}
+ 
++		/*
++		 * Consumed by the driver (tx-free, tx status): work like a
++		 * frame, or a busy tx-free ring is polled until it's empty,
++		 * with BHs off and the ring refilled only at the end.
++		 */
+ 		if (!more && dev->drv->rx_check &&
+-		    !(dev->drv->rx_check(dev, data, len)))
++		    !(dev->drv->rx_check(dev, data, len))) {
++			done++;
+ 			goto free_frag;
++		}
+ 
+ 		skb = napi_build_skb(data, q->buf_size);
+ 		if (!skb)
