@@ -1,0 +1,92 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: mt7915: send the current SM power save mode in
+ STA_REC_HT
+
+mt7915_mcu_sta_ht_tlv() sends the SM power save bits of the HT
+capabilities of the association, which mac80211 does not update when
+the peer changes its mode by an Action frame. A later STA_REC update,
+for example after a firmware reset, thus restores the old mode, from
+which the MT7915 chip takes the stream limit of the peer.
+
+Send the current mode of the peer, as STA_REC_RA and the MMPS update
+already do. For the peer of a station or mesh interface, mac80211 keeps
+the mode disabled, since only a non-AP STA indicates it.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Link: https://patch.msgid.link/20261126182325.2516607-3-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+(cherry picked from commit 791b1baeeac77beaa41e9e08e16b238fca16d8cd)
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0214-wifi-mt76-mt7915-send-the-current-SM-power-save-mode.patch.
+Upstream: Felix Fietkau (20261126182325.2516607-3, cherry picked from 791b1baeeac7).
+Our mt7915_mcu_sta_ht_tlv() takes no vif and does not trim ht_ldpc: the HT
+capability starts from ht_cap.cap and only the SM PS bits are replaced, which
+is what this patch needs.
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1194,19 +1194,40 @@
+ 		HE_MAC(CAP3_RX_CTRL_FRAME_TO_MULTIBSS, elem->mac_cap_info[3]);
+ }
+ 
++static enum mcu_mmps_mode
++mt7915_mcu_get_mmps_mode(enum ieee80211_smps_mode smps)
++{
++	switch (smps) {
++	case IEEE80211_SMPS_OFF:
++		return MCU_MMPS_DISABLE;
++	case IEEE80211_SMPS_STATIC:
++		return MCU_MMPS_STATIC;
++	case IEEE80211_SMPS_DYNAMIC:
++		return MCU_MMPS_DYNAMIC;
++	default:
++		return MCU_MMPS_DISABLE;
++	}
++}
++
+ static void
+ mt7915_mcu_sta_ht_tlv(struct sk_buff *skb, struct ieee80211_sta *sta)
+ {
+ 	struct sta_rec_ht *ht;
+ 	struct tlv *tlv;
++	u16 cap;
+ 
+ 	if (!sta->deflink.ht_cap.ht_supported)
+ 		return;
+ 
++	cap = le16_to_cpu(sta->deflink.ht_cap.cap);
++	u16p_replace_bits(&cap,
++			  mt7915_mcu_get_mmps_mode(sta->deflink.smps_mode),
++			  IEEE80211_HT_CAP_SM_PS);
++
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_HT, sizeof(*ht));
+ 
+ 	ht = (struct sta_rec_ht *)tlv;
+-	ht->ht_cap = cpu_to_le16(sta->deflink.ht_cap.cap);
++	ht->ht_cap = cpu_to_le16(cap);
+ }
+ 
+ static void
+@@ -1577,21 +1598,6 @@
+ 	bfee->fb_identity_matrix = (nrow == 1 && tx_ant == 2);
+ }
+ 
+-static enum mcu_mmps_mode
+-mt7915_mcu_get_mmps_mode(enum ieee80211_smps_mode smps)
+-{
+-	switch (smps) {
+-	case IEEE80211_SMPS_OFF:
+-		return MCU_MMPS_DISABLE;
+-	case IEEE80211_SMPS_STATIC:
+-		return MCU_MMPS_STATIC;
+-	case IEEE80211_SMPS_DYNAMIC:
+-		return MCU_MMPS_DYNAMIC;
+-	default:
+-		return MCU_MMPS_DISABLE;
+-	}
+-}
+-
+ int mt7915_mcu_set_fixed_rate_ctrl(struct mt7915_dev *dev,
+ 				   struct ieee80211_vif *vif,
+ 				   struct ieee80211_sta *sta,
