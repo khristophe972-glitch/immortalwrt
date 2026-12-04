@@ -1,0 +1,48 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: program the VoW band of a new interface
+ on success
+
+Commit 6b7b98627bcc ("wifi: mt76: mt7915: HW ATF support for mt7986+")
+added the mt7915_mcu_set_vow_band() call at the single exit of
+mt7915_add_interface(). Commit c52a151151c1 ("wifi: mt76: mt7915: unwind
+state on add_interface failure") then gave the success path its own
+early return, so the group-to-band mapping is now only sent when adding
+the interface fails, and never for an interface that was actually added.
+
+Send it on the success path only.
+
+Fixes: c52a151151c1 ("wifi: mt76: mt7915: unwind state on add_interface failure")
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0004-wifi-mt76-mt7915-program-the-VoW-band-of-a-new-inter.patch.
+No upstream equivalent in openwrt/mt76 0936617dc5.
+Active on the MT7986 (is_mt7915() false): the group-to-band mapping is sent
+for an interface that was added instead of only when adding it failed.
+MT7986 arms HW ATF/VoW by default (mt7915_vow_init()), so the mapping was
+missing for every real BSS. No runtime witness without MCU tracing
+(CONFIG_FTRACE is off; vow_atf reads 1 either way); the return value is
+ignored, as before, so adding an interface cannot fail because of it.
+
+---
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -284,6 +284,9 @@
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
++	if (!is_mt7915(&dev->mt76))
++		mt7915_mcu_set_vow_band(dev, mvif);
++
+ 	return 0;
+ 
+ err:
+@@ -295,9 +298,6 @@
+ 		phy->monitor_vif = NULL;
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+-	if (!is_mt7915(&dev->mt76))
+-		mt7915_mcu_set_vow_band(dev, mvif);
+-
+ 	return ret;
+ }
+ 
