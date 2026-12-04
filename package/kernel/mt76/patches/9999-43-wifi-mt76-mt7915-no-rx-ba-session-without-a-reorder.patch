@@ -1,0 +1,36 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: no rx BA session without a reorder buffer
+
+mt7915_ampdu_action() ignored mt76_rx_aggr_start() failing (it cannot
+allocate the reorder buffer) and went on to give the firmware the
+recipient entry and accept the session. With SUPPORTS_REORDERING_BUFFER mac80211
+keeps no reorder buffer of its own, so the station's A-MPDUs would then
+be passed on out of order, and CCMP's replay check drops a retried
+frame behind a newer one.
+
+Refuse the session when the reorder buffer can't be set up.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0130-wifi-mt76-mt7915-no-rx-BA-session-without-a-reorder-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1079,8 +1079,14 @@
+ 	mutex_lock(&dev->mt76.mutex);
+ 	switch (action) {
+ 	case IEEE80211_AMPDU_RX_START:
+-		mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn,
+-				   params->buf_size);
++		/*
++		 * With SUPPORTS_REORDERING_BUFFER mac80211 keeps no reorder
++		 * buffer of its own: no session without ours.
++		 */
++		ret = mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn,
++					 params->buf_size);
++		if (ret)
++			break;
+ 		ret = mt7915_mcu_add_rx_ba(dev, params, true);
+ 		break;
+ 	case IEEE80211_AMPDU_RX_STOP:
