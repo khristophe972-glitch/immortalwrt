@@ -1,0 +1,1013 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: TWT as the standard and devices expect it
+
+What the responder did with requests fell short of 802.11ax in ways a device
+would notice, and it had no limits a network could set or anything to show:
+
+- A TWT Teardown's octet reached the driver whole, and anything above 7 was
+  ignored as no such flow. A device saying "all of them" kept its agreements
+  here, and was sent to on a schedule it had stopped keeping. The octet is
+  parsed: the flow ID, another negotiation type left alone, Teardown All.
+- The answer to a request can be lost, and a device asks again. It got Reject.
+  The same terms on the same flow now get Accept and the agreement's next wake
+  time, with nothing sent to the firmware.
+- The device's flow ID was replaced by the lowest free one. It's kept. New
+  terms on a flow replace it, the old agreement out of the firmware first,
+  where they used to make a second flow.
+- A wake duration in TUs was rejected. It's converted, and the device hears
+  back in the unit it asked in.
+- Dictate carried no wake time. Alternate and Dictate now always do, and
+  they're how limits are answered: Dictate to a Demand, Alternate otherwise.
+  Nothing is agreed until the device's next request takes the terms up.
+- Flows of both bands shared one schedule, though each band has its own TSF.
+- A target wake time already gone, or a moment away, is moved on by whole
+  intervals to one the device can still make.
+- A firmware restart drops agreements, and the device went on sleeping by
+  them. It's now told, once mac80211 has put the station back, with a TWT
+  Teardown built here: mac80211's own sender isn't exported.
+
+The firmware reports a station with an agreement as dozing for as long as
+the agreement lasts, whatever it's doing, and sends its frames only during
+its wake periods. With ps_sync the driver would then hold the frames back
+from the firmware the whole time, with one per AC in it. Such a station is
+left out of the hold, and when an agreement begins or ends the hold is worked
+out again, as no event may be coming.
+
+Each radio has limits, in debugfs twt_policy: the longest and shortest wake
+interval, the least wake duration, agreements on the radio and per device,
+and whether trigger-enabled agreements are offered (the firmware triggers in
+their wake periods whether its UL OFDMA is on or not). Longest defaults to
+60 s, as a device that sleeps for minutes can be dropped for not answering.
+twt_status has the radio's agreements and what's happened to requests, and
+twt_teardown ends one or all of a device's agreements and tells it.
+
+KUnit: each of the above, the limits and their parsing, the teardown frame and
+the status lines.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0135-wifi-mt76-mt7915-TWT-as-the-standard-and-devices-exp.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Our tree has no ps_sync switch: mt7915_mcu_sta_ps_hold() holds a station the
+firmware reports dozing, as with the switch on, and leaves out one with a TWT
+agreement; an agreement beginning or ending re-evaluates the hold
+(mt7915_mcu_sta_ps_update(), which has no ps_sync to gate on either). The
+debugfs files are registered where our debugfs.c lists them (after twt_stats):
+we have no spatial_reuse file to anchor them to. twt_lost_iter() is added to
+mt7915_reconfig_complete() beside our BSS colour restore.
+Adapted to the backports 7.2 headers mt76 is built against: the action union
+is anonymous (u.action.action_code, u.action.s1g.variable) and
+IEEE80211_MIN_ACTION_SIZE takes the union member (s1g); the frame is
+MIN_ACTION_SIZE(s1g) + 1, as mac80211's own teardown. A teardown is dropped
+when the radio has no channel (mphy->chandef.chan), which a radio-down
+debugfs write would otherwise dereference.
+Acts on a station with a TWT agreement: not held on a dozing report, its frames
+handed to the firmware for its wake periods. That hold is host-side and live
+under WED for the host's TX only: a flow offloaded to WED/HFO never took it.
+twt_policy/twt_status/twt_teardown show and end the agreements, and a firmware
+restart has the devices told. Witness: debugfs twt_status (counters, flows) and
+twt_policy (max_interval_ms 60000 by default). With no agreement negotiated,
+nothing changes.
+Known gaps, left to their upstream patches: the DEMAND phase check wraps when
+the demanded time is behind the flow's (0144), the debugfs lookup relies on
+the wiphy lock rather than RCU (0211), and a failed firmware ADD after a
+replaced flow answers REJECT with no teardown sent (upstream too).
+
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1357,6 +1357,227 @@
+ DEFINE_DEBUGFS_ATTRIBUTE(fops_rf_regval, mt7915_rf_regval_get,
+ 			 mt7915_rf_regval_set, "0x%08llx\n");
+ 
++static const char * const mt7915_twt_trigger_names[] = {
++	[MT7915_TWT_TRIGGER_ALLOW] = "allow",
++	[MT7915_TWT_TRIGGER_NEVER] = "never",
++};
++
++static int mt7915_twt_policy_show(struct seq_file *s, void *data)
++{
++	struct mt7915_phy *phy = s->private;
++	struct mt7915_dev *dev = phy->dev;
++	const struct mt7915_twt_policy *pol = &phy->twt_policy;
++
++	mutex_lock(&dev->mt76.mutex);
++	seq_printf(s, "min_interval_ms %u\n", pol->min_interval_ms);
++	seq_printf(s, "max_interval_ms %u\n", pol->max_interval_ms);
++	seq_printf(s, "min_wake_dur %u\n",
++		   max_t(u32, pol->min_wake_dur, MT7915_MIN_TWT_DUR));
++	seq_printf(s, "max_flows %u\n", pol->max_flows ?: MT7915_MAX_TWT_AGRT);
++	seq_printf(s, "max_sta_flows %u\n",
++		   pol->max_sta_flows ?: MT7915_MAX_STA_TWT_AGRT);
++	seq_printf(s, "trigger %s\n", mt7915_twt_trigger_names[pol->trigger]);
++	mutex_unlock(&dev->mt76.mutex);
++
++	return 0;
++}
++
++static int mt7915_twt_policy_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mt7915_twt_policy_show, inode->i_private);
++}
++
++/* One setting per write, "<name> <value>": what's asked from now on. It leaves
++ * the agreements devices have, which twt_teardown can end.
++ */
++int mt7915_twt_policy_set(struct mt7915_phy *phy, const char *buf)
++{
++	struct mt7915_twt_policy *pol = &phy->twt_policy;
++	char name[16], value[8];
++	u32 val = 0;
++	int ret = 0, i;
++
++	if (sscanf(buf, "%15s %7s", name, value) != 2)
++		return -EINVAL;
++
++	if (!strcmp(name, "trigger")) {
++		i = match_string(mt7915_twt_trigger_names,
++				 ARRAY_SIZE(mt7915_twt_trigger_names), value);
++		if (i < 0)
++			return -EINVAL;
++		val = i;
++	} else if (sscanf(buf, "%*s %u", &val) != 1) {
++		return -EINVAL;
++	}
++
++	mutex_lock(&phy->dev->mt76.mutex);
++	if (!strcmp(name, "min_interval_ms")) {
++		if (val > 3600000 || (pol->max_interval_ms && val > pol->max_interval_ms))
++			ret = -ERANGE;
++		else
++			pol->min_interval_ms = val;
++	} else if (!strcmp(name, "max_interval_ms")) {
++		if (val > 3600000 || (val && val < pol->min_interval_ms))
++			ret = -ERANGE;
++		else
++			pol->max_interval_ms = val;
++	} else if (!strcmp(name, "min_wake_dur")) {
++		if (val < MT7915_MIN_TWT_DUR || val > U8_MAX)
++			ret = -ERANGE;
++		else
++			pol->min_wake_dur = val;
++	} else if (!strcmp(name, "max_flows")) {
++		if (!val || val > MT7915_MAX_TWT_AGRT)
++			ret = -ERANGE;
++		else
++			pol->max_flows = val;
++	} else if (!strcmp(name, "max_sta_flows")) {
++		if (!val || val > MT7915_MAX_STA_TWT_AGRT)
++			ret = -ERANGE;
++		else
++			pol->max_sta_flows = val;
++	} else if (!strcmp(name, "trigger")) {
++		pol->trigger = val;
++	} else {
++		ret = -EINVAL;
++	}
++	mutex_unlock(&phy->dev->mt76.mutex);
++
++	return ret;
++}
++
++static ssize_t
++mt7915_twt_policy_write(struct file *file, const char __user *userbuf,
++			size_t count, loff_t *ppos)
++{
++	struct seq_file *s = file->private_data;
++	char buf[32];
++	int ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, userbuf, count))
++		return -EFAULT;
++	buf[count] = 0;
++
++	ret = mt7915_twt_policy_set(s->private, buf);
++
++	return ret ? ret : count;
++}
++
++static const struct file_operations mt7915_twt_policy_fops = {
++	.open = mt7915_twt_policy_open,
++	.read = seq_read,
++	.write = mt7915_twt_policy_write,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++/* What the radio has agreed to and how requests have gone, a line each, for
++ * Wi-Fi's page
++ */
++static int mt7915_twt_status_show(struct seq_file *s, void *data)
++{
++	struct mt7915_phy *phy = s->private;
++	struct mt7915_dev *dev = phy->dev;
++	const struct mt7915_twt_counters *c = &phy->twt_counters;
++	struct mt7915_twt_flow *flow;
++
++	mutex_lock(&dev->mt76.mutex);
++	seq_printf(s,
++		   "counters accepted=%u repeated=%u replaced=%u alternate=%u dictate=%u rejected=%u teardown_rx=%u teardown_tx=%u lost=%u\n",
++		   c->accepted, c->repeated, c->replaced, c->alternate,
++		   c->dictate, c->rejected, c->teardown_rx, c->teardown_tx,
++		   c->lost);
++	list_for_each_entry(flow, &dev->twt_list, list) {
++		struct mt7915_sta *msta;
++		struct ieee80211_sta *sta;
++
++		if (flow->band_idx != phy->mt76->band_idx)
++			continue;
++
++		msta = container_of(flow - flow->id, struct mt7915_sta,
++				    twt.flow[0]);
++		sta = container_of((void *)msta, struct ieee80211_sta, drv_priv);
++		seq_printf(s,
++			   "flow sta=%pM id=%u interval_us=%llu wake_us=%u trigger=%u announced=%u protection=%u tsf=%llu age_s=%u\n",
++			   sta->addr, flow->id,
++			   (u64)le16_to_cpu(flow->mantissa) << flow->exp,
++			   flow->duration << 8, flow->trigger, !flow->flowtype,
++			   flow->protection, flow->tsf,
++			   jiffies_to_msecs(jiffies - flow->created) / 1000);
++	}
++	mutex_unlock(&dev->mt76.mutex);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7915_twt_status);
++
++/* "<mac> <flow id|all>": ends agreements and tells the device */
++static ssize_t
++mt7915_twt_teardown_handler(struct wiphy *wiphy, struct file *file, char *buf,
++			    size_t count, void *data)
++{
++	struct mt7915_phy *phy = data;
++	struct mt7915_dev *dev = phy->dev;
++	struct ieee80211_sta *sta;
++	struct mt7915_sta *msta;
++	u8 addr[ETH_ALEN];
++	char which[4];
++	unsigned long mask;
++	unsigned int id;
++	int i;
++
++	if (sscanf(buf, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx %3s", &addr[0], &addr[1],
++		   &addr[2], &addr[3], &addr[4], &addr[5], which) != 7)
++		return -EINVAL;
++
++	sta = ieee80211_find_sta_by_ifaddr(phy->mt76->hw, addr, NULL);
++	if (!sta)
++		return -ENOENT;
++	msta = (struct mt7915_sta *)sta->drv_priv;
++
++	mutex_lock(&dev->mt76.mutex);
++	if (!strcmp(which, "all")) {
++		mask = msta->twt.flowid_mask;
++	} else if (!kstrtouint(which, 10, &id) &&
++		   id < MT7915_MAX_STA_TWT_AGRT) {
++		mask = msta->twt.flowid_mask & BIT(id);
++	} else {
++		mutex_unlock(&dev->mt76.mutex);
++		return -EINVAL;
++	}
++	for_each_set_bit(i, &mask, MT7915_MAX_STA_TWT_AGRT)
++		mt7915_mac_twt_teardown_flow(dev, msta, i);
++	mutex_unlock(&dev->mt76.mutex);
++
++	if (!mask)
++		return -ENOENT;
++
++	for_each_set_bit(i, &mask, MT7915_MAX_STA_TWT_AGRT)
++		mt7915_mac_twt_send_teardown(phy, sta, i);
++
++	return count;
++}
++
++static ssize_t
++mt7915_twt_teardown_write(struct file *file, const char __user *userbuf,
++			  size_t count, loff_t *ppos)
++{
++	struct mt7915_phy *phy = file->private_data;
++	char buf[32];
++
++	return wiphy_locked_debugfs_write(phy->mt76->hw->wiphy, file, buf,
++					  sizeof(buf), userbuf, count,
++					  mt7915_twt_teardown_handler, phy);
++}
++
++static const struct file_operations mt7915_twt_teardown_fops = {
++	.open = simple_open,
++	.write = mt7915_twt_teardown_write,
++	.llseek = default_llseek,
++};
++
+ int mt7915_init_debugfs(struct mt7915_phy *phy)
+ {
+ 	struct mt7915_dev *dev = phy->dev;
+@@ -1390,6 +1611,10 @@
+ 			    &mt7915_txpower_path_fops);
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "twt_stats", dir,
+ 				    mt7915_twt_stats);
++	debugfs_create_file("twt_policy", 0600, dir, phy, &mt7915_twt_policy_fops);
++	debugfs_create_file("twt_status", 0400, dir, phy, &mt7915_twt_status_fops);
++	debugfs_create_file("twt_teardown", 0200, dir, phy,
++			    &mt7915_twt_teardown_fops);
+ 	debugfs_create_file("rf_regval", 0600, dir, dev, &fops_rf_regval);
+ 	debugfs_create_u32("rx_event_frags", 0400, dir, &dev->rx_event_frags);
+ 	if (!is_mt7915(&dev->mt76))
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -404,6 +404,11 @@
+ 	struct wiphy *wiphy = hw->wiphy;
+ 	struct mt7915_dev *dev = phy->dev;
+ 
++	/* devices that sleep longer than this miss what keeps them on the
++	 * network: hostapd's inactivity poll and group rekey
++	 */
++	phy->twt_policy.max_interval_ms = 60000;
++
+ 	hw->queues = 4;
+ 	hw->max_rx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HE;
+ 	hw->max_tx_aggregation_subframes = IEEE80211_MAX_AMPDU_BUF_HE;
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1631,6 +1631,8 @@
+ 		msta = container_of(flow - flow->id, struct mt7915_sta,
+ 				    twt.flow[0]);
+ 		msta->twt.flowid_mask &= ~BIT(flow->id);
++		/* the device still sleeps by it: reconfig_complete tells it */
++		msta->twt.lost_mask |= BIT(flow->id);
+ 		list_del_init(&flow->list);
+ 	}
+ 
+@@ -2557,100 +2559,198 @@
+ 	return duration << 8;
+ }
+ 
++/* Where a new flow's wake period goes: the first gap long enough among its
++ * band's flows, in start order. A band's TSF is its own, so another band's
++ * flows are no reason to move. Offsets only keep wake periods apart for flows
++ * whose intervals are multiples of each other; the others meet now and then,
++ * which is allowed.
++ */
+ static u64
+ mt7915_mac_twt_sched_list_add(struct mt7915_dev *dev,
+ 			      struct mt7915_twt_flow *flow)
+ {
+-	struct mt7915_twt_flow *iter, *iter_next;
+-	u32 duration = flow->duration << 8;
+-	u64 start_tsf;
+-
+-	iter = list_first_entry_or_null(&dev->twt_list,
+-					struct mt7915_twt_flow, list);
+-	if (!iter || !iter->sched || iter->start_tsf > duration) {
+-		/* add flow as first entry in the list */
+-		list_add(&flow->list, &dev->twt_list);
+-		return 0;
+-	}
++	struct mt7915_twt_flow *iter, *pos = NULL;
++	u32 duration = mt7915_mac_twt_duration_align(flow->duration);
++	u64 start_tsf = 0;
+ 
+-	list_for_each_entry_safe(iter, iter_next, &dev->twt_list, list) {
+-		start_tsf = iter->start_tsf +
+-			    mt7915_mac_twt_duration_align(iter->duration);
+-		if (list_is_last(&iter->list, &dev->twt_list))
++	list_for_each_entry(iter, &dev->twt_list, list) {
++		if (!iter->sched || iter->band_idx != flow->band_idx)
++			continue;
++		if (iter->start_tsf > start_tsf + duration)
+ 			break;
+ 
+-		if (!iter_next->sched ||
+-		    iter_next->start_tsf > start_tsf + duration) {
+-			list_add(&flow->list, &iter->list);
+-			goto out;
+-		}
++		start_tsf = iter->start_tsf +
++			    mt7915_mac_twt_duration_align(iter->duration);
++		pos = iter;
+ 	}
+ 
+-	/* add flow as last entry in the list */
+-	list_add_tail(&flow->list, &dev->twt_list);
+-out:
++	list_add(&flow->list, pos ? &pos->list : &dev->twt_list);
++
+ 	return start_tsf;
+ }
+ 
++/* A request's wake duration in the firmware's unit of 256 us (1 TU is 4) */
++static u32 mt7915_mac_twt_req_dur(struct ieee80211_twt_setup *twt)
++{
++	struct ieee80211_twt_params *twt_agrt = (void *)twt->params;
++	u32 dur = twt_agrt->min_twt_dur;
++
++	return twt->control & IEEE80211_TWT_CONTROL_WAKE_DUR_UNIT ? dur * 4 : dur;
++}
++
++static u64 mt7915_mac_twt_req_interval(struct ieee80211_twt_params *twt_agrt)
++{
++	u8 exp = FIELD_GET(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP,
++			   le16_to_cpu(twt_agrt->req_type));
++
++	return (u64)le16_to_cpu(twt_agrt->mantissa) << exp;
++}
++
++/* The nearest interval the fields can hold on the side the limit needs */
++static void mt7915_mac_twt_set_interval(struct ieee80211_twt_params *twt_agrt,
++					u64 interval, bool round_up)
++{
++	u64 mantissa = interval;
++	u8 exp = 0;
++
++	while (mantissa > U16_MAX) {
++		exp++;
++		mantissa = interval >> exp;
++		if (round_up && mantissa << exp < interval)
++			mantissa++;
++	}
++
++	twt_agrt->mantissa = cpu_to_le16(mantissa);
++	twt_agrt->req_type &= ~cpu_to_le16(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP);
++	twt_agrt->req_type |=
++		le16_encode_bits(exp, IEEE80211_TWT_REQTYPE_WAKE_INT_EXP);
++}
++
+ static int mt7915_mac_check_twt_req(struct ieee80211_twt_setup *twt)
+ {
+ 	struct ieee80211_twt_params *twt_agrt;
+ 	u64 interval, duration;
+-	u16 mantissa;
+-	u8 exp;
+ 
+ 	/* only individual agreement supported */
+ 	if (twt->control & IEEE80211_TWT_CONTROL_NEG_TYPE_BROADCAST)
+ 		return -EOPNOTSUPP;
+ 
+-	/* only 256us unit supported */
+-	if (twt->control & IEEE80211_TWT_CONTROL_WAKE_DUR_UNIT)
+-		return -EOPNOTSUPP;
+-
+ 	twt_agrt = (struct ieee80211_twt_params *)twt->params;
+ 
+ 	/* explicit agreement not supported */
+ 	if (!(twt_agrt->req_type & cpu_to_le16(IEEE80211_TWT_REQTYPE_IMPLICIT)))
+ 		return -EOPNOTSUPP;
+ 
+-	exp = FIELD_GET(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP,
+-			le16_to_cpu(twt_agrt->req_type));
+-	mantissa = le16_to_cpu(twt_agrt->mantissa);
+-	duration = twt_agrt->min_twt_dur << 8;
++	duration = (u64)mt7915_mac_twt_req_dur(twt) << 8;
+ 
+-	interval = (u64)mantissa << exp;
+-	if (interval <= duration)
++	/* a station awake for its whole interval never sleeps */
++	interval = mt7915_mac_twt_req_interval(twt_agrt);
++	if (!interval || interval <= duration)
+ 		return -EOPNOTSUPP;
+ 
+ 	return 0;
+ }
+ 
++/* Brings a request within the radio's policy; true if that changed it */
++static bool mt7915_mac_twt_apply_policy(struct mt7915_phy *phy,
++					struct ieee80211_twt_setup *twt)
++{
++	struct ieee80211_twt_params *twt_agrt = (void *)twt->params;
++	const struct mt7915_twt_policy *pol = &phy->twt_policy;
++	bool in_tu = twt->control & IEEE80211_TWT_CONTROL_WAKE_DUR_UNIT;
++	u32 dur = mt7915_mac_twt_req_dur(twt);
++	u32 floor = max_t(u32, pol->min_wake_dur, MT7915_MIN_TWT_DUR);
++	u64 interval = mt7915_mac_twt_req_interval(twt_agrt);
++	u64 limit;
++	bool changed = false;
++
++	if (dur < floor || dur > U8_MAX) {
++		dur = clamp_t(u32, dur, floor, U8_MAX);
++		twt_agrt->min_twt_dur = in_tu ? DIV_ROUND_UP(dur, 4) : dur;
++		if (twt_agrt->min_twt_dur * (in_tu ? 4 : 1) > U8_MAX)
++			twt_agrt->min_twt_dur = U8_MAX / 4;
++		dur = mt7915_mac_twt_req_dur(twt);
++		changed = true;
++	}
++
++	limit = (u64)pol->max_interval_ms * USEC_PER_MSEC;
++	if (limit && interval > limit) {
++		interval = limit;
++		mt7915_mac_twt_set_interval(twt_agrt, interval, false);
++		changed = true;
++	}
++
++	limit = (u64)pol->min_interval_ms * USEC_PER_MSEC;
++	/* and it still has to leave the device time to sleep */
++	limit = max_t(u64, limit, ((u64)dur << 8) + 1);
++	if (interval < limit) {
++		mt7915_mac_twt_set_interval(twt_agrt, limit, true);
++		changed = true;
++	}
++
++	if ((twt_agrt->req_type & cpu_to_le16(IEEE80211_TWT_REQTYPE_TRIGGER)) &&
++	    pol->trigger == MT7915_TWT_TRIGGER_NEVER) {
++		twt_agrt->req_type &= ~cpu_to_le16(IEEE80211_TWT_REQTYPE_TRIGGER);
++		changed = true;
++	}
++
++	return changed;
++}
++
++/* The same agreement as one the station has. It asks again when our answer
++ * was lost, and the answer to that is the same answer.
++ */
+ static bool
+-mt7915_mac_twt_param_equal(struct mt7915_sta *msta,
+-			   struct ieee80211_twt_params *twt_agrt)
++mt7915_mac_twt_param_equal(struct mt7915_twt_flow *f,
++			   struct ieee80211_twt_setup *twt,
++			   enum ieee80211_twt_setup_cmd cmd, u64 interval)
+ {
++	struct ieee80211_twt_params *twt_agrt = (void *)twt->params;
+ 	u16 type = le16_to_cpu(twt_agrt->req_type);
+-	u8 exp;
+-	int i;
++	u8 exp = FIELD_GET(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP, type);
++	u64 rem;
+ 
+-	exp = FIELD_GET(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP, type);
+-	for (i = 0; i < MT7915_MAX_STA_TWT_AGRT; i++) {
+-		struct mt7915_twt_flow *f;
++	/* a demanded time is part of the terms, as a phase of the interval */
++	if (cmd == TWT_SETUP_CMD_DEMAND) {
++		div64_u64_rem(le64_to_cpu(twt_agrt->twt) - f->tsf, interval, &rem);
++		if (rem)
++			return false;
++	}
++
++	return f->duration == mt7915_mac_twt_req_dur(twt) &&
++	       f->mantissa == twt_agrt->mantissa &&
++	       f->exp == exp &&
++	       f->protection == !!(type & IEEE80211_TWT_REQTYPE_PROTECTION) &&
++	       f->flowtype == !!(type & IEEE80211_TWT_REQTYPE_FLOWTYPE) &&
++	       f->trigger == !!(type & IEEE80211_TWT_REQTYPE_TRIGGER);
++}
+ 
+-		if (!(msta->twt.flowid_mask & BIT(i)))
+-			continue;
++/* The first target wake time on the flow's slot that the device can still
++ * make. An answer takes a moment to reach it, and a demanded time may be past.
++ */
++static u64 mt7915_mac_twt_next_tsf(u64 curr_tsf, u64 base, u64 interval)
++{
++	u64 earliest = curr_tsf + MT7915_TWT_MIN_LEAD_US;
+ 
+-		f = &msta->twt.flow[i];
+-		if (f->duration == twt_agrt->min_twt_dur &&
+-		    f->mantissa == twt_agrt->mantissa &&
+-		    f->exp == exp &&
+-		    f->protection == !!(type & IEEE80211_TWT_REQTYPE_PROTECTION) &&
+-		    f->flowtype == !!(type & IEEE80211_TWT_REQTYPE_FLOWTYPE) &&
+-		    f->trigger == !!(type & IEEE80211_TWT_REQTYPE_TRIGGER))
+-			return true;
+-	}
++	if (base >= earliest)
++		return base;
++
++	return base + div64_u64(earliest - base + interval - 1, interval) * interval;
++}
++
++/* How many agreements a radio has: the table is the device's, the limit the
++ * radio's
++ */
++static int mt7915_mac_twt_count(struct mt7915_dev *dev, u8 band_idx)
++{
++	struct mt7915_twt_flow *iter;
++	int n = 0;
+ 
+-	return false;
++	list_for_each_entry(iter, &dev->twt_list, list)
++		if (iter->band_idx == band_idx)
++			n++;
++
++	return n;
+ }
+ 
+ void mt7915_mac_add_twt_setup(struct ieee80211_hw *hw,
+@@ -2660,73 +2760,103 @@
+ 	enum ieee80211_twt_setup_cmd setup_cmd = TWT_SETUP_CMD_REJECT;
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	struct ieee80211_twt_params *twt_agrt = (void *)twt->params;
+-	u16 req_type = le16_to_cpu(twt_agrt->req_type);
+ 	enum ieee80211_twt_setup_cmd sta_setup_cmd;
++	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	u16 req_type = le16_to_cpu(twt_agrt->req_type);
+ 	struct mt7915_twt_flow *flow;
+-	int flowid, table_id;
+-	u8 exp;
++	u64 interval, curr_tsf;
++	int flowid, table_id, flows;
+ 
+-	if (mt7915_mac_check_twt_req(twt))
+-		goto out;
++	sta_setup_cmd = FIELD_GET(IEEE80211_TWT_REQTYPE_SETUP_CMD, req_type);
++	flowid = FIELD_GET(IEEE80211_TWT_REQTYPE_FLOWID, req_type);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+-	if (dev->twt.n_agrt == MT7915_MAX_TWT_AGRT)
++	if (mt7915_mac_check_twt_req(twt))
+ 		goto unlock;
+ 
+-	if (hweight8(msta->twt.flowid_mask) == ARRAY_SIZE(msta->twt.flow))
++	flow = &msta->twt.flow[flowid];
++
++	interval = mt7915_mac_twt_req_interval(twt_agrt);
++	curr_tsf = __mt7915_get_tsf(hw, msta->vif);
++
++	/* a request for the flow it has, terms and all: it didn't hear us */
++	if ((msta->twt.flowid_mask & BIT(flowid)) &&
++	    mt7915_mac_twt_param_equal(flow, twt, sta_setup_cmd, interval)) {
++		twt_agrt->twt =
++			cpu_to_le64(mt7915_mac_twt_next_tsf(curr_tsf, flow->tsf,
++							    interval));
++		setup_cmd = TWT_SETUP_CMD_ACCEPT;
++		phy->twt_counters.repeated++;
+ 		goto unlock;
++	}
+ 
+-	if (twt_agrt->min_twt_dur < MT7915_MIN_TWT_DUR) {
+-		setup_cmd = TWT_SETUP_CMD_DICTATE;
+-		twt_agrt->min_twt_dur = MT7915_MIN_TWT_DUR;
++	if (mt7915_mac_twt_apply_policy(phy, twt)) {
++		interval = mt7915_mac_twt_req_interval(twt_agrt);
++		twt_agrt->twt = cpu_to_le64(mt7915_mac_twt_next_tsf(curr_tsf, 0,
++								    interval));
++		/* no agreement yet: the next request can take these terms up */
++		setup_cmd = sta_setup_cmd == TWT_SETUP_CMD_DEMAND ?
++			    TWT_SETUP_CMD_DICTATE : TWT_SETUP_CMD_ALTERNATE;
+ 		goto unlock;
+ 	}
+ 
+-	flowid = ffs(~msta->twt.flowid_mask) - 1;
+-	twt_agrt->req_type &= ~cpu_to_le16(IEEE80211_TWT_REQTYPE_FLOWID);
+-	twt_agrt->req_type |= le16_encode_bits(flowid,
+-					       IEEE80211_TWT_REQTYPE_FLOWID);
++	/* new terms for a flow it has replace them */
++	if (msta->twt.flowid_mask & BIT(flowid)) {
++		mt7915_mac_twt_teardown_flow(dev, msta, flowid);
++		phy->twt_counters.replaced++;
++	}
+ 
+-	table_id = ffs(~dev->twt.table_mask) - 1;
+-	exp = FIELD_GET(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP, req_type);
+-	sta_setup_cmd = FIELD_GET(IEEE80211_TWT_REQTYPE_SETUP_CMD, req_type);
++	if (dev->twt.n_agrt == MT7915_MAX_TWT_AGRT)
++		goto unlock;
+ 
+-	if (mt7915_mac_twt_param_equal(msta, twt_agrt))
++	flows = mt7915_mac_twt_count(dev, phy->mt76->band_idx);
++	if (phy->twt_policy.max_flows && flows >= phy->twt_policy.max_flows)
+ 		goto unlock;
+ 
+-	flow = &msta->twt.flow[flowid];
++	flows = hweight8(msta->twt.flowid_mask);
++	if (flows == ARRAY_SIZE(msta->twt.flow) ||
++	    (phy->twt_policy.max_sta_flows &&
++	     flows >= phy->twt_policy.max_sta_flows))
++		goto unlock;
++
++	table_id = ffs(~dev->twt.table_mask) - 1;
++
+ 	memset(flow, 0, sizeof(*flow));
+ 	INIT_LIST_HEAD(&flow->list);
+ 	flow->wcid = msta->wcid.idx;
+ 	flow->table_id = table_id;
+ 	flow->id = flowid;
+-	flow->duration = twt_agrt->min_twt_dur;
++	flow->band_idx = phy->mt76->band_idx;
++	flow->created = jiffies;
++	flow->duration = mt7915_mac_twt_req_dur(twt);
+ 	flow->mantissa = twt_agrt->mantissa;
+-	flow->exp = exp;
++	flow->exp = FIELD_GET(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP, req_type);
+ 	flow->protection = !!(req_type & IEEE80211_TWT_REQTYPE_PROTECTION);
+ 	flow->flowtype = !!(req_type & IEEE80211_TWT_REQTYPE_FLOWTYPE);
+ 	flow->trigger = !!(req_type & IEEE80211_TWT_REQTYPE_TRIGGER);
+ 
+ 	if (sta_setup_cmd == TWT_SETUP_CMD_REQUEST ||
+ 	    sta_setup_cmd == TWT_SETUP_CMD_SUGGEST) {
+-		u64 interval = (u64)le16_to_cpu(twt_agrt->mantissa) << exp;
+-		u64 flow_tsf, curr_tsf, rem;
+-
+ 		flow->sched = true;
+ 		flow->start_tsf = mt7915_mac_twt_sched_list_add(dev, flow);
+-		curr_tsf = __mt7915_get_tsf(hw, msta->vif);
+-		div64_u64_rem(curr_tsf - flow->start_tsf, interval, &rem);
+-		flow_tsf = curr_tsf + interval - rem;
+-		twt_agrt->twt = cpu_to_le64(flow_tsf);
++		twt_agrt->twt =
++			cpu_to_le64(mt7915_mac_twt_next_tsf(curr_tsf,
++							    flow->start_tsf,
++							    interval));
+ 	} else {
++		/* its phase, from a time the firmware can still use */
++		twt_agrt->twt =
++			cpu_to_le64(mt7915_mac_twt_next_tsf(curr_tsf,
++							    le64_to_cpu(twt_agrt->twt),
++							    interval));
+ 		list_add_tail(&flow->list, &dev->twt_list);
+ 	}
+ 	flow->tsf = le64_to_cpu(twt_agrt->twt);
+ 
+ 	if (mt7915_mcu_twt_agrt_update(dev, msta->vif, flow, MCU_TWT_AGRT_ADD)) {
+-		list_del(&flow->list);
++		list_del_init(&flow->list);
+ 		goto unlock;
+ 	}
+ 
+@@ -2734,10 +2864,25 @@
+ 	dev->twt.table_mask |= BIT(table_id);
+ 	msta->twt.flowid_mask |= BIT(flowid);
+ 	dev->twt.n_agrt++;
++	mt7915_mcu_sta_ps_update(dev, msta);
+ 
+ unlock:
++	switch (setup_cmd) {
++	case TWT_SETUP_CMD_ACCEPT:
++		phy->twt_counters.accepted++;
++		break;
++	case TWT_SETUP_CMD_ALTERNATE:
++		phy->twt_counters.alternate++;
++		break;
++	case TWT_SETUP_CMD_DICTATE:
++		phy->twt_counters.dictate++;
++		break;
++	default:
++		phy->twt_counters.rejected++;
++		break;
++	}
+ 	mutex_unlock(&dev->mt76.mutex);
+-out:
++
+ 	twt_agrt->req_type &= ~cpu_to_le16(IEEE80211_TWT_REQTYPE_SETUP_CMD);
+ 	twt_agrt->req_type |=
+ 		le16_encode_bits(setup_cmd, IEEE80211_TWT_REQTYPE_SETUP_CMD);
+@@ -2770,4 +2915,64 @@
+ 	msta->twt.flowid_mask &= ~BIT(flowid);
+ 	dev->twt.table_mask &= ~BIT(flow->table_id);
+ 	dev->twt.n_agrt--;
++	mt7915_mcu_sta_ps_update(dev, msta);
++}
++
++/* Tells a device an agreement is over, so that it stops sleeping by it. The
++ * frame is the same as mac80211's own teardown, which it doesn't export. S1G
++ * action frames aren't robust: they go unencrypted, with MFP too.
++ */
++static struct sk_buff *
++mt7915_mac_twt_teardown_skb(struct ieee80211_hw *hw, const u8 *da, const u8 *sa,
++			    u8 flowid)
++{
++	int len = IEEE80211_MIN_ACTION_SIZE(s1g) + 1;
++	struct ieee80211_mgmt *mgmt;
++	struct sk_buff *skb;
++
++	skb = dev_alloc_skb(hw->extra_tx_headroom + len);
++	if (!skb)
++		return NULL;
++
++	skb_reserve(skb, hw->extra_tx_headroom);
++	mgmt = skb_put_zero(skb, len);
++	mgmt->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
++					  IEEE80211_STYPE_ACTION);
++	memcpy(mgmt->da, da, ETH_ALEN);
++	memcpy(mgmt->sa, sa, ETH_ALEN);
++	memcpy(mgmt->bssid, sa, ETH_ALEN);
++	mgmt->u.action.category = WLAN_CATEGORY_S1G;
++	mgmt->u.action.action_code = WLAN_S1G_TWT_TEARDOWN;
++	mgmt->u.action.s1g.variable[0] = flowid;
++
++	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_INTFL_DONT_ENCRYPT;
++	skb->priority = 7;
++	skb_set_queue_mapping(skb, IEEE80211_AC_VO);
++
++	return skb;
++}
++
++void mt7915_mac_twt_send_teardown(struct mt7915_phy *phy,
++				  struct ieee80211_sta *sta, u8 flowid)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct ieee80211_vif *vif = container_of((void *)msta->vif,
++						 struct ieee80211_vif, drv_priv);
++	struct mt76_phy *mphy = phy->mt76;
++	struct ieee80211_hw *hw = mphy->hw;
++	struct sk_buff *skb;
++
++	if (!mphy->chandef.chan)
++		return;
++
++	skb = mt7915_mac_twt_teardown_skb(hw, sta->addr, vif->addr, flowid);
++	if (!skb)
++		return;
++
++	rcu_read_lock();
++	if (ieee80211_tx_prepare_skb(hw, vif, skb, mphy->chandef.chan->band, NULL)) {
++		mt76_tx(mphy, sta, &msta->wcid, skb);
++		phy->twt_counters.teardown_tx++;
++	}
++	rcu_read_unlock();
+ }
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1945,9 +1945,23 @@
+ {
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++	struct mt7915_phy *phy = mt7915_hw_phy(hw);
++	int i;
+ 
++	/* the frame's whole octet: only the low bits are a flow ID, and a
++	 * device that says all of them stops sleeping by any
++	 */
+ 	mutex_lock(&dev->mt76.mutex);
+-	mt7915_mac_twt_teardown_flow(dev, msta, flowid);
++	if (flowid & MT7915_TWT_TEARDOWN_ALL) {
++		for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++)
++			mt7915_mac_twt_teardown_flow(dev, msta, i);
++		phy->twt_counters.teardown_rx++;
++	} else if (!(flowid & MT7915_TWT_TEARDOWN_NEG_TYPE)) {
++		flowid &= MT7915_TWT_TEARDOWN_FLOWID;
++		if (msta->twt.flowid_mask & BIT(flowid))
++			phy->twt_counters.teardown_rx++;
++		mt7915_mac_twt_teardown_flow(dev, msta, flowid);
++	}
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+@@ -2069,6 +2083,22 @@
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
++/* The restarted firmware has no TWT agreements: a station that still sleeps by
++ * one would miss what's sent outside its wake periods, and no one tells it else.
++ */
++static void mt7915_twt_lost_iter(void *data, struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt7915_phy *phy = data;
++	unsigned long lost = xchg(&msta->twt.lost_mask, 0);
++	int i;
++
++	for_each_set_bit(i, &lost, MT7915_MAX_STA_TWT_AGRT) {
++		mt7915_mac_twt_send_teardown(phy, sta, i);
++		phy->twt_counters.lost++;
++	}
++}
++
+ static void
+ mt7915_reconfig_complete(struct ieee80211_hw *hw,
+ 			 enum ieee80211_reconfig_type reconfig_type)
+@@ -2082,6 +2112,10 @@
+ 		mt7915_bss_color_restore(phy);
+ 
+ 	ieee80211_wake_queues(hw);
++
++	if (reconfig_type == IEEE80211_RECONFIG_TYPE_RESTART)
++		ieee80211_iterate_stations_atomic(hw, mt7915_twt_lost_iter, phy);
++
+ 	ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+ 				     MT7915_WATCHDOG_TIME);
+ }
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -631,6 +631,16 @@
+ 	spin_unlock_bh(&msta->ps.lock);
+ }
+ 
++/* Whether the driver holds a dozing station's frames. A station with a TWT
++ * agreement stays out of it: the firmware reports it as dozing for as long as
++ * the agreement lasts, whatever it's doing, and sends its frames only in its
++ * wake periods, so they have to be in the firmware by then rather than here.
++ */
++static bool mt7915_mcu_sta_ps_hold(struct mt7915_sta *msta, bool dozing)
++{
++	return dozing && !READ_ONCE(msta->twt.flowid_mask);
++}
++
+ static void
+ mt7915_mcu_rx_ps_sync(struct mt7915_dev *dev, struct sk_buff *skb)
+ {
+@@ -661,9 +671,21 @@
+ 
+ 	/* our tree has no ps_sync switch: a station the firmware reports
+ 	 * dozing is held, which is the switch on, its upstream default since
+-	 * milkflint 0110
++	 * milkflint 0110; a station with a TWT agreement is the exception
+ 	 */
+-	mt76_sta_ps_transition(&dev->mt76, wcid, dozing);
++	mt76_sta_ps_transition(&dev->mt76, wcid, mt7915_mcu_sta_ps_hold(
++			       container_of(wcid, struct mt7915_sta, wcid), dozing));
++}
++
++/* An agreement began or ended, which changes whether the station's frames are
++ * held: it can be dozing right now with no event to come.
++ */
++void mt7915_mcu_sta_ps_update(struct mt7915_dev *dev, struct mt7915_sta *msta)
++{
++	bool hold = mt7915_mcu_sta_ps_hold(msta, READ_ONCE(msta->ps.dozing));
++
++	if (hold != test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags))
++		mt76_sta_ps_transition(&dev->mt76, &msta->wcid, hold);
+ }
+ 
+ static void
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -75,6 +75,12 @@
+ #define MT7915_MAX_TWT_AGRT		16
+ #define MT7915_MAX_STA_TWT_AGRT		8
+ #define MT7915_MIN_TWT_DUR 64
++/* a target wake time this close is already gone when the device hears of it */
++#define MT7915_TWT_MIN_LEAD_US		10000
++/* the octet of a TWT Teardown frame */
++#define MT7915_TWT_TEARDOWN_FLOWID	GENMASK(2, 0)
++#define MT7915_TWT_TEARDOWN_NEG_TYPE	GENMASK(6, 5)
++#define MT7915_TWT_TEARDOWN_ALL		BIT(7)
+ #define MT7915_MAX_QUEUE		(MT_RXQ_BAND2 + __MT_MCUQ_MAX + 2)
+ 
+ #define MT7915_WED_RX_TOKEN_SIZE	12288
+@@ -126,10 +132,43 @@
+ 	u8 exp;
+ 	u8 table_id;
+ 	u8 id;
++	u8 band_idx;
+ 	u8 protection:1;
+ 	u8 flowtype:1;
+ 	u8 trigger:1;
+ 	u8 sched:1;
++	unsigned long created;	/* jiffies, for debugfs */
++};
++
++/* Trigger-enabled agreements: the device sends when the AP asks during its wake
++ * periods. The firmware does ask, whether or not its UL OFDMA is on.
++ */
++enum mt7915_twt_trigger {
++	MT7915_TWT_TRIGGER_ALLOW,
++	MT7915_TWT_TRIGGER_NEVER,
++};
++
++/* What a radio agrees to of what devices ask for (debugfs twt_policy) */
++struct mt7915_twt_policy {
++	u32 min_interval_ms;	/* shortest wake interval, 0: no limit */
++	u32 max_interval_ms;	/* longest, 0: no limit */
++	u8 min_wake_dur;	/* 256 us units, at least MT7915_MIN_TWT_DUR */
++	u8 max_flows;		/* on the radio, up to MT7915_MAX_TWT_AGRT */
++	u8 max_sta_flows;	/* per device, up to MT7915_MAX_STA_TWT_AGRT */
++	u8 trigger;		/* enum mt7915_twt_trigger */
++};
++
++/* What has happened to requests on a radio (debugfs twt_status) */
++struct mt7915_twt_counters {
++	u32 accepted;
++	u32 repeated;	/* a request for the agreement it already has */
++	u32 replaced;	/* new terms for a flow it already has */
++	u32 alternate;
++	u32 dictate;
++	u32 rejected;
++	u32 teardown_rx;
++	u32 teardown_tx;
++	u32 lost;	/* dropped by a firmware restart */
+ };
+ 
+ DECLARE_EWMA(avg_signal, 10, 8)
+@@ -161,6 +200,7 @@
+ 
+ 	struct {
+ 		u8 flowid_mask;
++		u8 lost_mask;	/* a firmware restart dropped them: tell the device */
+ 		struct mt7915_twt_flow flow[MT7915_MAX_STA_TWT_AGRT];
+ 	} twt;
+ 
+@@ -258,6 +298,9 @@
+ 	/* full reset done, mac80211's restart not yet: no new stations */
+ 	bool restart_pending:1;
+ 
++	struct mt7915_twt_policy twt_policy;
++	struct mt7915_twt_counters twt_counters;
++
+ #ifdef CONFIG_NL80211_TESTMODE
+ 	struct {
+ 		u32 *reg_backup;
+@@ -743,6 +786,10 @@
+ void mt7915_mac_twt_teardown_flow(struct mt7915_dev *dev,
+ 				  struct mt7915_sta *msta,
+ 				  u8 flowid);
++void mt7915_mac_twt_send_teardown(struct mt7915_phy *phy,
++				  struct ieee80211_sta *sta, u8 flowid);
++int mt7915_twt_policy_set(struct mt7915_phy *phy, const char *buf);
++void mt7915_mcu_sta_ps_update(struct mt7915_dev *dev, struct mt7915_sta *msta);
+ void mt7915_mac_add_twt_setup(struct ieee80211_hw *hw,
+ 			      struct ieee80211_sta *sta,
+ 			      struct ieee80211_twt_setup *twt);
