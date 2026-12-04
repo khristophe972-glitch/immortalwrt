@@ -1,0 +1,67 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: bounds-check rx header padding and RF register replies
+
+mt7915_mac_fill_rx() checks each rx descriptor group against the buffer,
+but adds the header padding (2 * HDR_OFFSET) after those checks. With
+more padding than bytes left, skb_pull() returned NULL without pulling
+and the frame was parsed starting inside the descriptor. A failed header
+translation also read the type at byte 12 and moved 16 bytes for a VLAN
+tag without checking the frame had them. Drop such frames.
+
+Reported as suggestions by another review; checked in the code. Neither
+can be set from the air: the descriptor comes from the chip.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0084-wifi-mt76-mt7915-bounds-check-rx-header-padding-and-.patch, its
+KUnit part dropped (we do not build tests/); its mt7915_mcu_rf_regval()
+guard is already in our pin (skb->len < 8 + sizeof(__le32)), so only
+the mt7915/mac.c part is taken. Adapted: the padding is refused with
+>= as well when it fills the linear buffer exactly (nothing is left to
+parse), and the morefrags path checks that the Ethernet header
+mt76_connac2_reverse_frag0_hdr_trans() reads at data + hdr_gap is linear.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -467,6 +467,10 @@
+ 	}
+ 
+ 	hdr_gap = (u8 *)rxd - skb->data + 2 * remove_pad;
++	/* the padding is counted after the bounds checks above */
++	if (hdr_gap >= skb_headlen(skb))
++		return -EINVAL;
++
+ 	if (hdr_trans && ieee80211_has_morefrags(fc)) {
+ 		struct ieee80211_vif *vif;
+ 		int err;
+@@ -474,6 +478,10 @@
+ 		if (!msta || !msta->vif)
+ 			return -EINVAL;
+ 
++		/* the Ethernet header is read at data + hdr_gap */
++		if (hdr_gap + ETH_HLEN > skb_headlen(skb))
++			return -EINVAL;
++
+ 		vif = container_of((void *)msta->vif, struct ieee80211_vif,
+ 				   drv_priv);
+ 		err = mt76_connac2_reverse_frag0_hdr_trans(vif, skb, hdr_gap);
+@@ -496,6 +504,9 @@
+ 			 * pattern did not match, or if a VLAN header was
+ 			 * detected.
+ 			 */
++			if (skb_headlen(skb) < ETH_HLEN)
++				return -EINVAL;
++
+ 			pad_start = 12;
+ 			if (get_unaligned_be16(skb->data + pad_start) == ETH_P_8021Q)
+ 				pad_start += 4;
+@@ -504,6 +515,9 @@
+ 		}
+ 
+ 		if (pad_start) {
++			if (skb_headlen(skb) < pad_start + 2)
++				return -EINVAL;
++
+ 			memmove(skb->data + 2, skb->data, pad_start);
+ 			skb_pull(skb, 2);
+ 		}
