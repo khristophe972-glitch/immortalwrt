@@ -1,0 +1,94 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: an interface started before the init work runs it itself
+
+mt7915_start() flushes init_work so the eeprom, MAC and beamforming
+setup is done before an interface starts. But mt7915_register_device()
+queues init_work only after mt76_register_device() and the second
+band's registration, and userspace can bring an interface up as soon
+as the wiphy is registered: flush_work() on a work not yet queued
+returns at once, the start's firmware commands then time out and a
+full reset follows (mt76 #959).
+
+The setup is now mt7915_late_init(), run once under the device mutex:
+by init_work as before, or by mt7915_start() when it gets there first,
+init_work then finding it done. Waiting in the start for the work to
+be queued instead would deadlock: the start holds RTNL, which the
+second band's registration needs before the work is queued. Running
+the setup before registration instead would miss the LED pin that
+registration reads. The normal order at boot is unchanged.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0117-wifi-mt76-mt7915-an-interface-started-before-the-ini.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -813,14 +813,34 @@
+ 	return ret;
+ }
+ 
+-static void mt7915_init_work(struct work_struct *work)
++/* The setup after registration: the eeprom to the firmware, the MAC and
++ * beamforming. init_work does it, and mt7915_start() waits for that; but
++ * userspace can bring an interface up as soon as the wiphy is registered,
++ * before init_work is even queued, and then the start's firmware commands
++ * time out (mt76 #959). So the start does it itself if it hasn't run yet,
++ * and init_work finds it done. Once, under the device mutex.
++ */
++void mt7915_late_init(struct mt7915_dev *dev)
+ {
+-	struct mt7915_dev *dev = container_of(work, struct mt7915_dev,
+-				 init_work);
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	if (dev->late_init_done)
++		return;
+ 
+ 	mt7915_mcu_set_eeprom(dev);
+ 	mt7915_mac_init(dev);
+ 	mt7915_txbf_init(dev);
++	dev->late_init_done = true;
++}
++
++static void mt7915_init_work(struct work_struct *work)
++{
++	struct mt7915_dev *dev = container_of(work, struct mt7915_dev,
++				 init_work);
++
++	mutex_lock(&dev->mt76.mutex);
++	mt7915_late_init(dev);
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ void mt7915_wfsys_reset(struct mt7915_dev *dev)
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -102,6 +102,8 @@
+ 	flush_work(&dev->init_work);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	/* brought up before init_work was queued */
++	mt7915_late_init(dev);
+ 	mt7915_hw_phy(hw)->restart_pending = false;
+ 	ret = mt7915_run(hw);
+ 	mutex_unlock(&dev->mt76.mutex);
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -330,6 +330,8 @@
+ 	u32 hif_idx;
+ 
+ 	struct work_struct init_work;
++	/* mt7915_late_init() has run; under mt76.mutex */
++	bool late_init_done;
+ 	struct work_struct rc_work;
+ 	struct work_struct dump_work;
+ 	struct work_struct reset_work;
+@@ -531,6 +533,7 @@
+ u32 mt7915_wed_init_buf(void *ptr, dma_addr_t phys, int token_id);
+ 
+ int mt7915_register_device(struct mt7915_dev *dev);
++void mt7915_late_init(struct mt7915_dev *dev);
+ void mt7915_unregister_device(struct mt7915_dev *dev);
+ int mt7915_eeprom_init(struct mt7915_dev *dev);
+ void mt7915_eeprom_parse_hw_cap(struct mt7915_dev *dev,
