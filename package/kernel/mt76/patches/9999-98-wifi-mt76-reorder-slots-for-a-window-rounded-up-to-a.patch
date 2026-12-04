@@ -1,0 +1,36 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: reorder slots for a window rounded up to a power of two
+
+A buffered frame's slot is its sequence number modulo the BA window. A
+window that doesn't divide 4096 maps two sequence numbers within one
+window to the same slot where they wrap (with 63: 4095 and 0), and the
+second is freed as a duplicate. An ADDBA request may carry any window up
+to the maximum.
+
+Round the window up to a power of two for the reorder buffer: the slots
+stay apart, and the transmitter still sends no further than the window
+it agreed to.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0121-wifi-mt76-reorder-slots-for-a-window-rounded-up-to-a.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -259,6 +259,15 @@
+ 
+ 	mt76_rx_aggr_stop(dev, wcid, tidno);
+ 
++	/*
++	 * A frame's slot is its sequence number modulo the window. Unless the
++	 * window divides 4096 (a power of two), two sequence numbers within
++	 * one window share a slot where they wrap (with 63: 4095 and 0), and
++	 * the second is dropped as a duplicate though the transmitter has its
++	 * block ack. A window rounded up keeps them apart; the transmitter
++	 * still sends no further than the window it agreed to.
++	 */
++	size = roundup_pow_of_two(size);
+ 	tid = kzalloc(struct_size(tid, reorder_buf, size), GFP_KERNEL);
+ 	if (!tid)
+ 		return -ENOMEM;
