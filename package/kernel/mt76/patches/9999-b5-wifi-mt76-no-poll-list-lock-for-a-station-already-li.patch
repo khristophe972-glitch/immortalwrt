@@ -1,0 +1,27 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: no poll-list lock for a station already listed
+
+Every received unicast frame, and every tx-free event and TX status naming a station, calls mt76_wcid_add_poll(), which took sta_poll_lock to find, nearly every time, the station already on the poll list. It returns before the lock now when the station is listed: the poll that takes it off the list reads its counters after that, so it covers this frame too. A CPU that sees the station listed just as a poll on another one takes it off leaves it for the next frame to list again; the counters are cumulative, so the poll after that catches up.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0161-wifi-mt76-no-poll-list-lock-for-a-station-already-li.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1945,6 +1945,14 @@
+ 	if (test_bit(MT76_MCU_RESET, &dev->phy.state) || !wcid->sta)
+ 		return;
+ 
++	/* Already listed (every rx frame of a busy station asks): the poll
++	 * that takes it off the list reads its counters after that, so it
++	 * covers this frame too. Seen listed just as a poll took it off on
++	 * another CPU, the next frame lists it again: the counters add up.
++	 */
++	if (!list_empty(&wcid->poll_list))
++		return;
++
+ 	spin_lock_bh(&dev->sta_poll_lock);
+ 	if (list_empty(&wcid->poll_list))
+ 		list_add_tail(&wcid->poll_list, &dev->sta_poll_list);
