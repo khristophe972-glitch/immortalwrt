@@ -1,0 +1,141 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: mt7915: mark the MCU commands that only read
+
+The core retries a lost answer only for a command with the read flag.
+Without the flag, the core takes the loss as an unknown firmware state.
+
+Set the flag on the reads of the efuse, the MIB counters and the
+temperature. Set it on the reads of the TX power table, the RX rate,
+an RF register and the MU statistics. Set it on the WA queries and the
+SER query as well.
+
+Link: https://patch.msgid.link/20261124084309.1981968-9-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+(cherry picked from commit 837d80abcb035acea314ab0e587b47682e7a7c2e)
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0219-wifi-mt76-mt7915-mark-the-MCU-commands-that-only-rea.patch.
+Upstream: Felix Fietkau (20261124084309.1981968-9, cherry picked from 837d80abcb03).
+Commands that change no firmware state are marked; 9999-bf then lets the core
+retry those only.
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -265,6 +265,9 @@
+ 		},
+ 	};
+ 
++	if (cmd == MCU_WA_PARAM_CMD(QUERY))
++		cmd |= MT76_MCU_CMD_READ;
++
+ 	return mt76_mcu_send_msg(&dev->mt76, cmd, &req, sizeof(req), false);
+ }
+ 
+@@ -2483,7 +2486,8 @@
+ 		.band_idx = phy->mt76->band_idx,
+ 	};
+ 
+-	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_CMD(MURU_CTRL),
++	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_CMD(MURU_CTRL) |
++					MT76_MCU_CMD_READ,
+ 					&req, sizeof(req), true, &skb);
+ 	if (ret)
+ 		return ret;
+@@ -3183,7 +3187,8 @@
+ 	int ret;
+ 
+ 	ret = mt76_mcu_send_and_get_msg(&dev->mt76,
+-					MCU_EXT_QUERY(EFUSE_ACCESS),
++					MCU_EXT_QUERY(EFUSE_ACCESS) |
++					MT76_MCU_CMD_READ,
+ 					&req, sizeof(req), true, &skb);
+ 	if (ret)
+ 		return ret;
+@@ -3228,7 +3233,8 @@
+ 	int ret;
+ 
+ 	ret = mt76_mcu_send_and_get_msg(&dev->mt76,
+-					MCU_EXT_QUERY(EFUSE_FREE_BLOCK),
++					MCU_EXT_QUERY(EFUSE_FREE_BLOCK) |
++					MT76_MCU_CMD_READ,
+ 					&req, sizeof(req), true, &skb);
+ 	if (ret)
+ 		return ret;
+@@ -3502,7 +3508,8 @@
+ 		req[i].offs = cpu_to_le32(offs[i]);
+ 	}
+ 
+-	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_CMD(GET_MIB_INFO),
++	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_CMD(GET_MIB_INFO) |
++					MT76_MCU_CMD_READ,
+ 					req, len * sizeof(req[0]), true, &skb);
+ 	if (ret)
+ 		return ret;
+@@ -3558,8 +3565,8 @@
+ 		.band_idx = phy->mt76->band_idx,
+ 	};
+ 
+-	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(THERMAL_CTRL), &req,
+-				 sizeof(req), true);
++	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(THERMAL_CTRL) |
++				 MT76_MCU_CMD_READ, &req, sizeof(req), true);
+ }
+ 
+ int mt7915_mcu_set_thermal_throttling(struct mt7915_phy *phy, u8 state)
+@@ -3852,7 +3859,8 @@
+ 	int ret, i;
+ 
+ 	ret = mt76_mcu_send_and_get_msg(&dev->mt76,
+-					MCU_EXT_CMD(TX_POWER_FEATURE_CTRL),
++					MCU_EXT_CMD(TX_POWER_FEATURE_CTRL) |
++					MT76_MCU_CMD_READ,
+ 					&req, sizeof(req), true, &skb);
+ 	if (ret)
+ 		return ret;
+@@ -3944,9 +3952,13 @@
+ 		.set = set,
+ 		.band = band,
+ 	};
++	int cmd = MCU_EXT_CMD(SET_SER_TRIGGER);
+ 
+-	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(SET_SER_TRIGGER),
+-				 &req, sizeof(req), false);
++	/* action 0 writes the SER statistics to the firmware log */
++	if (!action)
++		cmd |= MT76_MCU_CMD_READ;
++
++	return mt76_mcu_send_msg(&dev->mt76, cmd, &req, sizeof(req), false);
+ }
+ 
+ int mt7915_mcu_set_vow_drr_ctrl(struct mt7915_dev *dev, struct mt7915_sta *msta,
+@@ -4327,7 +4339,8 @@
+ 	int ret;
+ 	bool cck = false;
+ 
+-	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_CMD(PHY_STAT_INFO),
++	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_CMD(PHY_STAT_INFO) |
++					MT76_MCU_CMD_READ,
+ 					&req, sizeof(req), true, &skb);
+ 	if (ret)
+ 		return ret;
+@@ -4593,7 +4606,8 @@
+ 		len = sizeof(req);
+ 	}
+ 
+-	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_WA_PARAM_CMD(QUERY),
++	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_WA_PARAM_CMD(QUERY) |
++					MT76_MCU_CMD_READ,
+ 					&req, len, true, &skb);
+ 	if (ret)
+ 		return ret;
+@@ -4650,7 +4664,9 @@
+ 		return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(RF_REG_ACCESS),
+ 					 &req, sizeof(req), false);
+ 
+-	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_EXT_QUERY(RF_REG_ACCESS),
++	ret = mt76_mcu_send_and_get_msg(&dev->mt76,
++					MCU_EXT_QUERY(RF_REG_ACCESS) |
++					MT76_MCU_CMD_READ,
+ 					&req, sizeof(req), true, &skb);
+ 	if (ret)
+ 		return ret;
