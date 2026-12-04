@@ -1,0 +1,31 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: escalate an L1 SER that never reaches RESET_DONE
+
+If the firmware never signals RESET_DONE, the L1 path skipped the DMA
+reset and token reclaim, waited another 30 s for NORMAL_STATE, then
+restarted DMA on top of rings that were never reset, with tokens
+possibly leaking until tx stayed blocked.
+
+Queue a full recovery instead of resuming.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0025-wifi-mt76-mt7915-escalate-an-L1-SER-that-never-reach.patch. No
+upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1575,6 +1575,13 @@
+ 
+ 		mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
+ 		mt7915_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
++	} else if (!mt7915_reset_aborted(dev)) {
++		/* No RESET_DONE: the rings were not reset and the tokens not
++		 * reclaimed, don't resume on top of them.
++		 */
++		dev->recovery.restart = true;
++		queue_work(dev->mt76.wq, &dev->reset_work);
++		goto out_aborted;
+ 	}
+ 
+ 	if (mt7915_reset_aborted(dev))
