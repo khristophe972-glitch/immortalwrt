@@ -1,0 +1,176 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: beamforming record follows width and
+ stream changes
+
+When a station changed width or stream count (an Operating Mode
+Notification), mt7915_mac_sta_rc_work() sent only STA_REC_RA and
+STA_REC_HE, so STA_REC_BF kept the width, the PFMU memory sized for it
+and the column count it got at association. Even sent again, its
+columns came from the station's MCS maps alone and wouldn't have
+followed a drop in streams.
+
+mt7915_mcu_add_rate_ctrl() now takes the rc work's IEEE80211_RC_*
+changes instead of a bool, and on a width or stream change adds
+mt7915_mcu_sta_bfer_tlv() first, as when the station is added. That
+function decides the same way as there: a station we beamform neither
+explicitly nor implicitly (debugfs implicit_txbf) gets no record. HE and
+VHT column counts (ncol, ibf_ncol, ncol_gt_bw80) are now also capped at
+rx_nss, the streams mac80211 says the station takes now; on 2.4 and
+5 GHz that is its map's count until an Operating Mode Notification
+lowers it (see the previous commit). HT stations can't send one, so HT
+is left as it was.
+
+The firmware already gets STA_REC_BF for a station it has a record of:
+at association and again at authorization (both mt7915_mcu_add_sta()).
+What's new is a different size for a PFMU it has, which hasn't been
+tried on hardware. With beamforming off, no station has a record and
+nothing changes.
+
+mt7915_test_add_rate_ctrl_bf checks which changes send STA_REC_BF,
+sized for the new width and streams, and that a station without one
+gets none; mt7915_test_bfer_nss that columns follow rx_nss for HE at
+and above 80 MHz and for VHT explicit and implicit; and
+mt7915_test_sta_rc_work_bf the rc work per change. All three fail
+without the fix. mt7915_test_bfer_he's 160 MHz station now takes the
+three streams its map gives it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0090-wifi-mt76-mt7915-beamforming-record-follows-width-an.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+The fork's channel-switch caller (9999-33, mt7915_sta_update_bw()) passed
+`true`; it passes IEEE80211_RC_SUPP_RATES_CHANGED here: it has just sent the
+band record itself through mt7915_mcu_update_sta_bfer(), and `true` is
+IEEE80211_RC_BW_CHANGED, which would send STA_REC_BF a second time.
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -54,6 +54,16 @@
+ 	return nss ? nss - 1 : 0;
+ }
+ 
++/* the streams of @mcs_map the station takes now: an Operating Mode
++ * Notification (rx_nss) can turn some off
++ */
++static u8
++mt7915_mcu_get_sta_bf_nss(struct ieee80211_sta *sta, u16 mcs_map)
++{
++	return min_t(u8, mt7915_mcu_get_sta_nss(mcs_map),
++		     sta->deflink.rx_nss - 1);
++}
++
+ static void
+ mt7915_mcu_set_sta_he_mcs(struct ieee80211_sta *sta, __le16 *he_mcs,
+ 			  u16 mcs_map)
+@@ -1397,7 +1407,7 @@
+ 	struct ieee80211_sta_vht_cap *pc = &sta->deflink.vht_cap;
+ 	struct ieee80211_sta_vht_cap *vc = &phy->mt76->sband_5g.sband.vht_cap;
+ 	u16 mcs_map = le16_to_cpu(pc->vht_mcs.rx_mcs_map);
+-	u8 nss_mcs = mt7915_mcu_get_sta_nss(mcs_map);
++	u8 nss_mcs = mt7915_mcu_get_sta_bf_nss(sta, mcs_map);
+ 	u8 tx_ant = hweight8(phy->mt76->chainmask) - 1;
+ 
+ 	bf->tx_mode = MT_PHY_TYPE_VHT;
+@@ -1436,7 +1446,7 @@
+ 	struct ieee80211_he_cap_elem *pe = &pc->he_cap_elem;
+ 	const struct ieee80211_he_cap_elem *ve = &vc->he_cap_elem;
+ 	u16 mcs_map = le16_to_cpu(pc->he_mcs_nss_supp.rx_mcs_80);
+-	u8 nss_mcs = mt7915_mcu_get_sta_nss(mcs_map);
++	u8 nss_mcs = mt7915_mcu_get_sta_bf_nss(sta, mcs_map);
+ 	u8 snd_dim, sts;
+ 
+ 	bf->tx_mode = MT_PHY_TYPE_HE_SU;
+@@ -1462,7 +1472,7 @@
+ 	if (pe->phy_cap_info[0] &
+ 	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G) {
+ 		mcs_map = le16_to_cpu(pc->he_mcs_nss_supp.rx_mcs_160);
+-		nss_mcs = mt7915_mcu_get_sta_nss(mcs_map);
++		nss_mcs = mt7915_mcu_get_sta_bf_nss(sta, mcs_map);
+ 
+ 		bf->ncol_gt_bw80 = nss_mcs;
+ 	}
+@@ -1470,7 +1480,7 @@
+ 	if (pe->phy_cap_info[0] &
+ 	    IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G) {
+ 		mcs_map = le16_to_cpu(pc->he_mcs_nss_supp.rx_mcs_80p80);
+-		nss_mcs = mt7915_mcu_get_sta_nss(mcs_map);
++		nss_mcs = mt7915_mcu_get_sta_bf_nss(sta, mcs_map);
+ 
+ 		if (bf->ncol_gt_bw80)
+ 			bf->ncol_gt_bw80 = min_t(u8, bf->ncol_gt_bw80, nss_mcs);
+@@ -1911,7 +1921,7 @@
+ 
+ int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			     struct ieee80211_sta *sta, struct mt76_wcid *wcid,
+-			     bool changed)
++			     u32 changed)
+ {
+ 	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+ 	struct sk_buff *skb;
+@@ -1921,6 +1931,12 @@
+ 	if (IS_ERR(skb))
+ 		return PTR_ERR(skb);
+ 
++	/* the beamforming record (if the station has one) is sized for its
++	 * width and streams, so it follows them; first, as when it's added
++	 */
++	if (changed & (IEEE80211_RC_BW_CHANGED | IEEE80211_RC_NSS_CHANGED))
++		mt7915_mcu_sta_bfer_tlv(dev, skb, vif, sta);
++
+ 	/* firmware rc algorithm refers to sta_rec_he for HE control.
+ 	 * once dev->rc_work changes the settings driver should also
+ 	 * update sta_rec_he here.
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2300,7 +2300,8 @@
+ 		if (changed & (IEEE80211_RC_SUPP_RATES_CHANGED |
+ 			       IEEE80211_RC_NSS_CHANGED |
+ 			       IEEE80211_RC_BW_CHANGED))
+-			mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid, true);
++			mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid,
++						 changed);
+ 
+ 		if (changed & IEEE80211_RC_SMPS_CHANGED)
+ 			mt7915_mcu_add_smps(dev, vif, sta);
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -777,7 +777,7 @@
+ 	ret = mt7915_mcu_update_sta_bfer(dev, vif, sta);
+ 	if (!ret)
+ 		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid,
+-					       true);
++					       IEEE80211_RC_SUPP_RATES_CHANGED);
+ 	if (ret) {
+ 		upd->failed++;
+ 		dev_warn(dev->mt76.dev,
+@@ -1002,7 +1002,7 @@
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, msta->wcid.idx, 30);
+ 		mt76_rmw_field(dev, addr, GENMASK(7, 0), 0xa0);
+ 
+-		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid, false);
++		ret = mt7915_mcu_add_rate_ctrl(dev, vif, sta, &msta->wcid, 0);
+ 		if (ret)
+ 			return ret;
+ 
+@@ -1522,7 +1522,7 @@
+ 	wcid.idx = idx;
+ 	state = msta->wcid.sta ? CONN_STATE_PORT_SECURE : CONN_STATE_DISCONNECT;
+ 	__mt7915_mcu_add_sta(dev, vif, sta, &wcid, state, true);
+-	mt7915_mcu_add_rate_ctrl(dev, vif, sta, &wcid, false);
++	mt7915_mcu_add_rate_ctrl(dev, vif, sta, &wcid, 0);
+ 	rcu_assign_pointer(dev->mt76.wcid[idx], &msta->wcid);
+ 	msta->wcid.idx = idx;
+ 
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -597,7 +597,7 @@
+ 			    struct ieee80211_he_obss_pd *he_obss_pd);
+ int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			     struct ieee80211_sta *sta, struct mt76_wcid *wcid,
+-			     bool changed);
++			     u32 changed);
+ int mt7915_mcu_add_smps(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			struct ieee80211_sta *sta);
+ int mt7915_set_channel(struct mt76_phy *mphy);
