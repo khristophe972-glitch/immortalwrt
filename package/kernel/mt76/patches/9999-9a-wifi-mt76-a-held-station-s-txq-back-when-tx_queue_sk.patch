@@ -1,0 +1,41 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: a held station's txq back when tx_queue_skb() fails
+
+In mt76_txq_schedule_list(), the branch for a station the driver holds
+returned on an error from mt76_txq_send_burst() without giving the txq
+back to mac80211, unlike the awake branch. The frame that failed was
+dropped there with its airtime released, so nothing of the station was
+in flight to re-arm it either: the rest of its frames stayed off the
+active list until new traffic or the station waking by itself.
+
+Give the txq back, and schedule the worker again. Each failure drops a
+frame, so this ends.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0127-wifi-mt76-a-held-station-s-txq-back-when-tx_queue_sk.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/tx.c
++++ b/tx.c
+@@ -663,8 +663,19 @@
+ 			if (!mt76_txq_stopped(q))
+ 				n_frames = mt76_txq_send_burst(phy, q, mtxq, wcid);
+ 
+-			if (unlikely(n_frames < 0))
++			/*
++			 * The frame tx_queue_skb() failed on was dropped, its
++			 * airtime released: no completion will re-arm this
++			 * station (mt76_tx_ps_rearm()), and a dozing one sends
++			 * nothing to wake us either. Back on the list, and the
++			 * worker comes round again (each failure drops a frame,
++			 * so this ends).
++			 */
++			if (unlikely(n_frames < 0)) {
++				ieee80211_return_txq(phy->hw, txq, false);
++				mt76_worker_schedule(&dev->tx_worker);
+ 				return n_frames;
++			}
+ 
+ 			/*
+ 			 * Keep the station in the airtime scheduler only while it
