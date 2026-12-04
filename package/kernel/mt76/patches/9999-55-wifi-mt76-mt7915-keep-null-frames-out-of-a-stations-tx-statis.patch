@@ -1,0 +1,148 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: keep null frames out of a station's tx statistics
+
+The tx-free event's count and status of each frame went into the station's
+retry and failure counters whatever the frame was. A null frame the AP
+sends a station isn't the station's data: hostapd's inactivity poll, and
+the driver's probe of a station that stopped answering, which goes
+unanswered for as long as the station is silent and would count as a
+failed frame each time.
+
+The count and status now wait for the frame's first MSDU, which shows
+what the frame was, and a null frame's stay out of the statistics.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0151-wifi-mt76-mt7915-keep-null-frames-out-of-a-station-s.patch, its
+KUnit part (mt7915-mac-tx) dropped (we do not build tests/). Adapted to
+our tree: the count and status are still accounted at the header word,
+as ours are, with the station counters updated once the first MSDU names
+the frame, and without the attempts histogram the source tree has. No
+upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -863,6 +863,34 @@
+ 	}
+ }
+ 
++/* A frame's count and status from the tx-free event, once its first MSDU
++ * shows which frame it was (@skb; NULL for a token nobody knows): into the
++ * station's statistics, unless it is a null frame. Those are hostapd's
++ * inactivity poll and the driver's probe of a station that stopped
++ * answering: not the station's data, and the probe goes unanswered for as
++ * long as the station is silent.
++ */
++static void
++mt7915_mac_tx_free_mpdu(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++			struct sk_buff *skb, u32 count, bool failed)
++{
++	u32 tx_retries = count ? count - 1 : 0;
++	bool null = false;
++
++	if (skb && skb->len >= sizeof(struct ieee80211_hdr_3addr) &&
++	    !(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_HW_80211_ENCAP)) {
++		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++
++		null = ieee80211_is_any_nullfunc(hdr->frame_control);
++	}
++
++	if (null)
++		return;
++
++	wcid->stats.tx_retries += tx_retries;
++	wcid->stats.tx_failed += tx_retries + failed;
++}
++
+ static void
+ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+ {
+@@ -878,6 +906,12 @@
+ 	u16 total, count = 0;
+ 	u32 txd = le32_to_cpu(free->txd);
+ 	__le32 *cur_info;
++	/* an MPDU header's station, count and status, until the MSDU after it
++	 * says which frame they are of
++	 */
++	struct mt76_wcid *mpdu_wcid = NULL;
++	bool mpdu_failed = false;
++	u32 mpdu_count = 0;
+ 
+ 	mt7915_mac_tx_free_prepare(dev);
+ 
+@@ -900,6 +934,13 @@
+ 			struct mt7915_sta *msta;
+ 			u16 idx;
+ 
++			/* a header no MSDU followed */
++			if (mpdu_wcid) {
++				mt7915_mac_tx_free_mpdu(dev, mpdu_wcid, NULL,
++							mpdu_count, mpdu_failed);
++				mpdu_wcid = NULL;
++			}
++
+ 			idx = FIELD_GET(MT_TX_FREE_WLAN_ID, info);
+ 			wcid = mt76_wcid_ptr(dev, idx);
+ 			sta = wcid_to_sta(wcid);
+@@ -911,22 +952,22 @@
+ 			continue;
+ 		}
+ 
+-		if (!mtk_wed_device_active(&mdev->mmio.wed) && wcid) {
+-			u32 tx_retries = 0, tx_failed = 0, count;
+-
+-			if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3)) {
+-				count = FIELD_GET(MT_TX_FREE_COUNT_V3, info);
+-				tx_retries = count ? count - 1 : 0;
+-				tx_failed = tx_retries +
+-					!!FIELD_GET(MT_TX_FREE_STAT_V3, info);
+-			} else if (!v3 && (info & MT_TX_FREE_MPDU_HEADER)) {
+-				count = FIELD_GET(MT_TX_FREE_COUNT, info);
+-				tx_retries = count ? count - 1 : 0;
+-				tx_failed = tx_retries +
+-					!!FIELD_GET(MT_TX_FREE_STAT, info);
++		if (!mtk_wed_device_active(&mdev->mmio.wed) && wcid &&
++		    (info & (v3 ? MT_TX_FREE_MPDU_HEADER_V3 :
++			      MT_TX_FREE_MPDU_HEADER))) {
++			if (mpdu_wcid)
++				mt7915_mac_tx_free_mpdu(dev, mpdu_wcid, NULL,
++							mpdu_count, mpdu_failed);
++			/* count: transmissions; stat: non-zero if never acked */
++			if (v3) {
++				mpdu_count = FIELD_GET(MT_TX_FREE_COUNT_V3, info);
++				mpdu_failed = !!FIELD_GET(MT_TX_FREE_STAT_V3,
++							  info);
++			} else {
++				mpdu_count = FIELD_GET(MT_TX_FREE_COUNT, info);
++				mpdu_failed = !!FIELD_GET(MT_TX_FREE_STAT, info);
+ 			}
+-			wcid->stats.tx_retries += tx_retries;
+-			wcid->stats.tx_failed += tx_failed;
++			mpdu_wcid = wcid;
+ 		}
+ 
+ 		if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3))
+@@ -942,6 +983,12 @@
+ 			}
+ 			count++;
+ 			txwi = mt76_token_release(mdev, msdu, &wake);
++			if (mpdu_wcid) {
++				mt7915_mac_tx_free_mpdu(dev, mpdu_wcid,
++							txwi ? txwi->skb : NULL,
++							mpdu_count, mpdu_failed);
++				mpdu_wcid = NULL;
++			}
+ 			if (!txwi)
+ 				continue;
+ 
+@@ -949,6 +996,10 @@
+ 		}
+ 	}
+ 
++	if (mpdu_wcid)
++		mt7915_mac_tx_free_mpdu(dev, mpdu_wcid, NULL, mpdu_count,
++					mpdu_failed);
++
+ 	mt7915_mac_tx_free_done(dev, &free_list, wake);
+ }
+ 
