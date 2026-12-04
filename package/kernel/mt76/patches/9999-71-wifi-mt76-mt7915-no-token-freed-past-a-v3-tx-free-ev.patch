@@ -1,0 +1,27 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: no token freed past a v3 tx-free event's count
+
+A v3 tx-free event packs two MSDU IDs a word, and with an odd count the
+last word's other half is padding (0x7fff). The inner loop took both
+halves of every word whatever the count: a last half holding anything
+but the padding value freed that token, a live frame's while the
+hardware still had it. The outer loop already stops at the count; stop
+the inner one there too.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0132-wifi-mt76-mt7915-no-token-freed-past-a-v3-tx-free-ev.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1005,7 +1005,8 @@
+ 		if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3))
+ 			continue;
+ 
+-		for (i = 0; i < 1 + v3; i++) {
++		/* an odd count: the last word's other half is padding */
++		for (i = 0; i < 1 + v3 && count < total; i++) {
+ 			if (v3) {
+ 				msdu = (info >> (15 * i)) & MT_TX_FREE_MSDU_ID_V3;
+ 				if (msdu == MT_TX_FREE_MSDU_ID_V3)
