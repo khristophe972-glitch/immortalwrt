@@ -1,0 +1,38 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: report pending tx status with the station before a reset
+
+mt76_reset_device() unpublished each wcid and then cleaned it up, which
+flushes the frames still waiting for a tx status (status-requested
+frames whose DMA the reset completed but whose TXS the restarted
+firmware never sends: EAPOL, mac80211's client probes, frames with an
+ack report). mt76_tx_status_unlock() looks the station up through the
+published wcid, so they went to ieee80211_tx_status_ext() with no
+station, and mac80211 released their AQL airtime from the radio's
+totals only: the station's aql_tx_pending kept it, for as long as the
+station stays, a few hundred us per frame and more with each reset.
+
+Report them first, with mt76_tx_status_check(dev, true), while every
+wcid still leads to its station.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0100-wifi-mt76-report-pending-tx-status-with-the-station-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -847,6 +847,14 @@
+ {
+ 	int i;
+ 
++	/*
++	 * The restarted firmware sends no status for the frames still
++	 * waiting for one. Report them while their wcid leads to the
++	 * station: mac80211 releases a station's AQL airtime only for frames
++	 * reported with it, and the station outlives the reset.
++	 */
++	mt76_tx_status_check(dev, true);
++
+ 	rcu_read_lock();
+ 	for (i = 0; i < ARRAY_SIZE(dev->wcid); i++) {
+ 		struct mt76_wcid *wcid;
