@@ -1,0 +1,42 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: park the tx worker while a station is removed
+
+mt76_txq_schedule_pending() takes a station off phy->tx_list and drops
+tx_lock, and mt76_txq_schedule_pending_wcid() drops the station's queue
+lock while it queues each frame. Station removal (mt76_wcid_cleanup())
+found the station already off the list in that window, took the frames
+left and returned, and mac80211 frees the station straight after the
+driver's NONE -> NOTEXIST, with no grace period. The worker then locked
+the station's tx_pending queue and could link it back on tx_list, all
+in freed memory. The worker's rcu_read_lock() doesn't cover this: it
+reaches the station through the list, not RCU.
+
+Park the tx worker while mt76_sta_remove() removes the station.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0081-wifi-mt76-park-the-tx-worker-while-a-station-is-remo.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1700,7 +1700,19 @@
+ 	struct mt76_dev *dev = phy->dev;
+ 
+ 	mutex_lock(&dev->mutex);
++	/*
++	 * The tx worker reaches a station through phy->tx_list, not RCU,
++	 * and drops the lists' locks while it queues each frame. Removal
++	 * finding the station already off the list doesn't mean the worker
++	 * is done with it, and mac80211 frees the station right after this
++	 * returns. Park the worker until the station is gone. It is not
++	 * done in __mt76_sta_remove(), whose only caller is this
++	 * function: the resets do not go through it, they clean the
++	 * wcids up in mt76_reset_device().
++	 */
++	mt76_worker_disable(&dev->tx_worker);
+ 	__mt76_sta_remove(phy, vif, sta);
++	mt76_worker_enable(&dev->tx_worker);
+ 	mutex_unlock(&dev->mutex);
+ }
+ 
