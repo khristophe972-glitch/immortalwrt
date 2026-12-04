@@ -1,0 +1,105 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: escalate an L1 SER stuck after RESET_DONE
+
+An L1 SER that never reached RESET_DONE already hands over to the full
+recovery. The two steps after it didn't: when the firmware had reset
+its side and the driver its rings, but RECOVERY_DONE or NORMAL_STATE
+never came, mt7915_mac_reset_work() waited 30 s for each with the
+driver mutex held (hostapd hangs meanwhile), then started DMA and woke
+the queues on firmware stuck part way through its own recovery.
+
+Hand over to the full recovery at whichever step times out, as for
+RESET_DONE. A firmware crash during a wait still leaves the full
+recovery to the dump work.
+
+The handshake timeout is a variable now, so the unit tests can wait it
+out.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0093-wifi-mt76-mt7915-escalate-an-L1-SER-stuck-after-RESET.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1249,6 +1249,11 @@
+ 	return READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WDT_MASK;
+ }
+ 
++/* how long each SER handshake step may take; a variable so the unit tests
++ * can wait out a step that never comes
++ */
++static unsigned long mt7915_reset_timeout = MT7915_RESET_TIMEOUT;
++
+ static bool
+ mt7915_wait_reset_state(struct mt7915_dev *dev, u32 state)
+ {
+@@ -1257,7 +1262,7 @@
+ 	ret = wait_event_timeout(dev->reset_wait,
+ 				 (READ_ONCE(dev->recovery.state) &
+ 				  (state | MT_MCU_CMD_WDT_MASK)),
+-				 MT7915_RESET_TIMEOUT);
++				 READ_ONCE(mt7915_reset_timeout));
+ 
+ 	if (mt7915_reset_aborted(dev))
+ 		return false;
+@@ -1568,30 +1573,25 @@
+ 
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_STOPPED);
+ 
+-	if (mt7915_wait_reset_state(dev, MT_MCU_CMD_RESET_DONE)) {
+-		mt7915_dma_reset(dev, false);
++	/* A step that doesn't come hands over to the full recovery: without
++	 * RESET_DONE the rings were not reset and the tokens not reclaimed,
++	 * and without RECOVERY_DONE or NORMAL_STATE the firmware is stuck part
++	 * way through its own recovery. Don't resume on top of either.
++	 */
++	if (!mt7915_wait_reset_state(dev, MT_MCU_CMD_RESET_DONE))
++		goto out_failed;
+ 
+-		mt7915_mac_reset_tokens(dev);
++	mt7915_dma_reset(dev, false);
+ 
+-		mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
+-		mt7915_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
+-	} else if (!mt7915_reset_aborted(dev)) {
+-		/* No RESET_DONE: the rings were not reset and the tokens not
+-		 * reclaimed, don't resume on top of them.
+-		 */
+-		dev->recovery.restart = true;
+-		queue_work(dev->mt76.wq, &dev->reset_work);
+-		goto out_aborted;
+-	}
++	mt7915_mac_reset_tokens(dev);
+ 
+-	if (mt7915_reset_aborted(dev))
+-		goto out_aborted;
++	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
++	if (!mt7915_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE))
++		goto out_failed;
+ 
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+-	mt7915_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+-
+-	if (mt7915_reset_aborted(dev))
+-		goto out_aborted;
++	if (!mt7915_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE))
++		goto out_failed;
+ 
+ 	/* enable DMA Tx/Rx and interrupt */
+ 	mt7915_dma_start(dev, false, false);
+@@ -1636,7 +1636,13 @@
+ 					     MT7915_WATCHDOG_TIME);
+ 	return;
+ 
+-out_aborted:
++out_failed:
++	/* after a firmware crash the dump work queues the full reset */
++	if (!mt7915_reset_aborted(dev)) {
++		dev->recovery.restart = true;
++		queue_work(dev->mt76.wq, &dev->reset_work);
++	}
++
+ 	/* The full reset runs next on this ordered workqueue and expects
+ 	 * napi and the tx worker enabled, so only undo their disabling.
+ 	 * MT76_RESET, MT76_MCU_RESET and the stopped mac80211 queues stay
