@@ -1,0 +1,448 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: keep the chip's radar reports in debugfs
+
+The chip's radar report (MCU_EXT_EVENT_RDD_REPORT) says what it saw: the
+radar type it matched, which of its long, constant-PRF and staggered-PRF
+detectors fired, the PRIs it measured, its pulse counters and up to 32
+periodic, long and hardware pulses, each with its start, width and power.
+mt7915_mcu_rx_radar_detected() passes the detection on to mac80211 (or
+cfg80211, for the background chain), counts it in dfs_hw_pattern and
+throws the rest away. So when radar takes a DFS channel away there is no
+telling afterwards what the chip saw: a radar, or noise or a neighbour's
+transmission it took for one.
+
+Keep the last 8 reports, in a ring in mt7915_dev under a spinlock (the
+event comes in the MCU rx path, debugfs reads in process context). Each is
+numbered and has the real time and boottime it came at, the detector, the
+band index of the radio the detector maps to and that radio's channel
+(control channel, width and center_freq1; the background chain's own for
+the background detector), then the report's fields and pulses in host
+order. A new read-only debugfs file, rdd_reports, next to rdd_monitor,
+prints them oldest first: a line per report, then a line per pulse
+(periodic, long, then the hardware's), as space-separated key/value pairs
+in decimal, in the chip's own units, the 16-bit power signed. A script on
+the router parses it.
+
+Only what the event carries is read: a report cut short reads as zero past
+its end, and each pulse count is cut to 32 and to the pulses that arrived
+whole. The detector index is checked too, which the handler read before
+checking anything: an event too short to carry one is dropped with an
+error, as an unknown detector's is. Reports the handler drops (an unknown
+detector, no radio for it, too short) aren't kept. What reaches mac80211
+and cfg80211 is unchanged.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0102-wifi-mt76-mt7915-keep-the-chip-s-radar-reports-in-de.patch, its
+KUnit part dropped (we do not build tests/). Adapted: the handler keeps
+our 9999-06 duplicate-detection guard and reads the channel from our
+phy, and the mt7915_dev fields are placed around our tree's own (no
+rx_event_frags). No upstream equivalent.
+
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -462,6 +462,65 @@
+ }
+ DEFINE_SHOW_ATTRIBUTE(mt7915_muru_stats);
+ 
++static void
++mt7915_rdd_reports_pulses(struct seq_file *s, const char *kind,
++			  const struct mt7915_rdd_pulse *p, int n)
++{
++	int i;
++
++	for (i = 0; i < n; i++)
++		seq_printf(s, "pulse %s start %u width %u power %d\n", kind,
++			   p[i].start, p[i].width, p[i].power);
++}
++
++/* The chip's last radar reports, oldest first: a "report" line each, then
++ * a "pulse" line for each pulse it carried (periodic, long, then the
++ * hardware's). Numbers are in decimal and in the chip's own units. A
++ * script on the router parses this: keep the format.
++ */
++static int
++mt7915_rdd_reports_show(struct seq_file *s, void *data)
++{
++	struct mt7915_dev *dev = dev_get_drvdata(s->private);
++	struct mt7915_rdd_report *r;
++	int i, n;
++
++	r = kmalloc_array(MT7915_RDD_REPORTS, sizeof(*r), GFP_KERNEL);
++	if (!r)
++		return -ENOMEM;
++
++	n = mt7915_rdd_reports_get(dev, r);
++	for (i = 0; i < n; i++) {
++		const struct mt7915_rdd_report *e = &r[i];
++
++		seq_printf(s, "report %u time %lld uptime_ms %llu rdd %u band %u",
++			   e->seq, e->time, e->uptime_ms, e->rdd_idx, e->band);
++		seq_printf(s, " freq %u width %u center %u",
++			   e->freq, e->width, e->center);
++		seq_printf(s, " type %u long %d constant %d staggered %d",
++			   e->radar_type_idx, !!e->long_detected,
++			   !!e->constant_prf_detected,
++			   !!e->staggered_prf_detected);
++		seq_printf(s, " periodic_pulses %u long_pulses %u hw_pulses %u",
++			   e->n_periodic, e->n_long, e->n_hw);
++		seq_printf(s, " pri_const %u pri_stg %u,%u,%u",
++			   e->out_pri_const, e->out_pri_stg[0],
++			   e->out_pri_stg[1], e->out_pri_stg[2]);
++		seq_printf(s, " lpn %u spn %u crpn %u crpw %u crbn %u",
++			   e->out_lpn, e->out_spn, e->out_crpn, e->out_crpw,
++			   e->out_crbn);
++		seq_printf(s, " stgpn %u stgpw %u\n",
++			   e->out_stgpn, e->out_stgpw);
++		mt7915_rdd_reports_pulses(s, "periodic", e->periodic,
++					  e->n_periodic);
++		mt7915_rdd_reports_pulses(s, "long", e->long_pulse, e->n_long);
++		mt7915_rdd_reports_pulses(s, "hw", e->hw, e->n_hw);
++	}
++	kfree(r);
++
++	return 0;
++}
++
+ static int
+ mt7915_rdd_monitor(struct seq_file *s, void *data)
+ {
+@@ -1345,6 +1404,8 @@
+ 				    &fops_radar_trigger);
+ 		debugfs_create_devm_seqfile(dev->mt76.dev, "rdd_monitor", dir,
+ 					    mt7915_rdd_monitor);
++		debugfs_create_devm_seqfile(dev->mt76.dev, "rdd_reports", dir,
++					    mt7915_rdd_reports_show);
+ 	}
+ 
+ 	if (!ext_phy)
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -327,22 +327,151 @@
+ 	phy->throttle_state = t->ctrl.duty.duty_cycle;
+ }
+ 
++/* how many of the @num pulses at @off, @size bytes each, arrived in a
++ * report of @len bytes
++ */
++static u8
++mt7915_mcu_rdd_pulses_in(unsigned int len, size_t off, size_t size, u8 num)
++{
++	size_t n = len > off ? (len - off) / size : 0;
++
++	return min3(n, (size_t)num, (size_t)MT7915_RDD_PULSES);
++}
++
++static void
++mt7915_mcu_rdd_pulse(struct mt7915_rdd_pulse *p, __le32 start, __le16 width,
++		     __le16 power)
++{
++	p->start = le32_to_cpu(start);
++	p->width = le16_to_cpu(width);
++	p->power = (s16)le16_to_cpu(power);
++}
++
++/* Keep radar report @r for debugfs "rdd_reports", with the channel
++ * @chandef its detector's radio @mphy was on. Only @len bytes of it
++ * arrived: @hdr is its fixed part (zero past the end), and only the pulses
++ * that arrived are read.
++ */
++static void
++mt7915_mcu_rdd_report_add(struct mt7915_dev *dev, struct mt76_phy *mphy,
++			  const struct cfg80211_chan_def *chandef,
++			  const struct mt7915_mcu_rdd_report *r,
++			  const struct mt7915_mcu_rdd_report_hdr *hdr,
++			  unsigned int len)
++{
++	time64_t now = ktime_get_real_seconds();
++	u64 uptime_ms = ktime_to_ms(ktime_get_boottime());
++	struct mt7915_rdd_report *e;
++	int i;
++
++	BUILD_BUG_ON(ARRAY_SIZE(r->long_pulse) != MT7915_RDD_PULSES ||
++		     ARRAY_SIZE(r->periodic_pulse) != MT7915_RDD_PULSES ||
++		     ARRAY_SIZE(r->hw_pulse) != MT7915_RDD_PULSES);
++
++	spin_lock(&dev->rdd_reports.lock);
++	dev->rdd_reports.seq++;
++	if (dev->rdd_reports.count < MT7915_RDD_REPORTS)
++		dev->rdd_reports.count++;
++	e = &dev->rdd_reports.ring[dev->rdd_reports.seq % MT7915_RDD_REPORTS];
++	memset(e, 0, sizeof(*e));
++
++	e->seq = dev->rdd_reports.seq;
++	e->time = now;
++	e->uptime_ms = uptime_ms;
++	e->rdd_idx = hdr->rdd_idx;
++	e->band = mphy->band_idx;
++	if (chandef->chan) {
++		e->freq = chandef->chan->center_freq;
++		e->width = max(cfg80211_chandef_get_width(chandef), 0);
++		e->center = chandef->center_freq1;
++	}
++
++	e->radar_type_idx = hdr->radar_type_idx;
++	e->long_detected = hdr->long_detected;
++	e->constant_prf_detected = hdr->constant_prf_detected;
++	e->staggered_prf_detected = hdr->staggered_prf_detected;
++	e->out_lpn = hdr->out_lpn;
++	e->out_spn = hdr->out_spn;
++	e->out_crpn = hdr->out_crpn;
++	e->out_crpw = hdr->out_crpw;
++	e->out_crbn = hdr->out_crbn;
++	e->out_stgpn = hdr->out_stgpn;
++	e->out_stgpw = hdr->out_stgpw;
++	e->out_pri_const = le32_to_cpu(hdr->out_pri_const);
++	for (i = 0; i < ARRAY_SIZE(e->out_pri_stg); i++)
++		e->out_pri_stg[i] = le32_to_cpu(hdr->out_pri_stg[i]);
++
++	e->n_periodic = mt7915_mcu_rdd_pulses_in(len,
++			offsetof(struct mt7915_mcu_rdd_report, periodic_pulse),
++			sizeof(r->periodic_pulse[0]), hdr->periodic_pulse_num);
++	for (i = 0; i < e->n_periodic; i++)
++		mt7915_mcu_rdd_pulse(&e->periodic[i],
++				     r->periodic_pulse[i].start,
++				     r->periodic_pulse[i].pulse_width,
++				     r->periodic_pulse[i].pulse_power);
++
++	e->n_long = mt7915_mcu_rdd_pulses_in(len,
++			offsetof(struct mt7915_mcu_rdd_report, long_pulse),
++			sizeof(r->long_pulse[0]), hdr->long_pulse_num);
++	for (i = 0; i < e->n_long; i++)
++		mt7915_mcu_rdd_pulse(&e->long_pulse[i], r->long_pulse[i].start,
++				     r->long_pulse[i].pulse_width,
++				     r->long_pulse[i].pulse_power);
++
++	e->n_hw = mt7915_mcu_rdd_pulses_in(len,
++			offsetof(struct mt7915_mcu_rdd_report, hw_pulse),
++			sizeof(r->hw_pulse[0]), hdr->hw_pulse_num);
++	for (i = 0; i < e->n_hw; i++)
++		mt7915_mcu_rdd_pulse(&e->hw[i], r->hw_pulse[i].start,
++				     r->hw_pulse[i].pulse_width,
++				     r->hw_pulse[i].pulse_power);
++	spin_unlock(&dev->rdd_reports.lock);
++}
++
++/* the radar reports kept, oldest first, into @r (room for
++ * MT7915_RDD_REPORTS of them); returns how many
++ */
++int mt7915_rdd_reports_get(struct mt7915_dev *dev,
++			   struct mt7915_rdd_report *r)
++{
++	int i, n;
++
++	spin_lock_bh(&dev->rdd_reports.lock);
++	n = dev->rdd_reports.count;
++	for (i = 0; i < n; i++) {
++		u32 seq = dev->rdd_reports.seq - (n - 1 - i);
++
++		r[i] = dev->rdd_reports.ring[seq % MT7915_RDD_REPORTS];
++	}
++	spin_unlock_bh(&dev->rdd_reports.lock);
++
++	return n;
++}
++
+ static void
+ mt7915_mcu_rx_radar_detected(struct mt7915_dev *dev, struct sk_buff *skb)
+ {
++	const size_t hdr_off = offsetof(struct mt7915_mcu_rdd_report, hdr);
++	struct mt7915_mcu_rdd_report_hdr hdr = {};
+ 	struct mt76_phy *mphy = &dev->mt76.phy;
+ 	struct mt7915_phy *phy;
+ 	struct cfg80211_chan_def *chandef;
+ 	struct mt7915_mcu_rdd_report *r;
+ 	u32 sku;
+ 
+-	if (!pskb_may_pull(skb, offsetofend(struct mt7915_mcu_rdd_report,
+-					    rdd_idx)))
+-		return;
+-
+ 	r = (struct mt7915_mcu_rdd_report *)skb->data;
++	/* one too short to say which detector heard it is dropped, as an
++	 * unknown detector's is; else a report cut short reads as zero past
++	 * its end
++	 */
++	if (skb->len <= hdr_off) {
++		dev_err(dev->mt76.dev, "RDD report too short (%u bytes)\n",
++			skb->len);
++		return;
++	}
++	memcpy(&hdr, &r->hdr, min(skb->len - hdr_off, sizeof(hdr)));
+ 
+-	switch (r->rdd_idx) {
++	switch (hdr.rdd_idx) {
+ 	case MT_RDD_IDX_BAND0:
+ 		break;
+ 	case MT_RDD_IDX_BAND1:
+@@ -359,7 +488,7 @@
+ 		mphy = dev->rdd2_phy->mt76;
+ 		break;
+ 	default:
+-		dev_err(dev->mt76.dev, "Unknown RDD idx %d\n", r->rdd_idx);
++		dev_err(dev->mt76.dev, "Unknown RDD idx %d\n", hdr.rdd_idx);
+ 		return;
+ 	}
+ 
+@@ -372,11 +501,16 @@
+ 	if (phy->rdd_hw_value == chandef->chan->hw_value) {
+ 		dev_info(dev->mt76.dev,
+ 			 "%s: radar detection for channel=%u in progress, ignore r->rdd_idx=%d\n",
+-			 __func__, phy->rdd_hw_value, r->rdd_idx);
++			 __func__, phy->rdd_hw_value, hdr.rdd_idx);
+ 		return;
+ 	}
+ 
+-	if (r->rdd_idx == MT_RDD_IDX_BACKGROUND) {
++	mt7915_mcu_rdd_report_add(dev, mphy,
++				  hdr.rdd_idx == MT_RDD_IDX_BACKGROUND ?
++				  &dev->rdd2_chandef : chandef,
++				  r, &hdr, skb->len);
++
++	if (hdr.rdd_idx == MT_RDD_IDX_BACKGROUND) {
+ 		cfg80211_background_radar_event(mphy->hw->wiphy,
+ 						&dev->rdd2_chandef,
+ 						GFP_ATOMIC);
+--- a/mt7915/mcu.h
++++ b/mt7915/mcu.h
+@@ -66,27 +66,30 @@
+ struct mt7915_mcu_rdd_report {
+ 	struct mt76_connac2_mcu_rxd_hdr rxd;
+ 
+-	u8 rdd_idx;
+-	u8 long_detected;
+-	u8 constant_prf_detected;
+-	u8 staggered_prf_detected;
+-	u8 radar_type_idx;
+-	u8 periodic_pulse_num;
+-	u8 long_pulse_num;
+-	u8 hw_pulse_num;
++	/* the fixed part, before the pulses */
++	__struct_group(mt7915_mcu_rdd_report_hdr, hdr, __packed,
++		u8 rdd_idx;
++		u8 long_detected;
++		u8 constant_prf_detected;
++		u8 staggered_prf_detected;
++		u8 radar_type_idx;
++		u8 periodic_pulse_num;
++		u8 long_pulse_num;
++		u8 hw_pulse_num;
+ 
+-	u8 out_lpn;
+-	u8 out_spn;
+-	u8 out_crpn;
+-	u8 out_crpw;
+-	u8 out_crbn;
+-	u8 out_stgpn;
+-	u8 out_stgpw;
++		u8 out_lpn;
++		u8 out_spn;
++		u8 out_crpn;
++		u8 out_crpw;
++		u8 out_crbn;
++		u8 out_stgpn;
++		u8 out_stgpw;
+ 
+-	u8 rsv;
++		u8 rsv;
+ 
+-	__le32 out_pri_const;
+-	__le32 out_pri_stg[3];
++		__le32 out_pri_const;
++		__le32 out_pri_stg[3];
++	);
+ 
+ 	struct {
+ 		__le32 start;
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -747,6 +747,7 @@
+ 	dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	mt76_mmio_init(&dev->mt76, mem_base);
+ 	spin_lock_init(&dev->reg_lock);
++	spin_lock_init(&dev->rdd_reports.lock);
+ 
+ 	switch (device_id) {
+ 	case 0x7915:
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -257,6 +257,53 @@
+ #endif
+ };
+ 
++#define MT7915_RDD_REPORTS		8
++#define MT7915_RDD_PULSES		32
++
++/* a pulse of a radar report, in the chip's own units */
++struct mt7915_rdd_pulse {
++	u32 start;
++	u16 width;
++	s16 power;
++};
++
++/* A radar report from the chip (MCU_EXT_EVENT_RDD_REPORT), as debugfs
++ * "rdd_reports" shows it: when it came, the detector and the channel its
++ * radio was on, then what the event carried (zero where it was cut short;
++ * the pulse counts are those of the pulses that arrived).
++ */
++struct mt7915_rdd_report {
++	u32 seq;
++	time64_t time;		/* real time, seconds */
++	u64 uptime_ms;		/* boottime */
++	u8 rdd_idx;
++	u8 band;		/* the radio's band_idx */
++	u16 freq;		/* MHz: control channel, */
++	u16 width;		/* width */
++	u16 center;		/* and center_freq1 */
++
++	u8 radar_type_idx;
++	u8 long_detected;
++	u8 constant_prf_detected;
++	u8 staggered_prf_detected;
++	u8 n_periodic;
++	u8 n_long;
++	u8 n_hw;
++	u8 out_lpn;
++	u8 out_spn;
++	u8 out_crpn;
++	u8 out_crpw;
++	u8 out_crbn;
++	u8 out_stgpn;
++	u8 out_stgpw;
++	u32 out_pri_const;
++	u32 out_pri_stg[3];
++
++	struct mt7915_rdd_pulse periodic[MT7915_RDD_PULSES];
++	struct mt7915_rdd_pulse long_pulse[MT7915_RDD_PULSES];
++	struct mt7915_rdd_pulse hw[MT7915_RDD_PULSES];
++};
++
+ struct mt7915_dev {
+ 	union { /* must be first */
+ 		struct mt76_dev mt76;
+@@ -308,6 +355,16 @@
+ 	spinlock_t reg_lock;
+ 
+ 	u32 hw_pattern;
++	/* the last radar reports, for debugfs "rdd_reports": written in the
++	 * MCU rx path, read in process context. The report numbered seq is
++	 * in ring[seq % MT7915_RDD_REPORTS]; @seq is the newest's.
++	 */
++	struct {
++		spinlock_t lock;
++		u32 seq;
++		u8 count;
++		struct mt7915_rdd_report ring[MT7915_RDD_REPORTS];
++	} rdd_reports;
+ 	u32 ple1_sts;
+ 
+ 	bool dbdc_support;
+@@ -569,6 +626,8 @@
+ int mt7915_mcu_set_radar_th(struct mt7915_dev *dev, int index,
+ 			    const struct mt7915_dfs_pattern *pattern);
+ int mt7915_mcu_set_muru_ctrl(struct mt7915_dev *dev, u32 cmd, u32 val);
++int mt7915_rdd_reports_get(struct mt7915_dev *dev,
++			   struct mt7915_rdd_report *r);
+ int mt7915_mcu_apply_group_cal(struct mt7915_dev *dev);
+ int mt7915_mcu_apply_tx_dpd(struct mt7915_phy *phy);
+ int mt7915_mcu_get_chan_mib_info(struct mt7915_phy *phy, bool chan_switch);
