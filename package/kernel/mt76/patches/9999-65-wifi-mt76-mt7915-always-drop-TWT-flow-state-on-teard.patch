@@ -1,0 +1,33 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: always drop TWT flow state on teardown
+
+mt7915_mac_twt_teardown_flow() returned before unlinking the flow when
+the MCU_TWT_AGRT_DELETE command failed, e.g. while the MCU is being
+reset. On station removal that leaves a flow embedded in the freed
+station on dev->twt_list, which the next TWT setup and the twt_stats
+debugfs file then walk.
+
+Release the local state regardless of the firmware result.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0010-wifi-mt76-mt7915-always-drop-TWT-flow-state-on-teard.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2562,9 +2562,11 @@
+ 		return;
+ 
+ 	flow = &msta->twt.flow[flowid];
+-	if (mt7915_mcu_twt_agrt_update(dev, msta->vif, flow,
+-				       MCU_TWT_AGRT_DELETE))
+-		return;
++	/* Drop the local state even if the firmware command fails: this is
++	 * also called on station removal and the flow must not stay on
++	 * twt_list after the station is freed.
++	 */
++	mt7915_mcu_twt_agrt_update(dev, msta->vif, flow, MCU_TWT_AGRT_DELETE);
+ 
+ 	list_del_init(&flow->list);
+ 	msta->twt.flowid_mask &= ~BIT(flowid);
