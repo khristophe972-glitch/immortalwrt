@@ -1,0 +1,40 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: reclaim the tokens after DMA stopped on a full reset
+
+mt7915_mac_restart() reclaimed the tx tokens before mt7915_dma_reset()
+stopped WFDMA: each frame in flight was completed and its buffers
+unmapped while the tx descriptors still pointed at them and DMA still
+ran. The device could then read freed memory and send what's there.
+mt7915_dma_reset() itself says WFDMA must stop before the buffers its
+descriptors point to are freed, and the SER path already resets DMA
+first.
+
+Reset DMA first, then reclaim the tokens.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0122-wifi-mt76-mt7915-reclaim-the-tokens-after-DMA-stoppe.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1455,11 +1455,17 @@
+ 	}
+ 	napi_disable(&dev->mt76.tx_napi);
+ 
++	/*
++	 * DMA stopped and the rings reset before the tokens are reclaimed:
++	 * freeing a frame unmaps its buffers, which the tx descriptors still
++	 * point to while WFDMA runs (it does until mt7915_dma_reset() stops
++	 * it). The SER path takes the same order.
++	 */
++	mt7915_dma_reset(dev, true);
++
+ 	/* token reinit */
+ 	mt7915_mac_reset_tokens(dev);
+ 
+-	mt7915_dma_reset(dev, true);
+-
+ 	mt76_for_each_q_rx(mdev, i) {
+ 		if (mdev->q_rx[i].ndesc) {
+ 			napi_enable(&dev->mt76.napi[i]);
