@@ -1,0 +1,1100 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: rx lengths, PS and TWT locking, debugfs,
+ teardown order
+
+rx (mt7915_mac_fill_rx):
+- the global wcid (WTBL entry 0) and an interface's entry are no
+  station's: no poll, no 802.11 header rebuilt for them;
+- an 802.11 frame needs all of its header (ieee80211_hdrlen()) before
+  a CCMP header goes in behind it and its fields are read;
+- the C-RXV is copied before a fragment's rebuilt header goes over it,
+  as the HE radiotap fields are read from it afterwards.
+
+Power save and TWT:
+- the PS record's lock is initialised for a new station only, not
+  again when mac80211 re-adds it after a full reset;
+- the firmware's doze events and a TWT agreement's start or end decide
+  the hold under that lock;
+- the L1 recovery's release too.
+- TWT policy: suggested terms are the policy's fixed point (the TU-mode
+  floor capped at what 63 TUs hold; the interval nearest the limits, one
+  fixed fallback where none fits), so a device taking them up gets them
+  accepted;
+- new terms for a flow a station has don't count it twice against the
+  limits, and the old flow stays when they are refused.
+
+debugfs:
+- fw_debug_bin's channel is opened, reset (unpublished meanwhile) and
+  closed under one mutex;
+- a log event shorter than its magic isn't a binary log;
+- the readers and writers that touch WFSYS registers or the MCU take
+  the device mutex (hw-queues and the stations' queues share
+  MT_FL_Q0_CTRL);
+- fixed_rate's bandwidth is checked (its parsing split out);
+- twt_policy takes decimal numbers only;
+- twt_teardown checks its words first and looks the station up under
+  RCU;
+- ps reads silent_ms before the flag.
+
+Teardown and errors:
+- mt7915_unregister_hw() is all of mt7915_unregister_device() but the
+  free, so the MT798x platform driver frees its interrupt in between;
+- the handler leaves the registers alone once mt7915_stop_hardware()
+  has powered WFSYS down;
+- an MCU timeout queues the reset only once the hardware is up;
+- a registration failing late sets MT76_REMOVED and cancels the
+  reset/dump/rc work;
+- set_vow_band is sent under the mutex in add_interface.
+
+KUnit for each, two on a second CPU (the re-add, the TWT update), and
+the fails-before checks done with mutants.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0211-wifi-mt76-mt7915-rx-lengths-PS-and-TWT-locking-debug.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Our tree has no ps_sync switch: the hold helper is dozing && !TWT, and the
+record's lock now also decides the hold in mt7915_mcu_sta_ps_set() (a dozing
+report) and in mt7915_mcu_sta_ps_update() (an agreement beginning or ending,
+from 9999-d4). An L1 recovery wakes every station through
+mt7915_mcu_sta_ps_wake(), with the record, once. The record was static in our
+9999-ce; it keeps the locked wrapper upstream declares (no caller of it in our
+tree yet: 0215 brings them).
+The policy's suggested terms are now a fixed point (a device taking them up is
+answered ACCEPT rather than suggested them again), and new terms are checked
+against the limits before the old flow is torn down, so it stays if refused.
+Hand-merged hunks: mt7915_mac_ps_release() (ours had no record call yet),
+init.c's register-failure path and unregister split (no KUnit hook in ours),
+debugfs's where our file has fewer files than upstream's.
+Hardening and rare paths: short RX frames rejected (silently: a truncated
+frame only), CCMP header only behind a whole 802.11 header, the fwlog channel
+opened/reset/closed under one mutex, WFSYS/MCU reads under the device mutex,
+twt_policy decimal-only, twt_teardown words checked and the station looked up
+under RCU, the ps file reading the total before the flag, the platform's
+interrupt freed before the device, and no reset queued for an MCU timeout
+before the hardware is up. The C-RXV copy before a fragment's rebuilt header
+cannot run on this tree: GROUP_5 is enabled only while a monitor is up, which
+turns header translation off. wfsys_off is one-way: only the terminal
+mt7915_stop_hardware() paths set it, a recovery resets WFSYS without it.
+Witness: dmesg clean on resets and rmmod; twt_status/twt_policy unchanged in
+shape (9999-d4); the errors of a malformed twt_policy/twt_teardown/fixed_rate
+write (-EINVAL).
+
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -22,13 +22,17 @@
+ mt7915_implicit_txbf_set(void *data, u64 val)
+ {
+ 	struct mt7915_dev *dev = data;
++	int ret;
+ 
+ 	/* The existing connected stations shall reconnect to apply
+ 	 * new implicit txbf configuration.
+ 	 */
++	mutex_lock(&dev->mt76.mutex);
+ 	dev->ibf = !!val;
++	ret = mt7915_mcu_set_txbf(dev, MT_BF_TYPE_UPDATE);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+-	return mt7915_mcu_set_txbf(dev, MT_BF_TYPE_UPDATE);
++	return ret;
+ }
+ 
+ static int
+@@ -239,7 +243,7 @@
+ #define RADAR_BACKGROUND	2
+ 	struct mt7915_phy *phy = data;
+ 	struct mt7915_dev *dev = phy->dev;
+-	int rdd_idx;
++	int rdd_idx, ret;
+ 
+ 	if (!val || val > RADAR_BACKGROUND)
+ 		return -EINVAL;
+@@ -255,8 +259,12 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	return mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_RADAR_EMULATE,
+-				       rdd_idx, 0, 0);
++	mutex_lock(&dev->mt76.mutex);
++	ret = mt76_connac_mcu_rdd_cmd(&dev->mt76, RDD_RADAR_EMULATE,
++				      rdd_idx, 0, 0);
++	mutex_unlock(&dev->mt76.mutex);
++
++	return ret;
+ }
+ 
+ DEFINE_DEBUGFS_ATTRIBUTE(fops_radar_trigger, NULL,
+@@ -588,10 +596,9 @@
+ 	return ret;
+ }
+ 
+-static int
+-mt7915_fw_debug_wm_set(void *data, u64 val)
++/* dev->mt76.mutex held */
++static int __mt7915_fw_debug_wm_set(struct mt7915_dev *dev, u64 val)
+ {
+-	struct mt7915_dev *dev = data;
+ 	int ret;
+ 
+ 	dev->fw.debug_wm = val ? MCU_FW_LOG_TO_HOST : 0;
+@@ -604,6 +611,19 @@
+ }
+ 
+ static int
++mt7915_fw_debug_wm_set(void *data, u64 val)
++{
++	struct mt7915_dev *dev = data;
++	int ret;
++
++	mutex_lock(&dev->mt76.mutex);
++	ret = __mt7915_fw_debug_wm_set(dev, val);
++	mutex_unlock(&dev->mt76.mutex);
++
++	return ret;
++}
++
++static int
+ mt7915_fw_debug_wm_get(void *data, u64 *val)
+ {
+ 	struct mt7915_dev *dev = data;
+@@ -622,11 +642,13 @@
+ 	struct mt7915_dev *dev = data;
+ 	int ret;
+ 
++	mutex_lock(&dev->mt76.mutex);
+ 	dev->fw.debug_wa = val ? MCU_FW_LOG_TO_HOST : 0;
+ 
+ 	ret = mt7915_mcu_fw_debug_set(dev, MCU_FW_LOG_WA, false);
+ 	if (ret)
+ 		dev->fw.debug_wa = 0;
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return ret;
+ }
+@@ -646,6 +668,18 @@
+ 
+ /* dev->relay_fwlog: its writers (firmware log events) and its closing */
+ static DEFINE_SPINLOCK(mt7915_fwlog_lock);
++/* and its opening, resetting and closing, one at a time (they sleep) */
++static DEFINE_MUTEX(mt7915_fwlog_mutex);
++
++static void mt7915_fwlog_publish(struct mt7915_dev *dev, struct rchan *relay)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&mt7915_fwlog_lock, flags);
++	/* read unlocked first, as a hint (mt7915_debugfs_rx_log()) */
++	WRITE_ONCE(dev->relay_fwlog, relay);
++	spin_unlock_irqrestore(&mt7915_fwlog_lock, flags);
++}
+ 
+ static struct dentry *
+ create_buf_file_cb(const char *filename, struct dentry *parent, umode_t mode,
+@@ -680,28 +714,40 @@
+ 	};
+ 	struct mt7915_dev *dev = data;
+ 	struct rchan *relay;
+-	unsigned long flags;
++	int ret;
++
++	mutex_lock(&mt7915_fwlog_mutex);
+ 
+ 	/* the device is going: its channel was closed or is about to be */
+-	if (test_bit(MT76_REMOVED, &dev->mphy.state))
+-		return -ENODEV;
++	if (test_bit(MT76_REMOVED, &dev->mphy.state)) {
++		ret = -ENODEV;
++		goto out;
++	}
+ 
+-	if (!dev->relay_fwlog) {
++	relay = dev->relay_fwlog;
++	if (!relay) {
+ 		relay = relay_open("fwlog_data", dev->debugfs_dir, 1500, 512,
+ 				   &relay_cb, NULL);
+-		if (!relay)
+-			return -ENOMEM;
+-
+-		spin_lock_irqsave(&mt7915_fwlog_lock, flags);
+-		dev->relay_fwlog = relay;
+-		spin_unlock_irqrestore(&mt7915_fwlog_lock, flags);
++		if (!relay) {
++			ret = -ENOMEM;
++			goto out;
++		}
++	} else {
++		/* emptied while no log event writes to it */
++		mt7915_fwlog_publish(dev, NULL);
++		relay_reset(relay);
+ 	}
++	mt7915_fwlog_publish(dev, relay);
+ 
++	/* with what a full reset reads of them (mt7915_mcu_fw_debug_set()) */
++	mutex_lock(&dev->mt76.mutex);
+ 	dev->fw.debug_bin = val;
++	ret = __mt7915_fw_debug_wm_set(dev, dev->fw.debug_wm);
++	mutex_unlock(&dev->mt76.mutex);
++out:
++	mutex_unlock(&mt7915_fwlog_mutex);
+ 
+-	relay_reset(dev->relay_fwlog);
+-
+-	return mt7915_fw_debug_wm_set(dev, dev->fw.debug_wm);
++	return ret;
+ }
+ 
+ static int
+@@ -722,6 +768,8 @@
+ {
+ 	struct mt7915_dev *dev = file->private;
+ 
++	/* WFSYS registers: not while a full reset has it powered down */
++	mutex_lock(&dev->mt76.mutex);
+ 	seq_printf(file, "Program counter: 0x%x\n", mt76_rr(dev, MT_WM_MCU_PC));
+ 
+ 	if (dev->fw.debug_wm) {
+@@ -732,6 +780,7 @@
+ 			   mt76_rr(dev, MT_CPU_UTIL_IDLE_CNT),
+ 			   mt76_rr(dev, MT_CPU_UTIL_PEAK_IDLE_CNT));
+ 	}
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return 0;
+ }
+@@ -742,14 +791,17 @@
+ mt7915_fw_util_wa_show(struct seq_file *file, void *data)
+ {
+ 	struct mt7915_dev *dev = file->private;
++	int ret = 0;
+ 
++	mutex_lock(&dev->mt76.mutex);
+ 	seq_printf(file, "Program counter: 0x%x\n", mt76_rr(dev, MT_WA_MCU_PC));
+ 
+ 	if (dev->fw.debug_wa)
+-		return mt7915_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(QUERY),
+-					 MCU_WA_PARAM_CPU_UTIL, 0, 0);
++		ret = mt7915_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(QUERY),
++					MCU_WA_PARAM_CPU_UTIL, 0, 0);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ DEFINE_SHOW_ATTRIBUTE(mt7915_fw_util_wa);
+@@ -962,6 +1014,11 @@
+ 	};
+ 	u32 val, head, tail;
+ 
++	/* WFSYS registers, and MT_FL_Q0_CTRL selects what the next read
++	 * shows (the stations' "queues" use it too)
++	 */
++	mutex_lock(&dev->mt76.mutex);
++
+ 	/* ple queue */
+ 	val = mt76_rr(dev, MT_PLE_FREEPG_CNT);
+ 	head = mt76_get_field(dev, MT_PLE_FREEPG_HEAD_TAIL, GENMASK(11, 0));
+@@ -988,6 +1045,7 @@
+ 	seq_puts(file, "PSE non-empty queue info:\n");
+ 	mt7915_hw_queue_read(file, ARRAY_SIZE(pse_queue_map),
+ 			     &pse_queue_map[0]);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return 0;
+ }
+@@ -1063,9 +1121,12 @@
+ 	if (!buf)
+ 		return -ENOMEM;
+ 
++	mutex_lock(&dev->mt76.mutex);
+ 	ret = mt7915_mcu_get_txpower_sku(phy, txpwr, sizeof(txpwr), TX_POWER_INFO_RATE);
+-	if (ret)
++	if (ret) {
++		mutex_unlock(&dev->mt76.mutex);
+ 		goto out;
++	}
+ 
+ 	/* Txpower propagation path: TMAC -> TXV -> BBP */
+ 	len += scnprintf(buf + len, sz - len,
+@@ -1114,6 +1175,7 @@
+ 
+ 	len += scnprintf(buf + len, sz - len, "\nTx power (bbp)  : %6ld\n",
+ 			 mt76_get_field(dev, reg, MT_WF_PHY_TPC_POWER));
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	ret = simple_read_from_buffer(user_buf, count, ppos, buf, len);
+ 
+@@ -1279,10 +1341,15 @@
+ mt7915_txpower_path_show(struct seq_file *file, void *data)
+ {
+ 	struct mt7915_phy *phy = file->private;
++	int ret;
+ 
+ 	seq_printf(file, "\nBand %d\n", phy != &phy->dev->phy);
+ 
+-	return mt7915_path_txpower_show(file);
++	mutex_lock(&phy->dev->mt76.mutex);
++	ret = mt7915_path_txpower_show(file);
++	mutex_unlock(&phy->dev->mt76.mutex);
++
++	return ret;
+ }
+ 
+ DEFINE_SHOW_ATTRIBUTE(mt7915_txpower_path);
+@@ -1393,11 +1460,11 @@
+ int mt7915_twt_policy_set(struct mt7915_phy *phy, const char *buf)
+ {
+ 	struct mt7915_twt_policy *pol = &phy->twt_policy;
+-	char name[16], value[8];
++	char name[16], value[16];
+ 	u32 val = 0;
+ 	int ret = 0, i;
+ 
+-	if (sscanf(buf, "%15s %7s", name, value) != 2)
++	if (sscanf(buf, "%15s %15s", name, value) != 2)
+ 		return -EINVAL;
+ 
+ 	if (!strcmp(name, "trigger")) {
+@@ -1406,7 +1473,8 @@
+ 		if (i < 0)
+ 			return -EINVAL;
+ 		val = i;
+-	} else if (sscanf(buf, "%*s %u", &val) != 1) {
++	} else if (kstrtou32(value, 10, &val)) {
++		/* a decimal number, all of it */
+ 		return -EINVAL;
+ 	}
+ 
+@@ -1523,30 +1591,33 @@
+ 	struct ieee80211_sta *sta;
+ 	struct mt7915_sta *msta;
+ 	u8 addr[ETH_ALEN];
+-	char which[4];
++	char which[8];
+ 	unsigned long mask;
+ 	unsigned int id;
+ 	int i;
+ 
+-	if (sscanf(buf, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx %3s", &addr[0], &addr[1],
++	/* longer than any word it takes: "allX" isn't "all" */
++	if (sscanf(buf, "%hhx:%hhx:%hhx:%hhx:%hhx:%hhx %7s", &addr[0], &addr[1],
+ 		   &addr[2], &addr[3], &addr[4], &addr[5], which) != 7)
+ 		return -EINVAL;
+ 
++	if (!strcmp(which, "all"))
++		mask = GENMASK(MT7915_MAX_STA_TWT_AGRT - 1, 0);
++	else if (!kstrtouint(which, 10, &id) && id < MT7915_MAX_STA_TWT_AGRT)
++		mask = BIT(id);
++	else
++		return -EINVAL;
++
++	/* an RCU lookup; the wiphy lock held keeps the station after it */
++	rcu_read_lock();
+ 	sta = ieee80211_find_sta_by_ifaddr(phy->mt76->hw, addr, NULL);
++	rcu_read_unlock();
+ 	if (!sta)
+ 		return -ENOENT;
+ 	msta = (struct mt7915_sta *)sta->drv_priv;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+-	if (!strcmp(which, "all")) {
+-		mask = msta->twt.flowid_mask;
+-	} else if (!kstrtouint(which, 10, &id) &&
+-		   id < MT7915_MAX_STA_TWT_AGRT) {
+-		mask = msta->twt.flowid_mask & BIT(id);
+-	} else {
+-		mutex_unlock(&dev->mt76.mutex);
+-		return -EINVAL;
+-	}
++	mask &= msta->twt.flowid_mask;
+ 	for_each_set_bit(i, &mask, MT7915_MAX_STA_TWT_AGRT)
+ 		mt7915_mac_twt_teardown_flow(dev, msta, i);
+ 	mutex_unlock(&dev->mt76.mutex);
+@@ -1672,15 +1743,13 @@
+ void mt7915_debugfs_fwlog_close(struct mt7915_dev *dev)
+ {
+ 	struct rchan *relay;
+-	unsigned long flags;
+ 
+-	spin_lock_irqsave(&mt7915_fwlog_lock, flags);
++	mutex_lock(&mt7915_fwlog_mutex);
+ 	relay = dev->relay_fwlog;
+-	dev->relay_fwlog = NULL;
+-	spin_unlock_irqrestore(&mt7915_fwlog_lock, flags);
+-
++	mt7915_fwlog_publish(dev, NULL);
+ 	if (relay)
+ 		relay_close(relay);
++	mutex_unlock(&mt7915_fwlog_mutex);
+ }
+ 
+ void mt7915_debugfs_rx_fw_monitor(struct mt7915_dev *dev, const void *data, int len)
+@@ -1695,7 +1764,7 @@
+ 		.msg_type = cpu_to_le16(PKT_TYPE_RX_FW_MONITOR),
+ 	};
+ 
+-	if (!dev->relay_fwlog)
++	if (!READ_ONCE(dev->relay_fwlog))
+ 		return;
+ 
+ 	hdr.timestamp = cpu_to_le32(mt76_rr(dev, MT_LPON_FRCR(0)));
+@@ -1705,10 +1774,10 @@
+ 
+ bool mt7915_debugfs_rx_log(struct mt7915_dev *dev, const void *data, int len)
+ {
+-	if (get_unaligned_le32(data) != FW_BIN_LOG_MAGIC)
++	if (len < sizeof(u32) || get_unaligned_le32(data) != FW_BIN_LOG_MAGIC)
+ 		return false;
+ 
+-	if (dev->relay_fwlog)
++	if (READ_ONCE(dev->relay_fwlog))
+ 		mt7915_debugfs_write_fwlog(dev, NULL, 0, data, len);
+ 
+ 	return true;
+@@ -1717,6 +1786,47 @@
+ #ifdef MT7915_STA_DEBUGFS
+ /** per-station debugfs **/
+ 
++/* What fixed_rate's line asks for: a rate, or (any other line) the
++ * firmware's choice again.
++ */
++static int mt7915_sta_fixed_rate_parse(struct ieee80211_sta *sta,
++				       const char *buf, struct sta_phy *phy,
++				       u32 *field)
++{
++	u8 i, gi, he_ltf;
++
++	memset(phy, 0, sizeof(*phy));
++
++	/* mode - cck: 0, ofdm: 1, ht: 2, gf: 3, vht: 4, he_su: 8, he_er: 9
++	 * bw - bw20: 0, bw40: 1, bw80: 2, bw160: 3
++	 * nss - vht: 1~4, he: 1~4, others: ignore
++	 * mcs - cck: 0~4, ofdm: 0~7, ht: 0~32, vht: 0~9, he_su: 0~11, he_er: 0~2
++	 * gi - (ht/vht) lgi: 0, sgi: 1; (he) 0.8us: 0, 1.6us: 1, 3.2us: 2
++	 * ldpc - off: 0, on: 1
++	 * stbc - off: 0, on: 1
++	 * he_ltf - 1xltf: 0, 2xltf: 1, 4xltf: 2
++	 */
++	if (sscanf(buf, "%hhu %hhu %hhu %hhu %hhu %hhu %hhu %hhu",
++		   &phy->type, &phy->bw, &phy->nss, &phy->mcs, &gi,
++		   &phy->ldpc, &phy->stbc, &he_ltf) != 8) {
++		*field = RATE_PARAM_AUTO;
++		return 0;
++	}
++
++	/* the loop below runs to it: up to 160 MHz */
++	if (phy->bw > IEEE80211_STA_RX_BW_160)
++		return -EINVAL;
++
++	phy->ldpc = (phy->bw || phy->ldpc) * GENMASK(2, 0);
++	for (i = 0; i <= phy->bw; i++) {
++		phy->sgi |= gi << (i << sta->deflink.he_cap.has_he);
++		phy->he_ltf |= he_ltf << (i << sta->deflink.he_cap.has_he);
++	}
++	*field = RATE_PARAM_FIXED;
++
++	return 0;
++}
++
+ static ssize_t mt7915_sta_fixed_rate_set(struct file *file,
+ 					 const char __user *user_buf,
+ 					 size_t count, loff_t *ppos)
+@@ -1725,11 +1835,10 @@
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	struct mt7915_dev *dev = msta->vif->phy->dev;
+ 	struct ieee80211_vif *vif;
+-	struct sta_phy phy = {};
++	struct sta_phy phy;
+ 	char buf[100];
+ 	int ret;
+ 	u32 field;
+-	u8 i, gi, he_ltf;
+ 
+ 	if (count >= sizeof(buf))
+ 		return -EINVAL;
+@@ -1742,34 +1851,17 @@
+ 	else
+ 		buf[count] = '\0';
+ 
+-	/* mode - cck: 0, ofdm: 1, ht: 2, gf: 3, vht: 4, he_su: 8, he_er: 9
+-	 * bw - bw20: 0, bw40: 1, bw80: 2, bw160: 3
+-	 * nss - vht: 1~4, he: 1~4, others: ignore
+-	 * mcs - cck: 0~4, ofdm: 0~7, ht: 0~32, vht: 0~9, he_su: 0~11, he_er: 0~2
+-	 * gi - (ht/vht) lgi: 0, sgi: 1; (he) 0.8us: 0, 1.6us: 1, 3.2us: 2
+-	 * ldpc - off: 0, on: 1
+-	 * stbc - off: 0, on: 1
+-	 * he_ltf - 1xltf: 0, 2xltf: 1, 4xltf: 2
+-	 */
+-	if (sscanf(buf, "%hhu %hhu %hhu %hhu %hhu %hhu %hhu %hhu",
+-		   &phy.type, &phy.bw, &phy.nss, &phy.mcs, &gi,
+-		   &phy.ldpc, &phy.stbc, &he_ltf) != 8) {
++	ret = mt7915_sta_fixed_rate_parse(sta, buf, &phy, &field);
++	if (ret)
++		return ret;
++	if (field == RATE_PARAM_AUTO)
+ 		dev_warn(dev->mt76.dev,
+ 			 "format: Mode BW NSS MCS (HE)GI LDPC STBC HE_LTF\n");
+-		field = RATE_PARAM_AUTO;
+-		goto out;
+-	}
+ 
+-	phy.ldpc = (phy.bw || phy.ldpc) * GENMASK(2, 0);
+-	for (i = 0; i <= phy.bw; i++) {
+-		phy.sgi |= gi << (i << sta->deflink.he_cap.has_he);
+-		phy.he_ltf |= he_ltf << (i << sta->deflink.he_cap.has_he);
+-	}
+-	field = RATE_PARAM_FIXED;
+-
+-out:
+ 	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	mutex_lock(&dev->mt76.mutex);
+ 	ret = mt7915_mcu_set_fixed_rate_ctrl(dev, vif, sta, &msta->wcid, &phy, field);
++	mutex_unlock(&dev->mt76.mutex);
+ 	if (ret)
+ 		return -EFAULT;
+ 
+@@ -1787,8 +1879,13 @@
+ mt7915_queues_show(struct seq_file *s, void *data)
+ {
+ 	struct ieee80211_sta *sta = s->private;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt7915_dev *dev = msta->vif->phy->dev;
+ 
++	/* as hw-queues, whose MT_FL_Q0_CTRL selection it shares */
++	mutex_lock(&dev->mt76.mutex);
+ 	mt7915_sta_hw_queue_read(s, sta);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return 0;
+ }
+@@ -1831,8 +1928,11 @@
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	struct mt76_wcid *wcid = &msta->wcid;
+ 	struct mt7915_sta_ps_stats st;
+-	bool silent = test_bit(MT_WCID_FLAG_SILENT, &wcid->flags);
++	/* the total before the flag: a hold that ends in between is left
++	 * out once, rather than counted twice
++	 */
+ 	u64 silent_ms = READ_ONCE(wcid->silent_ms);
++	bool silent = test_bit(MT_WCID_FLAG_SILENT, &wcid->flags);
+ 
+ 	if (silent)
+ 		silent_ms += jiffies_to_msecs(mt76_tx_silent_now() -
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -941,8 +941,15 @@
+ 	mt7915_dma_cleanup(dev);
+ 	tasklet_disable(&dev->mt76.irq_tasklet);
+ 
+-	if (is_mt798x(&dev->mt76))
++	if (is_mt798x(&dev->mt76)) {
++		/* no handler (a shared line's, or CONFIG_DEBUG_SHIRQ's call
++		 * when the interrupt is freed) writes them once it's off
++		 */
++		WRITE_ONCE(dev->wfsys_off, true);
++		if (dev->irq)
++			synchronize_irq(dev->irq);
+ 		mt7986_wmac_disable(dev);
++	}
+ }
+ 
+ static int
+@@ -1401,6 +1408,14 @@
+ 	return 0;
+ 
+ unreg_ext_phy:
++	/* up by now: as mt7915_unregister_hw(), no reset or dump to run
++	 * on the device once it is torn down (the device's workqueue runs
++	 * what's queued when the device is freed)
++	 */
++	set_bit(MT76_REMOVED, &dev->mphy.state);
++	cancel_work_sync(&dev->dump_work);
++	cancel_work_sync(&dev->reset_work);
++	cancel_work_sync(&dev->rc_work);
+ 	if (phy2) {
+ 		mt7915_unregister_ext_phy(dev);
+ 		phy2 = NULL;
+@@ -1417,7 +1432,10 @@
+ 	return ret;
+ }
+ 
+-void mt7915_unregister_device(struct mt7915_dev *dev)
++/* Everything but freeing the device: the platform driver takes its
++ * interrupt back first (mt798x_wmac_remove()).
++ */
++void mt7915_unregister_hw(struct mt7915_dev *dev)
+ {
+ 	/*
+ 	 * No more resets or dumps: the irq tasklet, and firmware commands
+@@ -1435,6 +1453,10 @@
+ 	mt7915_unregister_thermal(&dev->phy);
+ 	mt76_unregister_device(&dev->mt76);
+ 	mt7915_stop_hardware(dev);
++}
+ 
++void mt7915_unregister_device(struct mt7915_dev *dev)
++{
++	mt7915_unregister_hw(dev);
+ 	mt76_free_device(&dev->mt76);
+ }
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -271,6 +271,7 @@
+ 	struct ieee80211_supported_band *sband;
+ 	__le32 *rxd = (__le32 *)skb->data;
+ 	__le32 *rxv = NULL;
++	__le32 rxv_copy[2 + 18];
+ 	u32 rxd0, rxd1, rxd2, rxd3, rxd4;
+ 	u32 csum_mask = MT_RXD0_NORMAL_IP_SUM | MT_RXD0_NORMAL_UDP_TCP_SUM;
+ 	bool unicast, insert_ccmp_hdr = false;
+@@ -323,7 +324,11 @@
+ 	idx = FIELD_GET(MT_RXD1_NORMAL_WLAN_IDX, rxd1);
+ 	status->wcid = mt7915_rx_get_wcid(dev, idx, unicast);
+ 
+-	if (status->wcid) {
++	/* a station's: not an interface's own entry, nor the global one,
++	 * which isn't in a mt7915_sta at all (what would be its vif is the
++	 * first slot of the wcid table behind it)
++	 */
++	if (status->wcid && status->wcid->sta) {
+ 		msta = container_of(status->wcid, struct mt7915_sta, wcid);
+ 		mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
+ 	}
+@@ -496,6 +501,14 @@
+ 		if (hdr_gap + ETH_HLEN > skb_headlen(skb))
+ 			return -EINVAL;
+ 
++		/* the rebuilt 802.11 header goes where the RX vectors are,
++		 * and the HE radiotap fields are read from them afterwards
++		 */
++		if (rxv && (rxd1 & MT_RXD1_NORMAL_GROUP_5)) {
++			memcpy(rxv_copy, rxv, sizeof(rxv_copy));
++			rxv = rxv_copy;
++		}
++
+ 		vif = container_of((void *)msta->vif, struct ieee80211_vif,
+ 				   drv_priv);
+ 		err = mt76_connac2_reverse_frag0_hdr_trans(vif, skb, hdr_gap);
+@@ -538,7 +551,16 @@
+ 	}
+ 
+ 	if (!hdr_trans) {
+-		struct ieee80211_hdr *hdr;
++		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++
++		/* All of its header, whatever the type: the CCMP header goes in
++		 * behind it, and what's read of it (here, and in mac80211 and
++		 * mt76_check_sta() for control frames) has to be in the frame.
++		 * An ACK or CTS is 10 bytes.
++		 */
++		if (skb_headlen(skb) < sizeof(hdr->frame_control) ||
++		    skb_headlen(skb) < ieee80211_hdrlen(hdr->frame_control))
++			return -EINVAL;
+ 
+ 		if (insert_ccmp_hdr) {
+ 			u8 key_id = FIELD_GET(MT_RXD1_NORMAL_KEY_ID, rxd1);
+@@ -1667,7 +1689,11 @@
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+ 		struct mt76_wcid *wcid = rcu_dereference(dev->mt76.wcid[i]);
+ 
+-		if (wcid && test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++		if (wcid && wcid->sta)
++			mt7915_mcu_sta_ps_wake(dev, container_of(wcid,
++							struct mt7915_sta,
++							wcid));
++		else if (wcid && test_bit(MT_WCID_FLAG_PS, &wcid->flags))
+ 			mt76_sta_ps_transition(&dev->mt76, wcid, false);
+ 	}
+ 	rcu_read_unlock();
+@@ -2607,23 +2633,22 @@
+ }
+ 
+ /* The nearest interval the fields can hold on the side the limit needs */
+-static void mt7915_mac_twt_set_interval(struct ieee80211_twt_params *twt_agrt,
+-					u64 interval, bool round_up)
++static u64 mt7915_mac_twt_fit(u64 interval, bool round_up, u16 *mantissa,
++			      u8 *exp)
+ {
+-	u64 mantissa = interval;
+-	u8 exp = 0;
++	u64 m = interval;
++	u8 e = 0;
+ 
+-	while (mantissa > U16_MAX) {
+-		exp++;
+-		mantissa = interval >> exp;
+-		if (round_up && mantissa << exp < interval)
+-			mantissa++;
+-	}
+-
+-	twt_agrt->mantissa = cpu_to_le16(mantissa);
+-	twt_agrt->req_type &= ~cpu_to_le16(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP);
+-	twt_agrt->req_type |=
+-		le16_encode_bits(exp, IEEE80211_TWT_REQTYPE_WAKE_INT_EXP);
++	while (m > U16_MAX) {
++		e++;
++		m = interval >> e;
++		if (round_up && m << e < interval)
++			m++;
++	}
++
++	*mantissa = m;
++	*exp = e;
++	return m << e;
+ }
+ 
+ static int mt7915_mac_check_twt_req(struct ieee80211_twt_setup *twt)
+@@ -2651,41 +2676,64 @@
+ 	return 0;
+ }
+ 
+-/* Brings a request within the radio's policy; true if that changed it */
++/*
++ * Brings a request within the radio's policy; true if that changed it. Terms
++ * it suggests come back unchanged when the device takes them up (or it would
++ * suggest them for ever), so they are the policy's own fixed point: the
++ * nearest the fields can hold, and where nothing they hold is in range (the
++ * limits closer than their resolution, or a maximum shorter than the wake
++ * duration), always the same terms.
++ */
+ static bool mt7915_mac_twt_apply_policy(struct mt7915_phy *phy,
+ 					struct ieee80211_twt_setup *twt)
+ {
+ 	struct ieee80211_twt_params *twt_agrt = (void *)twt->params;
+ 	const struct mt7915_twt_policy *pol = &phy->twt_policy;
+ 	bool in_tu = twt->control & IEEE80211_TWT_CONTROL_WAKE_DUR_UNIT;
++	/* the longest the field holds, in 256 us: 63 TUs in TUs */
++	u32 max_dur = in_tu ? (U8_MAX / 4) * 4 : U8_MAX;
+ 	u32 dur = mt7915_mac_twt_req_dur(twt);
+-	u32 floor = max_t(u32, pol->min_wake_dur, MT7915_MIN_TWT_DUR);
++	u32 floor = min(max_t(u32, pol->min_wake_dur, MT7915_MIN_TWT_DUR),
++			max_dur);
+ 	u64 interval = mt7915_mac_twt_req_interval(twt_agrt);
+-	u64 limit;
++	u64 lo, hi, sleep, fit;
+ 	bool changed = false;
++	u16 mantissa;
++	u8 exp;
+ 
+-	if (dur < floor || dur > U8_MAX) {
+-		dur = clamp_t(u32, dur, floor, U8_MAX);
++	if (dur < floor || dur > max_dur) {
++		dur = clamp_t(u32, dur, floor, max_dur);
+ 		twt_agrt->min_twt_dur = in_tu ? DIV_ROUND_UP(dur, 4) : dur;
+-		if (twt_agrt->min_twt_dur * (in_tu ? 4 : 1) > U8_MAX)
+-			twt_agrt->min_twt_dur = U8_MAX / 4;
+ 		dur = mt7915_mac_twt_req_dur(twt);
+ 		changed = true;
+ 	}
+ 
+-	limit = (u64)pol->max_interval_ms * USEC_PER_MSEC;
+-	if (limit && interval > limit) {
+-		interval = limit;
+-		mt7915_mac_twt_set_interval(twt_agrt, interval, false);
+-		changed = true;
+-	}
+-
+-	limit = (u64)pol->min_interval_ms * USEC_PER_MSEC;
+-	/* and it still has to leave the device time to sleep */
+-	limit = max_t(u64, limit, ((u64)dur << 8) + 1);
+-	if (interval < limit) {
+-		mt7915_mac_twt_set_interval(twt_agrt, limit, true);
+-		changed = true;
++	/* it has to leave the device time to sleep */
++	sleep = ((u64)dur << 8) + 1;
++	lo = max_t(u64, (u64)pol->min_interval_ms * USEC_PER_MSEC, sleep);
++	hi = pol->max_interval_ms ?
++	     (u64)pol->max_interval_ms * USEC_PER_MSEC : U64_MAX;
++	if (interval < lo || interval > hi) {
++		fit = interval > hi ?
++		      mt7915_mac_twt_fit(hi, false, &mantissa, &exp) :
++		      mt7915_mac_twt_fit(lo, true, &mantissa, &exp);
++		/* nothing in range: under the maximum if it can sleep */
++		if (fit < lo || fit > hi) {
++			fit = mt7915_mac_twt_fit(hi, false, &mantissa, &exp);
++			if (fit < sleep)
++				mt7915_mac_twt_fit(lo, true, &mantissa, &exp);
++		}
++
++		if (le16_to_cpu(twt_agrt->mantissa) != mantissa ||
++		    le16_get_bits(twt_agrt->req_type,
++				  IEEE80211_TWT_REQTYPE_WAKE_INT_EXP) != exp) {
++			twt_agrt->mantissa = cpu_to_le16(mantissa);
++			twt_agrt->req_type &=
++				~cpu_to_le16(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP);
++			twt_agrt->req_type |= le16_encode_bits(exp,
++					IEEE80211_TWT_REQTYPE_WAKE_INT_EXP);
++			changed = true;
++		}
+ 	}
+ 
+ 	if ((twt_agrt->req_type & cpu_to_le16(IEEE80211_TWT_REQTYPE_TRIGGER)) &&
+@@ -2774,6 +2822,7 @@
+ 	struct mt7915_twt_flow *flow;
+ 	u64 interval, curr_tsf;
+ 	int flowid, table_id, flows;
++	bool replace;
+ 
+ 	sta_setup_cmd = FIELD_GET(IEEE80211_TWT_REQTYPE_SETUP_CMD, req_type);
+ 	flowid = FIELD_GET(IEEE80211_TWT_REQTYPE_FLOWID, req_type);
+@@ -2809,25 +2858,29 @@
+ 		goto unlock;
+ 	}
+ 
+-	/* new terms for a flow it has replace them */
+-	if (msta->twt.flowid_mask & BIT(flowid)) {
+-		mt7915_mac_twt_teardown_flow(dev, msta, flowid);
+-		phy->twt_counters.replaced++;
+-	}
++	/* New terms for a flow it has replace them, so that flow doesn't count
++	 * against the limits; and it stays, should they still refuse these.
++	 */
++	replace = !!(msta->twt.flowid_mask & BIT(flowid));
+ 
+-	if (dev->twt.n_agrt == MT7915_MAX_TWT_AGRT)
++	if (!replace && dev->twt.n_agrt == MT7915_MAX_TWT_AGRT)
+ 		goto unlock;
+ 
+-	flows = mt7915_mac_twt_count(dev, phy->mt76->band_idx);
++	flows = mt7915_mac_twt_count(dev, phy->mt76->band_idx) - replace;
+ 	if (phy->twt_policy.max_flows && flows >= phy->twt_policy.max_flows)
+ 		goto unlock;
+ 
+-	flows = hweight8(msta->twt.flowid_mask);
++	flows = hweight8(msta->twt.flowid_mask) - replace;
+ 	if (flows == ARRAY_SIZE(msta->twt.flow) ||
+ 	    (phy->twt_policy.max_sta_flows &&
+ 	     flows >= phy->twt_policy.max_sta_flows))
+ 		goto unlock;
+ 
++	if (replace) {
++		mt7915_mac_twt_teardown_flow(dev, msta, flowid);
++		phy->twt_counters.replaced++;
++	}
++
+ 	table_id = ffs(~dev->twt.table_mask) - 1;
+ 
+ 	memset(flow, 0, sizeof(*flow));
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -282,11 +282,11 @@
+ 	mt7915_mcu_add_bss_info(phy, vif, true);
+ 	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, true);
+ 
+-	mutex_unlock(&dev->mt76.mutex);
+-
+ 	if (!is_mt7915(&dev->mt76))
+ 		mt7915_mcu_set_vow_band(dev, mvif);
+ 
++	mutex_unlock(&dev->mt76.mutex);
++
+ 	return 0;
+ 
+ err:
+@@ -896,14 +896,18 @@
+ 	msta->wcid.phy_idx = ext_phy;
+ 	msta->jiffies = jiffies;
+ 	/* a new station, or the same again after a full reset: the restarted
+-	 * firmware starts with every station awake
++	 * firmware starts with every station awake. The lock only for a new
++	 * one: the station's debugfs "ps" can be read across a reset.
+ 	 */
+-	spin_lock_init(&msta->ps.lock);
++	if (!test_bit(MT_WCID_FLAG_RESET, &msta->wcid.flags))
++		spin_lock_init(&msta->ps.lock);
++	spin_lock_bh(&msta->ps.lock);
+ 	msta->ps.since = jiffies;
+ 	msta->ps.dozing_ms = 0;
+ 	msta->ps.longest_ms = 0;
+ 	msta->ps.dozes = 0;
+ 	msta->ps.dozing = false;
++	spin_unlock_bh(&msta->ps.lock);
+ 
+ 	if (sta->tdls)
+ 		set_bit(MT_WCID_FLAG_TDLS_PEER, &msta->wcid.flags);
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -179,7 +179,12 @@
+ 		if (!test_and_set_bit(MT76_MCU_RESET, &dev->mphy.state)) {
+ 			dev->recovery.restart = true;
+ 			wake_up(&dev->mt76.mcu.wait);
+-			if (!test_bit(MT76_REMOVED, &dev->mphy.state))
++			/* a recovery only for a device that is up: during the
++			 * probe the probe fails, and freeing the device would
++			 * run the queued reset on it, torn down
++			 */
++			if (dev->recovery.hw_init_done &&
++			    !test_bit(MT76_REMOVED, &dev->mphy.state))
+ 				queue_work(dev->mt76.wq, &dev->reset_work);
+ 			wake_up(&dev->reset_wait);
+ 		}
+@@ -595,13 +600,11 @@
+ 			mt7915_mcu_cca_finish, mphy->hw);
+ }
+ 
+-/* a station dozed or woke: what debugfs "ps" shows */
+-static void
+-mt7915_mcu_sta_ps_record(struct mt7915_sta *msta, bool dozing)
++/* a station dozed or woke: what debugfs "ps" shows (msta->ps.lock held) */
++static void __mt7915_mcu_sta_ps_record(struct mt7915_sta *msta, bool dozing)
+ {
+ 	unsigned long now = jiffies;
+ 
+-	spin_lock(&msta->ps.lock);
+ 	if (dozing != msta->ps.dozing) {
+ 		u32 ms = jiffies_to_msecs(now - msta->ps.since);
+ 
+@@ -614,7 +617,6 @@
+ 		msta->ps.dozing = dozing;
+ 		msta->ps.since = now;
+ 	}
+-	spin_unlock(&msta->ps.lock);
+ }
+ 
+ /* the record now, the current doze counted in */
+@@ -641,6 +643,40 @@
+ 	return dozing && !READ_ONCE(msta->twt.flowid_mask);
+ }
+ 
++/*
++ * The firmware's word on whether a station dozes: recorded, and the driver's
++ * hold set by it. Under the record's lock, as an agreement beginning or
++ * ending decides the hold again from the record (mt7915_mcu_sta_ps_update()):
++ * one deciding from the state before the other's change and applying it
++ * after would leave a TWT station held, or an awake one.
++ */
++static void mt7915_mcu_sta_ps_set(struct mt7915_dev *dev,
++				  struct mt7915_sta *msta, bool dozing)
++{
++	spin_lock_bh(&msta->ps.lock);
++	__mt7915_mcu_sta_ps_record(msta, dozing);
++	mt76_sta_ps_transition(&dev->mt76, &msta->wcid,
++			       mt7915_mcu_sta_ps_hold(msta, dozing));
++	spin_unlock_bh(&msta->ps.lock);
++}
++
++void mt7915_mcu_sta_ps_record(struct mt7915_sta *msta, bool dozing)
++{
++	spin_lock_bh(&msta->ps.lock);
++	__mt7915_mcu_sta_ps_record(msta, dozing);
++	spin_unlock_bh(&msta->ps.lock);
++}
++
++/* every station awake, none held: after an L1 SER (mt7915_mac_ps_release()) */
++void mt7915_mcu_sta_ps_wake(struct mt7915_dev *dev, struct mt7915_sta *msta)
++{
++	spin_lock_bh(&msta->ps.lock);
++	__mt7915_mcu_sta_ps_record(msta, false);
++	if (test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags))
++		mt76_sta_ps_transition(&dev->mt76, &msta->wcid, false);
++	spin_unlock_bh(&msta->ps.lock);
++}
++
+ static void
+ mt7915_mcu_rx_ps_sync(struct mt7915_dev *dev, struct sk_buff *skb)
+ {
+@@ -666,15 +702,8 @@
+ 	if (!wcid || !wcid_to_sta(wcid))
+ 		return;
+ 
+-	mt7915_mcu_sta_ps_record(container_of(wcid, struct mt7915_sta, wcid),
+-				 dozing);
+-
+-	/* our tree has no ps_sync switch: a station the firmware reports
+-	 * dozing is held, which is the switch on, its upstream default since
+-	 * milkflint 0110; a station with a TWT agreement is the exception
+-	 */
+-	mt76_sta_ps_transition(&dev->mt76, wcid, mt7915_mcu_sta_ps_hold(
+-			       container_of(wcid, struct mt7915_sta, wcid), dozing));
++	mt7915_mcu_sta_ps_set(dev, container_of(wcid, struct mt7915_sta, wcid),
++			      dozing);
+ }
+ 
+ /* An agreement began or ended, which changes whether the station's frames are
+@@ -682,10 +711,13 @@
+  */
+ void mt7915_mcu_sta_ps_update(struct mt7915_dev *dev, struct mt7915_sta *msta)
+ {
+-	bool hold = mt7915_mcu_sta_ps_hold(msta, READ_ONCE(msta->ps.dozing));
++	bool hold;
+ 
++	spin_lock_bh(&msta->ps.lock);
++	hold = mt7915_mcu_sta_ps_hold(msta, msta->ps.dozing);
+ 	if (hold != test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags))
+ 		mt76_sta_ps_transition(&dev->mt76, &msta->wcid, hold);
++	spin_unlock_bh(&msta->ps.lock);
+ }
+ 
+ static void
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -957,6 +957,10 @@
+ 	struct mt7915_dev *dev = dev_instance;
+ 	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+ 
++	/* its sources masked, the subsystem powered down: not ours */
++	if (READ_ONCE(dev->wfsys_off))
++		return IRQ_NONE;
++
+ 	if (mtk_wed_device_active(wed))
+ 		mtk_wed_device_irq_set_mask(wed, 0);
+ 	else
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -370,6 +370,12 @@
+ 	};
+ 
+ 	struct mt7915_hif *hif2;
++	/* the platform device's interrupt (MT798x), freed before the device */
++	int irq;
++	/* the WiFi subsystem is powered down (mt7915_stop_hardware()): the
++	 * interrupt handler leaves its registers alone
++	 */
++	bool wfsys_off;
+ 	struct mt7915_reg_desc reg;
+ 	u8 q_id[MT7915_MAX_QUEUE];
+ 	u32 q_int_mask[MT7915_MAX_QUEUE];
+@@ -593,6 +599,7 @@
+ 
+ int mt7915_register_device(struct mt7915_dev *dev);
+ void mt7915_late_init(struct mt7915_dev *dev);
++void mt7915_unregister_hw(struct mt7915_dev *dev);
+ void mt7915_unregister_device(struct mt7915_dev *dev);
+ int mt7915_eeprom_init(struct mt7915_dev *dev);
+ void mt7915_eeprom_parse_hw_cap(struct mt7915_dev *dev,
+@@ -789,6 +796,8 @@
+ void mt7915_mac_twt_send_teardown(struct mt7915_phy *phy,
+ 				  struct ieee80211_sta *sta, u8 flowid);
+ int mt7915_twt_policy_set(struct mt7915_phy *phy, const char *buf);
++void mt7915_mcu_sta_ps_record(struct mt7915_sta *msta, bool dozing);
++void mt7915_mcu_sta_ps_wake(struct mt7915_dev *dev, struct mt7915_sta *msta);
+ void mt7915_mcu_sta_ps_update(struct mt7915_dev *dev, struct mt7915_sta *msta);
+ void mt7915_mac_add_twt_setup(struct ieee80211_hw *hw,
+ 			      struct ieee80211_sta *sta,
+--- a/mt7915/soc.c
++++ b/mt7915/soc.c
+@@ -1273,6 +1273,7 @@
+ 			       IRQF_SHARED, KBUILD_MODNAME, dev);
+ 	if (ret)
+ 		goto free_device;
++	dev->irq = irq;
+ 
+ 	ret = mt798x_wmac_init(dev);
+ 	if (ret)
+@@ -1300,7 +1301,12 @@
+ {
+ 	struct mt7915_dev *dev = platform_get_drvdata(pdev);
+ 
+-	mt7915_unregister_device(dev);
++	mt7915_unregister_hw(dev);
++	/* devm would release the (shared) interrupt only after remove()
++	 * returns: its handler must not see the freed device
++	 */
++	devm_free_irq(&pdev->dev, dev->irq, dev);
++	mt76_free_device(&dev->mt76);
+ }
+ 
+ static const struct of_device_id mt798x_wmac_of_match[] = {
