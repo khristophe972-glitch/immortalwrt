@@ -1,0 +1,37 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: drop empty rx buffers before the driver parses them
+
+A completed rx descriptor with a length of 0 and the last-segment bit
+became a zero-length skb. rx_check and the driver's rx handler read
+their descriptor words from the start of the buffer regardless, so they
+parsed whatever an earlier frame had left in the recycled page.
+
+Recycle such a buffer instead. Only a frame of one empty buffer is
+dropped: an empty first buffer of a longer frame still starts it (else
+the rest would each be taken for a new frame), and an empty last
+fragment still ends its frame.
+
+Based on pesa1234/openwrt next-r4.12.0.rss.mtk,
+9051-len-check-mt76-dma-rx-process (Rany Hany), which drops every empty
+buffer; that would also drop the one that ends a multi-buffer frame and
+leave q->rx_head to swallow the next frame.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0072-wifi-mt76-drop-empty-rx-buffers-before-the-driver-pa.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+This replaces our 9051-len-check-mt76-dma-rx-process.patch, removed in the same lot: 9051 dropped every zero-length piece, including a fragment of a frame in progress or its empty last piece, where this drops a completed buffer that holds nothing and leaves the fragment path alone.
+
+---
+--- a/dma.c
++++ b/dma.c
+@@ -1077,6 +1077,10 @@
+ 		if (drop)
+ 			goto free_frag;
+ 
++		/* an empty frame: the buffer holds nothing for the driver */
++		if (!len && !more && !q->rx_head)
++			goto free_frag;
++
+ 		if (q->rx_head)
+ 			data_len = q->buf_size;
+ 		else
