@@ -1,0 +1,88 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: no resets or dumps once the device is being removed
+
+mt7915_unregister_device() cancels the dump and reset works first, then
+unregisters from mac80211, which removes the interfaces and stations
+with firmware commands. Two things queue the reset work again after the
+cancel:
+- the irq tasklet, on a firmware crash or SER event (mt7915_reset():
+  recovery.hw_init_done is never cleared);
+- any firmware command timing out (mt7915_mcu_parse_response()), which
+  is what a hung firmware does through the whole teardown.
+The work then runs next to mt7915_stop_hardware(), on freed rings, or
+calling napi_disable() on NAPIs that stop_hardware already disabled,
+which never returns.
+
+Set MT76_REMOVED first in mt7915_unregister_device(), and have
+mt7915_reset(), the reset and dump works and the MCU timeout path check
+it.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0085-wifi-mt76-mt7915-no-resets-or-dumps-once-the-device-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1387,6 +1387,13 @@
+ 
+ void mt7915_unregister_device(struct mt7915_dev *dev)
+ {
++	/*
++	 * No more resets or dumps: the irq tasklet, and firmware commands
++	 * timing out (likely while a hung firmware is torn down), would
++	 * queue them again after the cancels below, to run on a stopped
++	 * device (napi_disable() twice never returns).
++	 */
++	set_bit(MT76_REMOVED, &dev->mphy.state);
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);
+ 	cancel_work_sync(&dev->rc_work);
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1661,6 +1661,10 @@
+ 	ext_phy = dev->mt76.phys[MT_BAND1];
+ 	phy2 = ext_phy ? ext_phy->priv : NULL;
+ 
++	/* queued just before the device went away (mt7915_unregister_device()) */
++	if (test_bit(MT76_REMOVED, &dev->mphy.state))
++		return;
++
+ 	/* chip full reset */
+ 	if (dev->recovery.restart) {
+ 		/* disable WA/WM WDT */
+@@ -1816,6 +1820,8 @@
+ 	u8 *buf;
+ 
+ 	dev = container_of(work, struct mt7915_dev, dump_work);
++	if (test_bit(MT76_REMOVED, &dev->mphy.state))
++		return;
+ 
+ 	mutex_lock(&dev->dump_mutex);
+ 
+@@ -1875,7 +1881,8 @@
+ 
+ void mt7915_reset(struct mt7915_dev *dev)
+ {
+-	if (!dev->recovery.hw_init_done)
++	if (!dev->recovery.hw_init_done ||
++	    test_bit(MT76_REMOVED, &dev->mphy.state))
+ 		return;
+ 
+ 	if (dev->recovery.hw_full_reset)
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -165,10 +165,12 @@
+ 		dev_err(mdev->dev, "Message %08x (seq %d) timeout\n",
+ 			cmd, seq);
+ 
++		/* also while the device goes away: later commands fail at once */
+ 		if (!test_and_set_bit(MT76_MCU_RESET, &dev->mphy.state)) {
+ 			dev->recovery.restart = true;
+ 			wake_up(&dev->mt76.mcu.wait);
+-			queue_work(dev->mt76.wq, &dev->reset_work);
++			if (!test_bit(MT76_REMOVED, &dev->mphy.state))
++				queue_work(dev->mt76.wq, &dev->reset_work);
+ 			wake_up(&dev->reset_wait);
+ 		}
+ 
