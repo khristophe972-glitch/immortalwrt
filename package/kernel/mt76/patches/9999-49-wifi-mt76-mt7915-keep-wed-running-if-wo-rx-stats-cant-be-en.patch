@@ -1,0 +1,30 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: keep WED running if WO rx stats can't be enabled
+
+mt7915_dma_start() returned early when the WO rx statistics command
+failed, skipping mtk_wed_device_start() and the interrupt setup, and its
+callers ignore the error, so WED stayed stopped after a recovery. The
+rx statistics only feed station counters: warn and carry on.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0030-wifi-mt76-mt7915-keep-WED-running-if-WO-rx-stats-can.patch. No
+upstream equivalent.
+
+---
+--- a/mt7915/dma.c
++++ b/mt7915/dma.c
+@@ -318,9 +318,13 @@
+ 		else
+ 			mt76_wr(dev, MT_INT_MASK_CSR, wed_irq_mask);
+ 
++		/* WO rx counters only feed station statistics, don't leave
++		 * WED and the interrupts disabled if they can't be enabled
++		 */
+ 		ret = mt7915_mcu_wed_enable_rx_stats(dev);
+ 		if (ret)
+-			return ret;
++			dev_warn(mdev->dev,
++				 "failed to enable WED rx stats: %d\n", ret);
+ 
+ 		mtk_wed_device_start(&dev->mt76.mmio.wed, wed_irq_mask);
+ 	}
