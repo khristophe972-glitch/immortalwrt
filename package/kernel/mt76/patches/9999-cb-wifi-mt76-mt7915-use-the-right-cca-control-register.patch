@@ -1,0 +1,33 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: use the right CCA control register on
+ mt7916/mt798x
+
+mt7915_mac_cca_stats_reset() always used the mt7915 address layout for
+MT_WF_PHY_RX_CTRL1, while mt7915_mac_enable_nf() already picks the
+mt7916 layout (band stride 1 << 20) for the same register on the other
+chips. On band 1 of mt7916/mt798x it therefore set bits in an unrelated
+register in band 0's PHY space on every channel change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0015-wifi-mt76-mt7915-use-the-right-CCA-control-register-.patch.
+No upstream equivalent in openwrt/mt76 0936617dc5.
+Active on the MT7986 at every 5 GHz channel change (boot, DFS, CSA): band 1's
+CCA reset now uses its own register (0x83182004) instead of writing bits
+into an unrelated register in band 0's PHY space. Witness, read-only: after
+a 5 GHz channel change, debugfs regval of 0x83182004 shows 0xA00.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1220,7 +1220,9 @@
+ void mt7915_mac_cca_stats_reset(struct mt7915_phy *phy)
+ {
+ 	struct mt7915_dev *dev = phy->dev;
+-	u32 reg = MT_WF_PHY_RX_CTRL1(phy->mt76->band_idx);
++	u8 band = phy->mt76->band_idx;
++	u32 reg = is_mt7915(&dev->mt76) ? MT_WF_PHY_RX_CTRL1(band) :
++					  MT_WF_PHY_RX_CTRL1_MT7916(band);
+ 
+ 	mt76_clear(dev, reg, MT_WF_PHY_RX_CTRL1_STSCNT_EN);
+ 	mt76_set(dev, reg, BIT(11) | BIT(9));
