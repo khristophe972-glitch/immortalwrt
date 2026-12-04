@@ -1,0 +1,90 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: give a station's txqs back when mac80211 re-adds it
+
+mt76_reset_device() unpublishes every wcid, and mac80211's restart
+work re-adds the stations later. In between, mt76_txq_schedule_list()
+skips any txq whose wcid it can't find (or finds on the other hw, once
+the index went to another band's station first) without returning it,
+and ieee80211_next_txq() had already taken it off the active list.
+mac80211 lists it again only when a new frame is queued for it, so what
+it held across the reset waited for the next frame of the same TID: up
+to TCP's retransmit timeout, or for good for a flow's last packets.
+
+Returning the txq at that skip isn't safe: a station being removed
+looks the same (mt76_sta_pre_rcu_remove() unpublished its wcid), and
+mac80211 purges its txqs and frees them with no grace period after the
+driver's NONE -> NOTEXIST.
+
+So give them back at the other end: mt76_reset_device() marks the wcids
+it unpublishes (MT_WCID_FLAG_RESET), and mt76_sta_add() returns a
+marked station's txqs once its wcid is published again (mac80211 lists
+those holding frames) and kicks the tx worker. The frames couldn't have
+gone out before then anyway: the restarted firmware doesn't know the
+station until it is re-added. A new station is never marked.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0099-wifi-mt76-give-a-station-s-txqs-back-when-mac80211-r.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+Our tree keeps the pin's replay guard in mt76_sta_add() ("only a replay
+has it set", if (!registered) phy->num_sta++): the block is inserted
+just before it.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -890,6 +890,8 @@
+ 		 */
+ 		if (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING)
+ 			clear_bit(MT_WCID_FLAG_PS, &wcid->flags);
++		/* for mt76_sta_add(), when mac80211 re-adds the station */
++		set_bit(MT_WCID_FLAG_RESET, &wcid->flags);
+ 		rcu_assign_pointer(dev->wcid[i], NULL);
+ 		mt76_wcid_cleanup(dev, wcid);
+ 	}
+@@ -1722,6 +1724,23 @@
+ 		wcid->phy_idx = phy->band_idx;
+ 	}
+ 
++	/*
++	 * Re-added after a full reset. While the wcid was unpublished,
++	 * mt76_txq_schedule_list() skipped the station's txqs it got from
++	 * ieee80211_next_txq(), which leaves them off mac80211's active
++	 * list: the frames they hold would wait for the next frame of their
++	 * TID. Give them back now. (Not there: without its wcid, a station
++	 * being removed looks the same, and mac80211 frees its txqs right
++	 * after purging them, while a returned one can stay listed.)
++	 */
++	if (test_and_clear_bit(MT_WCID_FLAG_RESET, &wcid->flags)) {
++		for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
++			if (sta->txq[i])
++				ieee80211_return_txq(phy->hw, sta->txq[i],
++						     false);
++		mt76_worker_schedule(&dev->tx_worker);
++	}
++
+ 	if (!registered)
+ 		phy->num_sta++;
+ 
+--- a/mt76.h
++++ b/mt76.h
+@@ -370,6 +370,7 @@
+ 	MT_WCID_FLAG_4ADDR,
+ 	MT_WCID_FLAG_HDR_TRANS,
+ 	MT_WCID_FLAG_TDLS_PEER,
++	MT_WCID_FLAG_RESET,	/* unpublished by a full reset */
+ };
+ 
+ #define MT76_N_WCIDS 1088
+--- a/tx.c
++++ b/tx.c
+@@ -677,6 +677,10 @@
+ 
+ 		mtxq = (struct mt76_txq *)txq->drv_priv;
+ 		wcid = __mt76_wcid_ptr(dev, mtxq->wcid);
++		/*
++		 * A station being removed, or one a full reset unpublished:
++		 * mt76_sta_add() returns those txqs when the station is back.
++		 */
+ 		if (!wcid)
+ 			continue;
+ 
