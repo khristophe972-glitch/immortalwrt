@@ -1,0 +1,39 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: drop a station's queued frames before the driver removes it
+
+__mt76_sta_remove() let the driver release the station in the hardware
+(dev->drv->sta_remove) before mt76_wcid_cleanup() took its wcid off the
+phy's tx list and freed its pending frames. In between, the tx worker
+could still send the station's pending frames on a wcid the firmware no
+longer has.
+
+Clean the wcid up first: under phy->tx_lock it leaves the tx list and its
+frames are freed, so nothing more is sent for it once the driver tells
+the hardware. mt7915's sta_remove only clears the WTBL admission counters
+and takes the station off the poll lists, which doesn't depend on the
+order.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0069-wifi-mt76-drop-a-station-s-queued-frames-before-the-.patch (from
+pesa1234/openwrt next-r4.12.0.rss.mtk,
+9999-27-wifi-mt76-clean-up-station-wcid-before-sta-remove (Alexandr
+Astrouski, submitted as openwrt/mt76 pull request 1125)), its KUnit part
+dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1662,11 +1662,11 @@
+ 	for (i = 0; i < ARRAY_SIZE(wcid->aggr); i++)
+ 		mt76_rx_aggr_stop(dev, wcid, i);
+ 
++	mt76_wcid_cleanup(dev, wcid);
++
+ 	if (dev->drv->sta_remove)
+ 		dev->drv->sta_remove(dev, vif, sta);
+ 
+-	mt76_wcid_cleanup(dev, wcid);
+-
+ 	mt76_wcid_mask_clear(dev->wcid_mask, idx);
+ 	phy->num_sta--;
+ }
