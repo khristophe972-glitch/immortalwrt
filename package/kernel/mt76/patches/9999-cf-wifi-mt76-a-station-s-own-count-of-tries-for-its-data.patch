@@ -1,0 +1,119 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: a station's own count of tries for its data
+ frames
+
+How many times the hardware sends a data frame to one station before it
+gives up on it: wcid->tx_tries, 0 for the module's data_tx_count, set
+through the station's debugfs file tx_tries. For user space that judges
+links: fewer tries for a station whose frames mostly fail, so that they
+cost the other stations less air.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0147-wifi-mt76-a-station-s-own-count-of-tries-for-its-dat.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Inert at its default 0 (the module's data_tx_count is used). User space that
+judges links sets it through the station's debugfs tx_tries.
+Under WED only the host TX path applies it; the firmware-side accounting
+(tx_attempts, 9999-b8) is inert there.
+
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -429,6 +429,12 @@
+ 	u32 tx_info;
+ 	bool sw_iv;
+ 
++	/* times a data frame to this station is sent before the hardware
++	 * gives up on it, 1-31; 0: the module's data_tx_count. For a station
++	 * whose link is poor: its frames then cost the others less air.
++	 */
++	u8 tx_tries;
++
+ 	struct list_head tx_list;
+ 	struct sk_buff_head tx_pending;
+ 	struct sk_buff_head tx_offchannel;
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1613,10 +1613,58 @@
+ 
+ DEFINE_SHOW_ATTRIBUTE(mt7915_sta_ps);
+ 
++/* How many times a data frame to this station is sent before the hardware
++ * gives up on it, 1-31; 0 (the default) is the module's data_tx_count. The
++ * next frames built take it. For user space that judges links (MilkFlint's
++ * airtime service): fewer tries for a station whose frames mostly fail.
++ */
++static ssize_t
++mt7915_sta_tx_tries_read(struct file *file, char __user *ubuf, size_t count,
++			 loff_t *ppos)
++{
++	struct ieee80211_sta *sta = file->private_data;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	char buf[8];
++	int n;
++
++	n = scnprintf(buf, sizeof(buf), "%u\n", READ_ONCE(msta->wcid.tx_tries));
++
++	return simple_read_from_buffer(ubuf, count, ppos, buf, n);
++}
++
++static ssize_t
++mt7915_sta_tx_tries_write(struct file *file, const char __user *ubuf,
++			  size_t count, loff_t *ppos)
++{
++	struct ieee80211_sta *sta = file->private_data;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	u8 val;
++	int ret;
++
++	ret = kstrtou8_from_user(ubuf, count, 0, &val);
++	if (ret)
++		return ret;
++	if (val > 31)
++		return -EINVAL;
++
++	WRITE_ONCE(msta->wcid.tx_tries, val);
++
++	return count;
++}
++
++static const struct file_operations fops_sta_tx_tries = {
++	.read = mt7915_sta_tx_tries_read,
++	.write = mt7915_sta_tx_tries_write,
++	.open = simple_open,
++	.owner = THIS_MODULE,
++	.llseek = default_llseek,
++};
++
+ void mt7915_sta_add_debugfs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, struct dentry *dir)
+ {
+ 	debugfs_create_file("fixed_rate", 0600, dir, sta, &fops_fixed_rate);
++	debugfs_create_file("tx_tries", 0600, dir, sta, &fops_sta_tx_tries);
+ 	debugfs_create_file("hw-queues", 0400, dir, sta, &mt7915_queues_fops);
+ 	debugfs_create_file("tx_attempts", 0400, dir, sta,
+ 			    &mt7915_sta_tx_attempts_fops);
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -507,7 +507,8 @@
+ /* How many times the hardware sends a data frame before it gives up on it.
+  * With the air busy, a frame can take most of its 15 tries, holding up the
+  * station's later frames; fewer tries give up sooner and leave the loss to
+- * TCP. Management frames, beacons and frames to the PS queue keep 15.
++ * TCP. Management frames, beacons and frames to the PS queue keep 15. A
++ * station can have a count of its own (wcid->tx_tries).
+  */
+ static unsigned int data_tx_count = 15;
+ module_param(data_tx_count, uint, 0644);
+@@ -558,7 +559,8 @@
+ 			mt76_connac_lmac_mapping(skb_get_queue_mapping(skb));
+ 		if (is_8023 ||
+ 		    ieee80211_is_data(((struct ieee80211_hdr *)skb->data)->frame_control))
+-			tx_count = clamp_val(READ_ONCE(data_tx_count), 1, 31);
++			tx_count = clamp_val(READ_ONCE(wcid->tx_tries) ?:
++					     READ_ONCE(data_tx_count), 1, 31);
+ 
+ 		/* mt7915 WA only counts WED path */
+ 		if (is_mt7915(dev) && mtk_wed_device_active(&dev->mmio.wed))
