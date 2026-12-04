@@ -1,0 +1,137 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: hold the driver mutex for station events and settings
+
+mac80211 calls sta_event (association, authorization, disassociation)
+and the 4addr, decap offload and airtime weight ops under the band's
+own wiphy lock only. On the MT7986 the two bands are two wiphys, and
+the same station's firmware entry, WTBL and wcid flags are also written
+under the driver mutex by the other band's roaming check
+(__mt7915_drop_sta()) and by a reset.
+
+Take dev->mt76.mutex around them, as mt7996 does for sta_event, 4addr
+and decap. mt7915_drop_other_sta() stays outside: it takes the mutex
+itself. The disassociation's TWT teardown no longer locks on its own.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0082-wifi-mt76-mt7915-hold-the-driver-mutex-for-station-e.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+The source's msta->airtime_weight assignment is omitted: that field
+comes from the VoW airtime series, not ported here; the is_mt7915()
+guard of our tree is kept, only the wcid.sta read moves under the
+mutex.
+
+---
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -979,14 +979,16 @@
+ 	ieee80211_iterate_active_interfaces(data.hw, 0, __mt7915_drop_sta, &data);
+ }
+ 
+-int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+-			 struct ieee80211_sta *sta, enum mt76_sta_event ev)
++static int
++__mt7915_mac_sta_event(struct mt7915_dev *dev, struct ieee80211_vif *vif,
++		       struct ieee80211_sta *sta, enum mt76_sta_event ev)
+ {
+-	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 	int i, ret;
+ 	u32 addr;
+ 
++	lockdep_assert_held(&dev->mt76.mutex);
++
+ 	switch (ev) {
+ 	case MT76_STA_EVENT_ASSOC:
+ 		ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_CONNECT, true);
+@@ -1007,14 +1009,11 @@
+ 		return 0;
+ 
+ 	case MT76_STA_EVENT_AUTHORIZE:
+-		mt7915_drop_other_sta(dev, vif, sta);
+ 		return mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE, false);
+ 
+ 	case MT76_STA_EVENT_DISASSOC:
+-		mutex_lock(&dev->mt76.mutex);
+ 		for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++)
+ 			mt7915_mac_twt_teardown_flow(dev, msta, i);
+-		mutex_unlock(&dev->mt76.mutex);
+ 
+ 		mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_DISCONNECT, false);
+ 		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+@@ -1026,6 +1025,29 @@
+ 	return 0;
+ }
+ 
++/*
++ * mac80211 calls this under the band's own wiphy lock, and the MT7986's
++ * two bands are two wiphys: the station's firmware entry, its WTBL and
++ * its wcid flags are also written by the other band's roaming check
++ * (__mt7915_drop_sta()) and by a reset, both under the driver mutex.
++ */
++int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++			 struct ieee80211_sta *sta, enum mt76_sta_event ev)
++{
++	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
++	int ret;
++
++	/* takes the mutex itself */
++	if (ev == MT76_STA_EVENT_AUTHORIZE)
++		mt7915_drop_other_sta(dev, vif, sta);
++
++	mutex_lock(&dev->mt76.mutex);
++	ret = __mt7915_mac_sta_event(dev, vif, sta, ev);
++	mutex_unlock(&dev->mt76.mutex);
++
++	return ret;
++}
++
+ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+ 			   struct ieee80211_sta *sta)
+ {
+@@ -1502,10 +1524,11 @@
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed) && enabled)
+ 		mt7915_sta_wed_set_4addr(dev, vif, sta);
+ 
+-	if (!msta->wcid.sta)
+-		return;
+-
+-	mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
++	/* wcid.sta changes under the mutex (mt7915_mac_sta_event()) */
++	mutex_lock(&dev->mt76.mutex);
++	if (msta->wcid.sta)
++		mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ static void mt7915_sta_set_decap_offload(struct ieee80211_hw *hw,
+@@ -1521,10 +1544,11 @@
+ 	else
+ 		clear_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid.flags);
+ 
+-	if (!msta->wcid.sta)
+-		return;
+-
+-	mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
++	/* wcid.sta changes under the mutex (mt7915_mac_sta_event()) */
++	mutex_lock(&dev->mt76.mutex);
++	if (msta->wcid.sta)
++		mt76_connac_mcu_wtbl_update_hdr_trans(&dev->mt76, vif, sta);
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ static void mt7915_sta_set_airtime_weight(struct ieee80211_hw *hw,
+@@ -1534,10 +1558,10 @@
+ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 
+-	if (is_mt7915(&dev->mt76) || !msta->wcid.sta)
+-		return;
+-
+-	mt7915_sta_vow_set_airtime_weight(dev, msta, weight);
++	mutex_lock(&dev->mt76.mutex);
++	if (!is_mt7915(&dev->mt76) && msta->wcid.sta)
++		mt7915_sta_vow_set_airtime_weight(dev, msta, weight);
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
