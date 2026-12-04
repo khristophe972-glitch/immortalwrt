@@ -1,0 +1,532 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: pace a station whose link is poor
+
+The firmware takes turns between the stations it has frames for, a
+transmission each, whatever their rates: a station at a low rate then
+holds the air most of the time, and one at a high rate beside it carries a
+fraction of what it could. A lower airtime weight or AQL limit only gets
+the slow one down to a frame a turn.
+
+A station can now have a share of the time (wcid->tx_pace in 1/1000, the
+station's debugfs file tx_pace; 0, the default: not paced). While a
+station that isn't paced waits for the air (frames left in its queue after
+its turn, or a turn that adds to half a millisecond or more of its airtime
+still in the hardware), a paced one's best effort and background frames
+are held: each frame taken from its queue adds mac80211's estimate of its
+airtime to what the station owes, time pays it off at the share, and the
+next turn starts when nothing is owed. Voice and video are not held, but
+count. Alone or beside light traffic a paced station is sent to as before.
+
+A queue that waits is not returned to mac80211's list, where it would end
+every round before the others' turn; an hrtimer puts it back. The file
+reads back the share, whether the station is paced now, how many times it
+was held and for how long.
+
+KUnit: mt76-tx (the arithmetic, the hold and the timer) and mt76-ps-sim
+(a paced station beside a backlogged one on mac80211's stations and
+queues).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0148-wifi-mt76-pace-a-station-whose-link-is-poor.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Inert at its default 0 (not paced); user space sets a share through the
+station's debugfs tx_pace, which also reads the holds back.
+Acts in the host TX scheduler only: a flow offloaded to PPE/WED bypasses
+it, as HFO bypasses cake_mq.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -719,6 +719,7 @@
+ 	init_waitqueue_head(&dev->mcu.wait);
+ 	mutex_init(&dev->mcu.mutex);
+ 	dev->tx_worker.fn = mt76_tx_worker;
++	mt76_tx_pace_init(dev);
+ 
+ 	hw->wiphy->flags |= WIPHY_FLAG_IBSS_RSN;
+ 	hw->wiphy->interface_modes =
+@@ -831,11 +832,14 @@
+ 	mt76_tx_status_check(dev, true);
+ 	mt76_wcid_cleanup(dev, &dev->global_wcid);
+ 	ieee80211_unregister_hw(hw);
++	/* its stations are gone: nothing arms the pacing timer again */
++	mt76_tx_pace_stop(dev);
+ }
+ EXPORT_SYMBOL_GPL(mt76_unregister_device);
+ 
+ void mt76_free_device(struct mt76_dev *dev)
+ {
++	mt76_tx_pace_stop(dev);
+ 	mt76_worker_teardown(&dev->tx_worker);
+ 	if (dev->wq) {
+ 		destroy_workqueue(dev->wq);
+--- a/tx.c
++++ b/tx.c
+@@ -420,6 +420,244 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_tx);
+ 
++/*
++ * Pacing a station whose link is poor.
++ *
++ * The firmware takes turns between the stations it has frames for, a
++ * transmission each, whatever their rates: one at a low rate then holds the
++ * air most of the time, and one at a high rate beside it carries a fraction
++ * of what it could. A lower airtime weight doesn't change that (mac80211
++ * only orders stations that are ready at the same moment), and a lower AQL
++ * limit only as far as one frame a turn.
++ *
++ * So the frames are held here, by time. A station with a share
++ * (wcid->tx_pace, in 1/1000; user space that judges links sets it) may be
++ * sent to for that part of the time, counted by mac80211's estimate of each
++ * frame's airtime as the frame is taken from its queue: after a frame, the
++ * next one waits until estimate / share has passed. Only its best effort and
++ * background queues wait (voice and video go at once, and count), and only
++ * while a station that isn't paced waits for the air: frames left in its
++ * queue after its turn, or a turn that adds to MT76_PACE_WANT_US or more of
++ * its airtime still in the hardware (a TCP sender on the router itself keeps
++ * its queue that short, so nothing is ever left in it). Alone, or beside
++ * light traffic, a paced station is sent to as before.
++ *
++ * A queue that waits isn't returned to mac80211's list (at its head it would
++ * end every round before the others' turn): the timer puts it back.
++ */
++#define MT76_PACE_BUSY_US	50000	/* others count as waiting this long */
++#define MT76_PACE_WANT_US	500	/* airtime in the hardware that is a wait */
++#define MT76_PACE_MAX_US	100000	/* the longest wait, whatever is owed */
++/* A turn ends once this much airtime is owed: one frame at a low rate,
++ * several short ones for a single transmission (and fewer timer runs).
++ */
++#define MT76_PACE_BURST_US	1000
++
++#if IS_ENABLED(CONFIG_MT76_KUNIT_TEST)
++static u64 mt76_tx_pace_test_now;	/* the tests' clock, when set */
++#endif
++
++static u64 mt76_tx_pace_now(void)
++{
++#if IS_ENABLED(CONFIG_MT76_KUNIT_TEST)
++	if (mt76_tx_pace_test_now)
++		return mt76_tx_pace_test_now;
++#endif
++	return div_u64(ktime_get_ns(), NSEC_PER_USEC);
++}
++
++static bool mt76_tx_pace_qid(enum mt76_txq_id qid)
++{
++	return qid == MT_TXQ_BE || qid == MT_TXQ_BK;
++}
++
++/* the airtime @wcid owes at @now (<= 0): what it owed, less the time since */
++static s64 mt76_wcid_pace_tokens(struct mt76_wcid *wcid, u64 now, u32 share)
++{
++	s64 tokens = wcid->pace_tokens;
++
++	if (now > wcid->pace_stamp)
++		tokens += div_u64((now - wcid->pace_stamp) * share, 1000);
++
++	return min_t(s64, tokens, 0);
++}
++
++/* How long (us) @wcid's next frame waits at @now; 0: it may go. @busy: a
++ * station that isn't paced has frames waiting. Nothing is owed for what went
++ * out while none had, and no time is saved up for later.
++ */
++static u32 mt76_wcid_pace_wait(struct mt76_wcid *wcid, u64 now, bool busy)
++{
++	u32 share = min_t(u32, READ_ONCE(wcid->tx_pace), 1000);
++	s64 tokens;
++
++	if (!share || !busy || !wcid->pace_on) {
++		wcid->pace_on = share && busy;
++		wcid->pace_tokens = 0;
++		wcid->pace_stamp = now;
++		return 0;
++	}
++
++	tokens = mt76_wcid_pace_tokens(wcid, now, share);
++	if (tokens >= 0)
++		return 0;
++
++	return min_t(u64, div_u64(-tokens * 1000 + share - 1, share),
++		     MT76_PACE_MAX_US);
++}
++
++/* a frame of @us of airtime was taken from @wcid's queue at @now */
++static void mt76_wcid_pace_charge(struct mt76_wcid *wcid, u64 now, u32 us)
++{
++	u32 share = min_t(u32, READ_ONCE(wcid->tx_pace), 1000);
++	s64 tokens;
++
++	if (!share || !wcid->pace_on)
++		return;
++
++	/* never more owed than the longest wait pays off */
++	tokens = mt76_wcid_pace_tokens(wcid, now, share) - us;
++	wcid->pace_tokens = max_t(s64, tokens,
++				  -(s64)MT76_PACE_MAX_US * share / 1000);
++	wcid->pace_stamp = now;
++}
++
++static void mt76_tx_pace_charge_skb(struct mt76_wcid *wcid, u64 now,
++				    struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++	mt76_wcid_pace_charge(wcid, now, ieee80211_info_get_tx_time_est(info));
++}
++
++/* @wcid's frames on @qid wait: its queues come back when the timer runs */
++static void mt76_tx_pace_arm(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			     u32 wait)
++{
++	ktime_t t = ns_to_ktime((u64)wait * NSEC_PER_USEC);
++
++	set_bit(wcid->idx, dev->pace_wait);
++	if (!dev->pace_timer_set)
++		return;
++
++	/* queued for sooner: it returns this station's queues as well, and a
++	 * station returned early is held again. (Not hrtimer_active(): a
++	 * timer whose function runs may already be past this station.)
++	 */
++	if (hrtimer_is_queued(&dev->pace_timer) &&
++	    ktime_compare(hrtimer_get_remaining(&dev->pace_timer), t) <= 0)
++		return;
++
++	hrtimer_start(&dev->pace_timer, t, HRTIMER_MODE_REL_SOFT);
++}
++
++/* Whether @wcid's frames on @qid have to wait now. */
++static bool mt76_tx_pace_hold(struct mt76_phy *phy, struct mt76_wcid *wcid,
++			      enum mt76_txq_id qid)
++{
++	u64 now = mt76_tx_pace_now();
++	u32 wait;
++
++	WRITE_ONCE(phy->pace_seen, jiffies | 1);
++	wait = mt76_wcid_pace_wait(wcid, now, now < READ_ONCE(phy->pace_busy));
++	if (!mt76_tx_pace_qid(qid))
++		return false;
++
++	if (!wait) {
++		if (wcid->pace_since) {
++			wcid->pace_held += now - wcid->pace_since;
++			wcid->pace_since = 0;
++		}
++		return false;
++	}
++
++	if (!wcid->pace_since) {
++		wcid->pace_since = now;
++		wcid->pace_holds++;
++	}
++	mt76_tx_pace_arm(phy->dev, wcid, wait);
++
++	return true;
++}
++
++/* Whether @txq's turn is one to learn from: a station's that isn't paced,
++ * while pacing is in use (a paced station was looked at in the last second).
++ */
++static bool mt76_tx_pace_asks(struct mt76_phy *phy, struct mt76_wcid *wcid,
++			      struct ieee80211_txq *txq)
++{
++	unsigned long seen = READ_ONCE(phy->pace_seen);
++
++	return seen && !time_after(jiffies, seen + HZ) && txq->sta &&
++	       !READ_ONCE(wcid->tx_pace);
++}
++
++/* The turn of a station that isn't paced is over: @n_frames went to the
++ * hardware, which still had @pending us of its airtime from before. If that
++ * was a wait already, or frames are left in the queue, the station wants more
++ * of the air than it gets.
++ */
++static void mt76_tx_pace_mark(struct mt76_phy *phy, struct ieee80211_txq *txq,
++			      u32 pending, int n_frames)
++{
++	unsigned long frames = 0;
++
++	if (pending < MT76_PACE_WANT_US || n_frames <= 0) {
++		ieee80211_txq_get_depth(txq, &frames, NULL);
++		if (!frames)
++			return;
++	}
++
++	WRITE_ONCE(phy->pace_busy, mt76_tx_pace_now() + MT76_PACE_BUSY_US);
++}
++
++/* The queues of the stations that waited, back on mac80211's list. One
++ * whose time hasn't come is held again (mt76_tx_pace_hold()).
++ */
++static enum hrtimer_restart mt76_tx_pace_timer(struct hrtimer *timer)
++{
++	struct mt76_dev *dev = container_of(timer, struct mt76_dev, pace_timer);
++	unsigned int idx;
++	int i;
++
++	rcu_read_lock();
++	for_each_set_bit(idx, dev->pace_wait, MT76_N_WCIDS) {
++		struct ieee80211_sta *sta;
++		struct mt76_wcid *wcid;
++		struct ieee80211_hw *hw;
++
++		clear_bit(idx, dev->pace_wait);
++		wcid = __mt76_wcid_ptr(dev, idx);
++		sta = wcid ? wcid_to_sta(wcid) : NULL;
++		if (!sta)
++			continue;
++
++		hw = mt76_phy_hw(dev, wcid->phy_idx);
++		for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
++			if (sta->txq[i] &&
++			    mt76_tx_pace_qid(mt76_txq_get_qid(sta->txq[i])))
++				ieee80211_schedule_txq(hw, sta->txq[i]);
++	}
++	rcu_read_unlock();
++
++	mt76_worker_schedule(&dev->tx_worker);
++
++	return HRTIMER_NORESTART;
++}
++
++void mt76_tx_pace_init(struct mt76_dev *dev)
++{
++	hrtimer_setup(&dev->pace_timer, mt76_tx_pace_timer, CLOCK_MONOTONIC,
++		      HRTIMER_MODE_REL_SOFT);
++	dev->pace_timer_set = true;
++}
++
++void mt76_tx_pace_stop(struct mt76_dev *dev)
++{
++	if (dev->pace_timer_set)
++		hrtimer_cancel(&dev->pace_timer);
++}
++
+ static struct sk_buff *
+ mt76_txq_dequeue(struct mt76_phy *phy, struct mt76_txq *mtxq)
+ {
+@@ -584,6 +822,8 @@
+ 	struct sk_buff *skb;
+ 	int n_frames = 1;
+ 	bool stop = false;
++	bool pace = false;
++	u64 now = 0;
+ 	int idx;
+ 
+ 	if (test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
+@@ -591,6 +831,10 @@
+ 			return 0;
+ 		if (mt76_tx_ps_busy(phy, wcid, txq))
+ 			return 0;
++	} else if (READ_ONCE(wcid->tx_pace) && wcid->pace_on) {
++		/* paced now (mt76_tx_pace_hold() just looked) */
++		pace = true;
++		now = mt76_tx_pace_now();
+ 	}
+ 
+ 	if (atomic_read(&mt76_wcid_primary(wcid)->non_aql_packets) >=
+@@ -605,6 +849,8 @@
+ 	if (!(wcid->tx_info & MT_WCID_TX_INFO_SET))
+ 		ieee80211_get_tx_rates(txq->vif, txq->sta, skb,
+ 				       info->control.rates, 1);
++	if (pace)
++		mt76_tx_pace_charge_skb(wcid, now, skb);
+ 
+ 	spin_lock(&q->lock);
+ 	idx = __mt76_tx_queue_skb(phy, qid, skb, wcid, txq->sta, &stop);
+@@ -630,6 +876,11 @@
+ 		if (test_bit(MT_WCID_FLAG_PS, &wcid->flags))
+ 			break;
+ 
++		/* a paced station that owes enough: the rest waits its time */
++		if (pace && mt76_tx_pace_qid(qid) &&
++		    wcid->pace_tokens <= -MT76_PACE_BURST_US)
++			break;
++
+ 		skb = mt76_txq_dequeue(phy, mtxq);
+ 		if (!skb)
+ 			break;
+@@ -638,6 +889,8 @@
+ 		if (!(wcid->tx_info & MT_WCID_TX_INFO_SET))
+ 			ieee80211_get_tx_rates(txq->vif, txq->sta, skb,
+ 					       info->control.rates, 1);
++		if (pace)
++			mt76_tx_pace_charge_skb(wcid, now, skb);
+ 
+ 		spin_lock(&q->lock);
+ 		idx = __mt76_tx_queue_skb(phy, qid, skb, wcid, txq->sta, &stop);
+@@ -668,6 +921,8 @@
+ 	int ret = 0;
+ 
+ 	while (1) {
++		u32 pace_pending = 0;
++		bool pace_asks;
+ 		int n_frames = 0;
+ 		struct mt76_phy *wcid_phy;
+ 
+@@ -745,6 +1000,14 @@
+ 		if (atomic_read(&mt76_wcid_primary(wcid)->non_aql_packets) >=
+ 		    MT_MAX_NON_AQL_PKT)
+ 			continue;
++
++		/* not returned: mt76_tx_pace_timer() puts it back. (pace_since:
++		 * no longer paced while it was held, to close that count.)
++		 */
++		if ((READ_ONCE(wcid->tx_pace) || wcid->pace_since) &&
++		    mt76_tx_pace_hold(phy, wcid, qid))
++			continue;
++
+ 		if (dev->queue_ops->tx_cleanup &&
+ 		    q->queued + 2 * MT_TXQ_FREE_THR >= q->ndesc) {
+ 			dev->queue_ops->tx_cleanup(dev, q, false);
+@@ -761,9 +1024,15 @@
+ 			ieee80211_send_bar(vif, sta->addr, tid, agg_ssn);
+ 		}
+ 
++		pace_asks = mt76_tx_pace_asks(phy, wcid, txq);
++		if (pace_asks)
++			pace_pending = ieee80211_txq_aql_pending(phy->hw, txq);
++
+ 		if (!mt76_txq_stopped(q))
+ 			n_frames = mt76_txq_send_burst(phy, q, mtxq, wcid);
+ 
++		if (pace_asks)
++			mt76_tx_pace_mark(phy, txq, pace_pending, n_frames);
+ 		ieee80211_return_txq(phy->hw, txq, false);
+ 
+ 		if (unlikely(n_frames < 0))
+--- a/mt76.h
++++ b/mt76.h
+@@ -13,6 +13,7 @@
+ #include <linux/leds.h>
+ #include <linux/usb.h>
+ #include <linux/average.h>
++#include <linux/hrtimer.h>
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA_NPU) || IS_MODULE(CONFIG_NET_AIROHA_NPU))
+ #include <linux/soc/airoha/airoha_offload.h>
+ #else
+@@ -435,6 +436,19 @@
+ 	 */
+ 	u8 tx_tries;
+ 
++	/* Pacing (mt76_tx_pace_*() in tx.c), for a station whose link is poor:
++	 * while a station that isn't paced has frames waiting, this one's best
++	 * effort and background frames go out for no more than tx_pace/1000 of
++	 * the time, by mac80211's airtime estimate of each. 0: not paced.
++	 */
++	u16 tx_pace;
++	bool pace_on;		/* the last look found others waiting */
++	s32 pace_tokens;	/* us of airtime owed at pace_stamp (<= 0) */
++	u64 pace_stamp;		/* us */
++	u64 pace_since;		/* us: held since then; 0: not held */
++	u32 pace_holds;		/* times it was held */
++	u64 pace_held;		/* us it was held in all */
++
+ 	struct list_head tx_list;
+ 	struct sk_buff_head tx_pending;
+ 	struct sk_buff_head tx_offchannel;
+@@ -894,6 +908,12 @@
+ 	struct list_head tx_list;
+ 	struct mt76_queue *q_tx[__MT_TXQ_MAX];
+ 
++	/* pacing: until when (us) a station that isn't paced counts as having
++	 * frames waiting, and when (jiffies | 1) a paced one was last looked at
++	 */
++	u64 pace_busy;
++	unsigned long pace_seen;
++
+ 	atomic_t mgmt_tx_pending;
+ 
+ 	struct cfg80211_chan_def chandef;
+@@ -1020,6 +1040,11 @@
+ 	struct mt76_worker tx_worker;
+ 	struct napi_struct tx_napi;
+ 
++	/* pacing: the stations held, and the timer that returns their queues */
++	struct hrtimer pace_timer;
++	bool pace_timer_set;
++	unsigned long pace_wait[BITS_TO_LONGS(MT76_N_WCIDS)];
++
+ 	spinlock_t token_lock;
+ 	struct idr token;
+ 	u16 wed_token_count;
+@@ -1601,6 +1626,8 @@
+ void mt76_txq_schedule_all(struct mt76_phy *phy);
+ void mt76_txq_schedule_pending(struct mt76_phy *phy);
+ void mt76_tx_worker_run(struct mt76_dev *dev);
++void mt76_tx_pace_init(struct mt76_dev *dev);
++void mt76_tx_pace_stop(struct mt76_dev *dev);
+ void mt76_tx_worker(struct mt76_worker *w);
+ void mt76_release_buffered_frames(struct ieee80211_hw *hw,
+ 				  struct ieee80211_sta *sta,
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1660,11 +1660,64 @@
+ 	.llseek = default_llseek,
+ };
+ 
++/* The station's pacing (mt76_tx_pace_*() in mt76's tx.c): the share of the
++ * time, in 1/1000, its best effort and background frames may be sent for
++ * while a station that isn't paced has frames waiting; 0 (the default): not
++ * paced. Reads back the share, whether it is paced right now, how many
++ * times it was held and for how many microseconds in all. For user space
++ * that judges links (MilkFlint's airtime service).
++ */
++static ssize_t
++mt7915_sta_tx_pace_read(struct file *file, char __user *ubuf, size_t count,
++			loff_t *ppos)
++{
++	struct ieee80211_sta *sta = file->private_data;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	struct mt76_wcid *wcid = &msta->wcid;
++	char buf[64];
++	int n;
++
++	n = scnprintf(buf, sizeof(buf), "%u %u %u %llu\n",
++		      READ_ONCE(wcid->tx_pace), READ_ONCE(wcid->pace_on),
++		      READ_ONCE(wcid->pace_holds), READ_ONCE(wcid->pace_held));
++
++	return simple_read_from_buffer(ubuf, count, ppos, buf, n);
++}
++
++static ssize_t
++mt7915_sta_tx_pace_write(struct file *file, const char __user *ubuf,
++			 size_t count, loff_t *ppos)
++{
++	struct ieee80211_sta *sta = file->private_data;
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	u16 val;
++	int ret;
++
++	ret = kstrtou16_from_user(ubuf, count, 0, &val);
++	if (ret)
++		return ret;
++	if (val > 1000)
++		return -EINVAL;
++
++	WRITE_ONCE(msta->wcid.tx_pace, val);
++
++	return count;
++}
++
++static const struct file_operations fops_sta_tx_pace = {
++	.read = mt7915_sta_tx_pace_read,
++	.write = mt7915_sta_tx_pace_write,
++	.open = simple_open,
++	.owner = THIS_MODULE,
++	.llseek = default_llseek,
++};
++
+ void mt7915_sta_add_debugfs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, struct dentry *dir)
+ {
+ 	debugfs_create_file("fixed_rate", 0600, dir, sta, &fops_fixed_rate);
+ 	debugfs_create_file("tx_tries", 0600, dir, sta, &fops_sta_tx_tries);
++	debugfs_create_file("tx_pace", 0600, dir, sta, &fops_sta_tx_pace);
+ 	debugfs_create_file("hw-queues", 0400, dir, sta, &mt7915_queues_fops);
+ 	debugfs_create_file("tx_attempts", 0400, dir, sta,
+ 			    &mt7915_sta_tx_attempts_fops);
