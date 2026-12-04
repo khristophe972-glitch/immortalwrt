@@ -1,0 +1,44 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: a held station's probes at the lowest basic rate
+
+The probe of a station held for its silence (mt76_tx_silent_probe()) is a QoS null, a data frame, and it set no IEEE80211_TX_CTL_USE_MINRATE. So mt76_connac2_mac_write_txwi() gave it no fixed rate and the data frames' count of tries: it went out at the firmware's own rate, and every try of a probe nobody answers reached the firmware's rate control, a probe a second for as long as the station stays silent. The probe that was answered could also carry the station's sampled TX status, which then set the station's reported rate, and the rate AQL budgets its frames at, to where the probe's retry chain ended, until the next sample.
+
+The probe now asks for the minimum rate, as mac80211 does for the frames it sends at a fixed rate: the lowest basic rate with a fixed width, no block ack and no hardware A-MSDU. Its status is then a fixed-rate one, which doesn't set the station's rate, and tx-free still tells mt76_tx_result() whether it was acked. An answer at that rate is still the station listening, which is all the probe asks.
+
+KUnit: mt76-ps-sim counts probes that reach the hardware without the flag, checked after every run and in the silent test; it fails without this. mt76-connac-mac already checks that a unicast data frame at the minimum rate gets the fixed basic rate.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0155-wifi-mt76-a-held-station-s-probes-at-the-lowest-basi.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Acts only on the silent probe of a held station: a fixed-rate probe no longer
+trains the firmware's rate control with unanswered tries.
+Inert under WED with the hold it serves (9999-d1): no probe is ever sent.
+
+---
+--- a/tx.c
++++ b/tx.c
+@@ -826,6 +826,14 @@
+ /* A null frame for a held station, as hostapd's inactivity poll is one:
+  * its tx-free report says whether the station answers (mt76_tx_result()).
+  * It isn't a frame anything waits for, so losing it costs nothing.
++ *
++ * It goes at the lowest basic rate, as a fixed-rate frame: one sent at the
++ * firmware's own rate would feed every unanswered try (up to the station's
++ * full count, a probe a second for as long as it is held) to the firmware's
++ * rate control, which would then start the station low once it is back,
++ * and the status of the probe that is answered would set the station's
++ * reported and AQL rate to that low rate. A fixed-rate frame's status
++ * touches neither.
+  */
+ static void mt76_tx_silent_probe(struct mt76_dev *dev, struct mt76_wcid *wcid)
+ {
+@@ -864,6 +872,7 @@
+ 
+ 	info = IEEE80211_SKB_CB(skb);
+ 	memset(info, 0, sizeof(*info));
++	info->flags = IEEE80211_TX_CTL_USE_MINRATE;
+ 	info->band = phy->chandef.chan->band;
+ 	info->hw_queue = vif->hw_queue[IEEE80211_AC_VO];
+ 	info->control.vif = vif;
