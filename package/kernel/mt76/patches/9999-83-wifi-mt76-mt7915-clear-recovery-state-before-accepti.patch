@@ -1,0 +1,87 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: clear recovery state before accepting new events
+
+The full reset cleared hw_full_reset, which makes mt7915_reset() act on
+firmware events again, before recovery.state and recovery.restart were
+reset in mt7915_mac_reset_work(). An event in that window was then
+overwritten, leaving MT76_MCU_RESET set with no recovery queued, and
+all MCU commands failing from then on.
+
+Reset state and restart first. Also make the recovery flags plain bools:
+the irq tasklet and process context update them without a common lock,
+and as bitfields in one byte an update could be lost.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0029-wifi-mt76-mt7915-clear-recovery-state-before-accepti.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1588,6 +1588,7 @@
+ {
+ 	struct mt76_phy *ext_phy;
+ 	struct mt7915_phy *phy2;
++	bool restart_failed = false;
+ 	int i;
+ 
+ 	ext_phy = dev->mt76.phys[MT_BAND1];
+@@ -1613,8 +1614,10 @@
+ 			break;
+ 	}
+ 
+-	if (i == 10)
++	if (i == 10) {
+ 		dev_err(dev->mt76.dev, "chip full reset failed\n");
++		restart_failed = true;
++	}
+ 
+ 	dev->phy.omac_mask = 0;
+ 	if (phy2)
+@@ -1637,6 +1640,18 @@
+ 		rcu_assign_pointer(dev->mt76.wcid[i],
+ 				   &dev->mt76.global_wcid);
+ 	}
++
++	/* everything signalled so far is handled by this reset, so clear it
++	 * before mt7915_reset() starts acting on new events again
++	 */
++	dev->recovery.state = MT_MCU_CMD_NORMAL_STATE;
++	/* a failed step, or a command that timed out during it, keeps the
++	 * recovery armed; reopen the MCU gate so that the next event queues
++	 * it again instead of leaving every command failing until a reboot
++	 */
++	dev->recovery.restart = restart_failed ||
++				test_bit(MT76_MCU_RESET, &dev->mphy.state);
++	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	dev->recovery.hw_full_reset = false;
+ 
+ 	/*
+@@ -1694,9 +1709,6 @@
+ 
+ 		/* enable WA/WM WDT */
+ 		mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA, MT_MCU_CMD_WDT_MASK);
+-
+-		dev->recovery.state = MT_MCU_CMD_NORMAL_STATE;
+-		dev->recovery.restart = false;
+ 		return;
+ 	}
+ 
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -339,9 +339,12 @@
+ 		u32 state;
+ 		u32 wa_reset_count;
+ 		u32 wm_reset_count;
+-		bool hw_full_reset:1;
+-		bool hw_init_done:1;
+-		bool restart:1;
++		/* not bitfields: written from the irq tasklet and from
++		 * process context without a common lock
++		 */
++		bool hw_full_reset;
++		bool hw_init_done;
++		bool restart;
+ 	} recovery;
+ 
+ 	/* protects coredump data */
