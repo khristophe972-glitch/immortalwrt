@@ -1,0 +1,103 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: abort an L1 SER when the firmware crashes during it
+
+mt7915_mac_reset_work() holds dev->mt76.mutex while it waits up to
+MT7915_RESET_TIMEOUT (30 s) for each step of the L1 recovery handshake.
+If the WM/WA firmware crashes meanwhile, mt7915_reset() queues the full
+recovery but never wakes reset_wait, and the wait condition can't come
+true, so the L1 work sits out two full timeouts with the mutex held
+(blocking hostapd and every mutex-taking mac80211 op), then resumes on
+the dead firmware before the full reset queued behind it can run.
+
+Wake reset_wait from the watchdog branch, let the waits end on the
+watchdog bits, and when they are set, re-enable NAPI and the tx worker
+and leave everything else to the full reset.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0024-wifi-mt76-mt7915-abort-an-L1-SER-when-the-firmware-c.patch. No
+upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1239,15 +1239,29 @@
+ 	state->noise = -(phy->noise >> 4);
+ }
+ 
++/* The firmware crashed (or a full reset was forced) while a SER handshake
++ * was in progress: mt7915_reset() has queued dump_work, which queues the
++ * full reset.
++ */
++static bool
++mt7915_reset_aborted(struct mt7915_dev *dev)
++{
++	return READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WDT_MASK;
++}
++
+ static bool
+ mt7915_wait_reset_state(struct mt7915_dev *dev, u32 state)
+ {
+ 	bool ret;
+ 
+ 	ret = wait_event_timeout(dev->reset_wait,
+-				 (READ_ONCE(dev->recovery.state) & state),
++				 (READ_ONCE(dev->recovery.state) &
++				  (state | MT_MCU_CMD_WDT_MASK)),
+ 				 MT7915_RESET_TIMEOUT);
+ 
++	if (mt7915_reset_aborted(dev))
++		return false;
++
+ 	WARN(!ret, "Timeout waiting for MCU reset state %x\n", state);
+ 	return ret;
+ }
+@@ -1563,9 +1577,15 @@
+ 		mt7915_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE);
+ 	}
+ 
++	if (mt7915_reset_aborted(dev))
++		goto out_aborted;
++
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_RESET_DONE);
+ 	mt7915_wait_reset_state(dev, MT_MCU_CMD_NORMAL_STATE);
+ 
++	if (mt7915_reset_aborted(dev))
++		goto out_aborted;
++
+ 	/* enable DMA Tx/Rx and interrupt */
+ 	mt7915_dma_start(dev, false, false);
+ 
+@@ -1607,6 +1627,24 @@
+ 		ieee80211_queue_delayed_work(ext_phy->hw,
+ 					     &phy2->mt76->mac_work,
+ 					     MT7915_WATCHDOG_TIME);
++	return;
++
++out_aborted:
++	/* The full reset runs next on this ordered workqueue and expects
++	 * napi and the tx worker enabled, so only undo their disabling.
++	 * MT76_RESET, MT76_MCU_RESET and the stopped mac80211 queues stay
++	 * as they are until mt7915_mac_full_reset() takes over.
++	 */
++	dev_warn(dev->mt76.dev,
++		 "L1 SER aborted (state 0x%08x), deferring to full recovery\n",
++		 READ_ONCE(dev->recovery.state));
++
++	mt76_for_each_q_rx(&dev->mt76, i)
++		napi_enable(&dev->mt76.napi[i]);
++	napi_enable(&dev->mt76.tx_napi);
++	mt76_worker_enable(&dev->mt76.tx_worker);
++
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ /* firmware coredump */
+@@ -1696,6 +1734,8 @@
+ 
+ 		mt7915_irq_disable(dev, MT_INT_MCU_CMD);
+ 		queue_work(dev->mt76.wq, &dev->dump_work);
++		/* abort a SER handshake waiting in mt7915_mac_reset_work() */
++		wake_up(&dev->reset_wait);
+ 		return;
+ 	}
+ 
