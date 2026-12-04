@@ -1,0 +1,103 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: don't hand on a held A-MSDU whose station is gone
+
+An A-MSDU's subframes are held in phy->rx_amsdu[q] until its last one
+or the next frame on the queue, which can be a later NAPI poll. The
+head keeps status->wcid, a station pointer taken under the earlier
+poll's RCU read section. If the station was removed in between, the
+A-MSDU went on to mt76_check_sta() with freed memory. And nothing freed
+a held head when the rx queue was reset or torn down.
+
+Note the head's wcid index, and drop the A-MSDU at release if that
+index no longer holds its station. Free held A-MSDUs in
+mt76_dma_rx_cleanup() (reset and teardown).
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0083-wifi-mt76-don-t-hand-on-a-held-A-MSDU-whose-station-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/dma.c
++++ b/dma.c
+@@ -949,6 +949,9 @@
+ 	}
+ 
+ 	spin_unlock_bh(&q->lock);
++
++	/* and an A-MSDU it was assembling (a reset or teardown) */
++	mt76_rx_amsdu_flush(dev, q - dev->q_rx);
+ }
+ 
+ static void
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -902,6 +902,18 @@
+ 	phy->rx_amsdu[q].tail = NULL;
+ 
+ 	/*
++	 * The A-MSDU may have waited for its next frame since an earlier
++	 * poll, outside any RCU read section: if its station was removed
++	 * meanwhile, status->wcid points to freed memory.
++	 */
++	if (status->wcid &&
++	    rcu_access_pointer(dev->wcid[phy->rx_amsdu[q].wcid_idx]) !=
++	    status->wcid) {
++		dev_kfree_skb(skb);
++		return;
++	}
++
++	/*
+ 	 * Validate if the amsdu has a proper first subframe.
+ 	 * A single MSDU can be parsed as A-MSDU when the unauthenticated A-MSDU
+ 	 * flag of the QoS header gets flipped. In such cases, the first
+@@ -951,6 +963,7 @@
+ 	if (!phy->rx_amsdu[q].head) {
+ 		phy->rx_amsdu[q].tail = &skb_shinfo(skb)->frag_list;
+ 		phy->rx_amsdu[q].seqno = status->seqno;
++		phy->rx_amsdu[q].wcid_idx = status->wcid ? status->wcid->idx : 0;
+ 		phy->rx_amsdu[q].head = skb;
+ 	} else {
+ 		*phy->rx_amsdu[q].tail = skb;
+@@ -961,6 +974,24 @@
+ 		mt76_rx_release_amsdu(phy, q);
+ }
+ 
++/* Free the A-MSDUs queue @q was assembling, on every phy (NAPI is off). */
++void mt76_rx_amsdu_flush(struct mt76_dev *dev, enum mt76_rxq_id q)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
++		struct mt76_phy *phy = dev->phys[i];
++
++		if (!phy || !phy->rx_amsdu[q].head)
++			continue;
++
++		dev_kfree_skb(phy->rx_amsdu[q].head);
++		phy->rx_amsdu[q].head = NULL;
++		phy->rx_amsdu[q].tail = NULL;
++	}
++}
++EXPORT_SYMBOL_GPL(mt76_rx_amsdu_flush);
++
+ void mt76_rx(struct mt76_dev *dev, enum mt76_rxq_id q, struct sk_buff *skb)
+ {
+ 	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
+--- a/mt76.h
++++ b/mt76.h
+@@ -926,6 +926,7 @@
+ 		struct sk_buff *head;
+ 		struct sk_buff **tail;
+ 		u16 seqno;
++		u16 wcid_idx;	/* the head's station, to check it's still there */
+ 	} rx_amsdu[__MT_RXQ_MAX];
+ 
+ 	struct mt76_freq_range_power *frp;
+@@ -1557,6 +1558,7 @@
+ }
+ 
+ void mt76_rx(struct mt76_dev *dev, enum mt76_rxq_id q, struct sk_buff *skb);
++void mt76_rx_amsdu_flush(struct mt76_dev *dev, enum mt76_rxq_id q);
+ void mt76_tx(struct mt76_phy *dev, struct ieee80211_sta *sta,
+ 	     struct mt76_wcid *wcid, struct sk_buff *skb);
+ void mt76_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq);
