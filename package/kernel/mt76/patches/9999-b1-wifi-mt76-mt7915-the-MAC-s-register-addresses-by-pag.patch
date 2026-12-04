@@ -1,0 +1,139 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: the MAC's register addresses by page, not by scanning the map
+
+Every access to a bus address goes through __mt7915_reg_addr(), which scanned the chip's register map in order (about fifty entries on the MT7986) until one held the address. The blocks the driver reads at runtime come late in it: the WTBL that mt7915_mac_sta_poll() reads for every polled station after two dozen entries, band 1's MIB after nearly forty.
+
+Those blocks (PLE, PSE, the WTBL, both bands' LMAC and MIB) all sit in 0x820c0000-0x820fffff, 64 pages of 4 KiB. mt7915_mmio_init() now resolves each page against the map once: a page one entry holds from its start maps that entry's bytes, and nothing past the entry's end, as before; a page no entry touches maps nothing; any other page (an entry starting inside it, two entries in it) keeps the scan. So a lookup always gives the scan's answer, whatever the map. The pages are used only while dev->reg.map is the map they were resolved from. Other addresses are scanned as before.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0157-wifi-mt76-mt7915-the-MAC-s-register-addresses-by-pag.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+
+---
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -467,18 +467,11 @@
+ 	return offset;
+ }
+ 
+-static u32 __mt7915_reg_addr(struct mt7915_dev *dev, u32 addr)
++/* The map's answer for @addr: the first entry that holds it, 0 for none */
++static u32 mt7915_reg_map_scan(struct mt7915_dev *dev, u32 addr)
+ {
+ 	int i;
+ 
+-	if (addr < 0x100000)
+-		return addr;
+-
+-	if (!dev->reg.map) {
+-		dev_err(dev->mt76.dev, "err: reg_map is null\n");
+-		return addr;
+-	}
+-
+ 	for (i = 0; i < dev->reg.map_size; i++) {
+ 		u32 ofs;
+ 
+@@ -495,6 +488,64 @@
+ 	return 0;
+ }
+ 
++/* Resolves the pages from MT7915_REG_PAGE_BASE against the map: a page no
++ * entry touches maps nothing, a page one entry holds from its start maps
++ * that entry's bytes, and any other page (an entry starting inside it, two
++ * entries in it) keeps the scan, so a lookup always gives the scan's answer.
++ */
++static void mt7915_reg_pages_init(struct mt7915_dev *dev)
++{
++	const struct mt76_connac_reg_map *map = dev->reg.map;
++	int p, i;
++
++	for (p = 0; p < MT7915_REG_PAGES; p++) {
++		struct mt7915_reg_page *page = &dev->reg.page[p];
++		u64 start = MT7915_REG_PAGE_BASE + p * SZ_4K;
++		int n = 0;
++
++		memset(page, 0, sizeof(*page));
++		for (i = 0; map && i < dev->reg.map_size; i++) {
++			u64 phys = map[i].phys, end = phys + map[i].size;
++
++			if (phys == end || phys >= start + SZ_4K || end <= start)
++				continue;
++
++			if (++n > 1 || phys > start) {
++				page->scan = true;
++				continue;
++			}
++
++			page->maps = map[i].maps + (start - phys);
++			page->size = min_t(u64, end - start, SZ_4K);
++		}
++	}
++
++	dev->reg.page_map = map;
++}
++
++static u32 __mt7915_reg_addr(struct mt7915_dev *dev, u32 addr)
++{
++	u32 p = (addr - MT7915_REG_PAGE_BASE) / SZ_4K;
++
++	if (addr < 0x100000)
++		return addr;
++
++	if (!dev->reg.map) {
++		dev_err(dev->mt76.dev, "err: reg_map is null\n");
++		return addr;
++	}
++
++	if (p < MT7915_REG_PAGES && dev->reg.page_map == dev->reg.map &&
++	    !dev->reg.page[p].scan) {
++		const struct mt7915_reg_page *page = &dev->reg.page[p];
++		u32 ofs = addr % SZ_4K;
++
++		return ofs < page->size ? page->maps + ofs : 0;
++	}
++
++	return mt7915_reg_map_scan(dev, addr);
++}
++
+ static u32 __mt7915_reg_remap_addr(struct mt7915_dev *dev, u32 addr)
+ {
+ 	if ((addr >= MT_INFRA_BASE && addr < MT_WFSYS0_PHY_START) ||
+@@ -778,6 +829,7 @@
+ 	default:
+ 		return -EINVAL;
+ 	}
++	mt7915_reg_pages_init(dev);
+ 
+ 	dev->bus_ops = dev->mt76.bus;
+ 	bus_ops = devm_kmemdup(dev->mt76.dev, dev->bus_ops, sizeof(*bus_ops),
+--- a/mt7915/regs.h
++++ b/mt7915/regs.h
+@@ -4,12 +4,28 @@
+ #ifndef __MT7915_REGS_H
+ #define __MT7915_REGS_H
+ 
++/* The MAC's blocks (PLE, PSE, WTBL, both bands' LMAC) sit in these 64 pages
++ * of 4 KiB on every chip: mt7915_reg_pages_init() resolves each page's
++ * place in the register map once, so their accesses skip the map's scan.
++ */
++#define MT7915_REG_PAGE_BASE	0x820c0000
++#define MT7915_REG_PAGES	64
++
++struct mt7915_reg_page {
++	u32 maps;	/* window offset of the page's first byte */
++	u16 size;	/* bytes mapped from the page's start; past them: none */
++	bool scan;	/* the page needs the map's scan */
++};
++
+ /* used to differentiate between generations */
+ struct mt7915_reg_desc {
+ 	const u32 *reg_rev;
+ 	const u32 *offs_rev;
+ 	const struct mt76_connac_reg_map *map;
+ 	u32 map_size;
++	/* @page as resolved from @page_map; used while that is @map */
++	const struct mt76_connac_reg_map *page_map;
++	struct mt7915_reg_page page[MT7915_REG_PAGES];
+ };
+ 
+ enum reg_rev {
