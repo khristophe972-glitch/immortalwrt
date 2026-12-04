@@ -1,0 +1,56 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: a repeated TWT demand whose time was
+ already past
+
+A demanded target wake time counts as the agreement the station already
+has when it is on the agreement's phase. mt7915_mac_twt_param_equal()
+took the remainder of their difference, as a u64. A demanded time that
+was past already has its agreement start whole intervals later, so the
+same demand again names the earlier time: the difference wraps, and its
+remainder is 0 only for an interval that is a power of two. For any
+other interval the repeated request was taken as new terms, and the
+agreement torn down and set up again instead of answered once more.
+
+Compare each time's own phase.
+
+mt7915_test_twt_repeat_past_demand.
+
+Co-Authored-By: Claude <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0144-wifi-mt76-mt7915-a-repeated-TWT-demand-whose-time-wa.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Compares each time's own phase instead of their difference: a demand whose
+time was already past, sent again, is answered once more rather than taken as
+new terms. Closes the gap declared in 9999-d4. Witness: debugfs twt_status,
+`repeated` rising instead of `replaced` when a device asks again with a past
+time; a demand with another phase, within the policy, still replaces the flow
+(one the policy changes is answered ALTERNATE/DICTATE first, as in 9999-d4).
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2708,12 +2708,19 @@
+ 	struct ieee80211_twt_params *twt_agrt = (void *)twt->params;
+ 	u16 type = le16_to_cpu(twt_agrt->req_type);
+ 	u8 exp = FIELD_GET(IEEE80211_TWT_REQTYPE_WAKE_INT_EXP, type);
+-	u64 rem;
++	u64 phase, rem;
+ 
+-	/* a demanded time is part of the terms, as a phase of the interval */
++	/*
++	 * A demanded time is part of the terms, as a phase of the interval.
++	 * Each time's own phase, not their difference's: the demanded one is
++	 * the earlier whenever it was past already and the agreement started
++	 * whole intervals later, and that difference wraps as a u64, to a
++	 * remainder of its own unless the interval is a power of two.
++	 */
+ 	if (cmd == TWT_SETUP_CMD_DEMAND) {
+-		div64_u64_rem(le64_to_cpu(twt_agrt->twt) - f->tsf, interval, &rem);
+-		if (rem)
++		div64_u64_rem(le64_to_cpu(twt_agrt->twt), interval, &rem);
++		div64_u64_rem(f->tsf, interval, &phase);
++		if (rem != phase)
+ 			return false;
+ 	}
+ 
