@@ -1,0 +1,71 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: hold the device mutex in vow_atf and rf_regval debugfs
+
+mt7915_vow_atf_set(), mt7915_rf_regval_get() and mt7915_rf_regval_set()
+send MCU commands (and vow_atf_set updates dev->vow_atf_en) without
+holding dev->mt76.mutex, racing with full reset and other MCU callers.
+
+Acquire dev->mt76.mutex around the MCU calls and dev->vow_atf_en
+accesses.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0191-wifi-mt76-mt7915-hold-the-device-mutex-in-vow_atf-an.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Our tree has no mt7915_vow_stock check (that code is not ported here): the mutex and the two-call restructure are applied without it.
+
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -206,19 +206,25 @@
+ static int mt7915_vow_atf_set(void *data, u64 val)
+ {
+ 	struct mt7915_dev *dev = data;
++	int ret;
+ 
++	mutex_lock(&dev->mt76.mutex);
+ 	dev->vow_atf_en = !!val;
+ 	mt7915_mcu_set_vow_feature_ctrl(dev);
++	ret = mt7915_mcu_set_vow_drr_ctrl(dev, NULL,
++					  VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND, 0);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+-	return mt7915_mcu_set_vow_drr_ctrl(dev, NULL,
+-					   VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND, 0);
++	return ret;
+ }
+ 
+ static int mt7915_vow_atf_get(void *data, u64 *val)
+ {
+ 	struct mt7915_dev *dev = data;
+ 
++	mutex_lock(&dev->mt76.mutex);
+ 	*val = dev->vow_atf_en;
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return 0;
+ }
+@@ -1368,7 +1374,9 @@
+ 	u32 regval;
+ 	int ret;
+ 
++	mutex_lock(&dev->mt76.mutex);
+ 	ret = mt7915_mcu_rf_regval(dev, dev->mt76.debugfs_reg, &regval, false);
++	mutex_unlock(&dev->mt76.mutex);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1382,8 +1390,13 @@
+ {
+ 	struct mt7915_dev *dev = data;
+ 	u32 val32 = val;
++	int ret;
++
++	mutex_lock(&dev->mt76.mutex);
++	ret = mt7915_mcu_rf_regval(dev, dev->mt76.debugfs_reg, &val32, true);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+-	return mt7915_mcu_rf_regval(dev, dev->mt76.debugfs_reg, &val32, true);
++	return ret;
+ }
+ 
+ DEFINE_DEBUGFS_ATTRIBUTE(fops_rf_regval, mt7915_rf_regval_get,
