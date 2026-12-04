@@ -1,0 +1,36 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: one survey refresh per dump
+
+mt76_get_survey() refreshes the channel counters when asked for the
+first channel of a band: mt76_get_survey_sband() turns the index into
+one within the band, and 0 is its first channel. The index just past the
+last channel also comes out as 0, with no band. A survey dump ends by
+asking for that index, so each dump refreshed the survey twice: for
+mt7915 a second firmware query under the device mutex and a second
+noise reading, for an answer of -ENOENT. With several radios on one hw
+it also refreshed the radio before the one asked about.
+
+Refresh only for a channel that exists.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0143-wifi-mt76-one-survey-refresh-per-dump.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1227,7 +1227,13 @@
+ 
+ 		sband = mt76_get_survey_sband(phy, &idx);
+ 
+-		if (idx == 0 && phy->dev->drv->update_survey)
++		/*
++		 * The first channel of one of this phy's bands, not the index
++		 * past its last one, which also comes out as 0 here: a dump
++		 * ends by asking for that one, and would query the firmware
++		 * a second time for nothing.
++		 */
++		if (sband && idx == 0 && phy->dev->drv->update_survey)
+ 			mt76_update_survey(phy);
+ 
+ 		if (sband || !hw->wiphy->n_radio)
