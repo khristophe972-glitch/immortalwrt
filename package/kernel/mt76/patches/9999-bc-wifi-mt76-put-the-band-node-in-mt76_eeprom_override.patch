@@ -1,0 +1,30 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: put the band node in mt76_eeprom_override()
+
+for_each_child_of_node() holds a reference on the current child, which
+the loop body has to drop when it leaves the loop early. Both the
+-EPROBE_DEFER return and the break after finding the band kept it.
+Found by Coccinelle (for_each_child.cocci).
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0021-wifi-mt76-put-the-band-node-in-mt76_eeprom_override.patch.
+No upstream equivalent: openwrt/mt76's eeprom.c keeps the loop without
+this put (its only of_node_put(band_np) is in
+mt76_get_rate_power_limits), and torvalds' tree still has the older
+function, without the loop. Inert on the GL-MT6000: its wifi node has
+no band child, so the loop body never runs and the MAC comes from the
+EEPROM. The boards of this tree whose wifi node has band@N nodes with a
+mac-address nvmem cell (mt7986 ruijie/smartrg/elecom/iptime) do reach
+the leaking exits; that is where the fix acts.
+
+---
+--- a/eeprom.c
++++ b/eeprom.c
+@@ -191,6 +191,7 @@
+ 			continue;
+ 
+ 		ret = of_get_mac_address(band_np, phy->macaddr);
++		of_node_put(band_np);
+ 		if (ret == -EPROBE_DEFER)
+ 			return ret;
+ 
