@@ -1,0 +1,235 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: record each station's dozes from the PS
+ sync events
+
+The 2026-05 firmware sends its PS sync event in a longer layout: 16-bit
+halves of the WTBL index and the power save flag at byte 6, where the
+old layout's flag byte is always 0. Every event read as "awake", so the
+driver never knew which stations doze.
+
+Read the flag by the event's length, drop events too short for either
+layout, and keep a record per station of what the firmware reports:
+dozing now and since when, how many dozes, the dozing time in all and
+the longest. debugfs "ps" in the station's directory shows it (the
+current doze counted in). The record is for monitoring only: tx still
+follows ps_sync (off by default) as before. It starts over when the
+station is added, also after a full reset, as the restarted firmware
+has every station awake.
+
+mt7915_mcu2_events_ps_sync_v2 and _ps_record check both; without the
+new layout both fail.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0095-wifi-mt76-mt7915-record-each-station-s-dozes-from-th.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Our tree has no ps_sync switch: the firmware's dozing report is followed as
+with it on, which is its upstream default since milkflint 0110. The record
+is what debugfs ps shows; tx itself does not read it here.
+On the firmware shipped here (wm/wa/rom_patch 2024-04-29) the event is the
+old 40-byte layout: the byte-1 flag is read, so the debugfs record is live
+and tx does what base did (mt76_sta_ps_transition(!!p->ps_bit)). The v2
+branch waits for a firmware with the 2026-05 layout; from that bump it is
+no longer monitoring only: a dozing report then actually holds the
+station's frames. Witness: debugfs ps dozing/dozes/dozing_ms on a phone
+that sleeps.
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -595,23 +595,75 @@
+ 			mt7915_mcu_cca_finish, mphy->hw);
+ }
+ 
++/* a station dozed or woke: what debugfs "ps" shows */
++static void
++mt7915_mcu_sta_ps_record(struct mt7915_sta *msta, bool dozing)
++{
++	unsigned long now = jiffies;
++
++	spin_lock(&msta->ps.lock);
++	if (dozing != msta->ps.dozing) {
++		u32 ms = jiffies_to_msecs(now - msta->ps.since);
++
++		if (msta->ps.dozing) {
++			msta->ps.dozing_ms += ms;
++			msta->ps.longest_ms = max(msta->ps.longest_ms, ms);
++		} else {
++			msta->ps.dozes++;
++		}
++		msta->ps.dozing = dozing;
++		msta->ps.since = now;
++	}
++	spin_unlock(&msta->ps.lock);
++}
++
++/* the record now, the current doze counted in */
++void mt7915_sta_ps_stats(struct mt7915_sta *msta,
++			 struct mt7915_sta_ps_stats *st)
++{
++	spin_lock_bh(&msta->ps.lock);
++	st->dozing = msta->ps.dozing;
++	st->since_ms = jiffies_to_msecs(jiffies - msta->ps.since);
++	st->dozes = msta->ps.dozes;
++	st->dozing_ms = msta->ps.dozing_ms + (st->dozing ? st->since_ms : 0);
++	st->longest_ms = max(msta->ps.longest_ms,
++			     st->dozing ? st->since_ms : 0);
++	spin_unlock_bh(&msta->ps.lock);
++}
++
+ static void
+ mt7915_mcu_rx_ps_sync(struct mt7915_dev *dev, struct sk_buff *skb)
+ {
+ 	struct mt7915_mcu_ps_notify *p = (void *)skb->data;
+ 	struct mt76_wcid *wcid;
+ 	u16 wcid_idx;
++	bool dozing;
+ 
+ 	if (!pskb_may_pull(skb, offsetofend(struct mt7915_mcu_ps_notify,
+ 					    wtbl_higher)))
+ 		return;
+ 
++	/* the 2026-05 firmware's longer layout has the flag at byte 6, where
++	 * byte 1 is always 0; the WTBL index bytes stay where they were
++	 */
++	if (skb->len >= sizeof(struct mt7915_mcu_ps_notify_v2))
++		dozing = ((struct mt7915_mcu_ps_notify_v2 *)p)->ps_bit;
++	else
++		dozing = p->ps_bit;
++
+ 	wcid_idx = p->wtbl_lower | (p->wtbl_higher << 8);
+ 	wcid = mt76_wcid_ptr(dev, wcid_idx);
+ 	if (!wcid || !wcid_to_sta(wcid))
+ 		return;
+ 
+-	mt76_sta_ps_transition(&dev->mt76, wcid, !!p->ps_bit);
++	mt7915_mcu_sta_ps_record(container_of(wcid, struct mt7915_sta, wcid),
++				 dozing);
++
++	/* our tree has no ps_sync switch: a station the firmware reports
++	 * dozing is held, which is the switch on, its upstream default since
++	 * milkflint 0110
++	 */
++	mt76_sta_ps_transition(&dev->mt76, wcid, dozing);
+ }
+ 
+ static void
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -895,6 +895,15 @@
+ 	msta->wcid.idx = idx;
+ 	msta->wcid.phy_idx = ext_phy;
+ 	msta->jiffies = jiffies;
++	/* a new station, or the same again after a full reset: the restarted
++	 * firmware starts with every station awake
++	 */
++	spin_lock_init(&msta->ps.lock);
++	msta->ps.since = jiffies;
++	msta->ps.dozing_ms = 0;
++	msta->ps.longest_ms = 0;
++	msta->ps.dozes = 0;
++	msta->ps.dozing = false;
+ 
+ 	if (sta->tdls)
+ 		set_bit(MT_WCID_FLAG_TDLS_PEER, &msta->wcid.flags);
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1591,6 +1591,28 @@
+ 
+ DEFINE_SHOW_ATTRIBUTE(mt7915_sta_tx_attempts);
+ 
++/* The station's power save as the firmware reports it (PS sync events),
++ * since it was added: dozing now and for how long, how often it dozed, its
++ * dozing time in all (the current doze included) and its longest doze.
++ */
++static int
++mt7915_sta_ps_show(struct seq_file *s, void *data)
++{
++	struct ieee80211_sta *sta = s->private;
++	struct mt7915_sta_ps_stats st;
++
++	mt7915_sta_ps_stats((struct mt7915_sta *)sta->drv_priv, &st);
++	seq_printf(s, "dozing %d\n", st.dozing);
++	seq_printf(s, "since_ms %u\n", st.since_ms);
++	seq_printf(s, "dozes %u\n", st.dozes);
++	seq_printf(s, "dozing_ms %llu\n", st.dozing_ms);
++	seq_printf(s, "longest_ms %u\n", st.longest_ms);
++
++	return 0;
++}
++
++DEFINE_SHOW_ATTRIBUTE(mt7915_sta_ps);
++
+ void mt7915_sta_add_debugfs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, struct dentry *dir)
+ {
+@@ -1598,6 +1620,7 @@
+ 	debugfs_create_file("hw-queues", 0400, dir, sta, &mt7915_queues_fops);
+ 	debugfs_create_file("tx_attempts", 0400, dir, sta,
+ 			    &mt7915_sta_tx_attempts_fops);
++	debugfs_create_file("ps", 0400, dir, sta, &mt7915_sta_ps_fops);
+ }
+ 
+ #endif
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -163,6 +163,18 @@
+ 		u8 flowid_mask;
+ 		struct mt7915_twt_flow flow[MT7915_MAX_STA_TWT_AGRT];
+ 	} twt;
++
++	/* power save as the firmware reports it, for debugfs (tx doesn't
++	 * look at it): set by the PS sync events, read by the "ps" file
++	 */
++	struct {
++		spinlock_t lock;
++		unsigned long since;	/* jiffies of the last change */
++		u64 dozing_ms;		/* dozing time up to @since */
++		u32 longest_ms;
++		u32 dozes;
++		bool dozing;
++	} ps;
+ };
+ 
+ struct mt7915_vif_cap {
+@@ -640,6 +652,17 @@
+ int mt7915_mcu_set_muru_ctrl(struct mt7915_dev *dev, u32 cmd, u32 val);
+ int mt7915_rdd_reports_get(struct mt7915_dev *dev,
+ 			   struct mt7915_rdd_report *r);
++
++struct mt7915_sta_ps_stats {
++	u64 dozing_ms;
++	u32 since_ms;
++	u32 longest_ms;
++	u32 dozes;
++	bool dozing;
++};
++
++void mt7915_sta_ps_stats(struct mt7915_sta *msta,
++			 struct mt7915_sta_ps_stats *st);
+ int mt7915_mcu_apply_group_cal(struct mt7915_dev *dev);
+ int mt7915_mcu_apply_tx_dpd(struct mt7915_phy *phy);
+ int mt7915_mcu_get_chan_mib_info(struct mt7915_phy *phy, bool chan_switch);
+--- a/mt7915/mcu.h
++++ b/mt7915/mcu.h
+@@ -63,6 +63,19 @@
+ 	u8 rsv;
+ } __packed;
+ 
++/* the same event from the 2026-05 firmware: 16-bit fields, the flag later */
++struct mt7915_mcu_ps_notify_v2 {
++	struct mt76_connac2_mcu_rxd_hdr rxd;
++
++	u8 wtbl_lower;
++	u8 rsv0;
++	u8 wtbl_higher;
++	u8 rsv1;
++	__le16 rsv2;
++	u8 ps_bit;
++	u8 rsv3;
++} __packed;
++
+ struct mt7915_mcu_rdd_report {
+ 	struct mt76_connac2_mcu_rxd_hdr rxd;
+ 
