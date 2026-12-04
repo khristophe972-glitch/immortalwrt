@@ -1,0 +1,38 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: ask the firmware only about stations it has
+
+mt7915_sta_statistics() asked the firmware for the rx rate of whatever
+station mac80211 named. mac80211 also asks about one the firmware
+doesn't have: for the last statistics of every removal, after the
+station was disconnected; for one not associated yet; and after a full
+reset for one not re-added yet, whose index may be another station's by
+then. That was a round trip under the device mutex for nothing, or for
+another station's rate.
+
+Ask only for an associated station (wcid.sta). The tx rate and the
+counters the driver keeps are reported as before.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0142-wifi-mt76-mt7915-ask-the-firmware-only-about-station.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+
+---
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1366,7 +1366,15 @@
+ 	 */
+ 	mutex_lock(&phy->dev->mt76.mutex);
+ 
+-	if (!mt7915_mcu_get_rx_rate(phy, vif, sta, &rxrate)) {
++	/*
++	 * Only for a station the firmware has. mac80211 asks once more after
++	 * the station was disconnected (the last statistics of a removal), and
++	 * can ask before it is associated or, after a full reset, before it is
++	 * re-added, when its index may be another station's: a round trip for
++	 * nothing, or for someone else's rate.
++	 */
++	if (msta->wcid.sta &&
++	    !mt7915_mcu_get_rx_rate(phy, vif, sta, &rxrate)) {
+ 		sinfo->rxrate = rxrate;
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+ 	}
