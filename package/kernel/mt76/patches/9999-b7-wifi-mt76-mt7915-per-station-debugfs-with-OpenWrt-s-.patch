@@ -1,0 +1,53 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: per-station debugfs with OpenWrt's mac80211
+
+The per-station debugfs files (fixed_rate, hw-queues, ps) were only
+built with CONFIG_MAC80211_DEBUGFS, which backports (OpenWrt's mac80211)
+calls CPTCFG_MAC80211_DEBUGFS, so OpenWrt builds never had them. Take
+either.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0096-wifi-mt76-mt7915-per-station-debugfs-with-OpenWrt-s-.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Our tree's sta debugfs has fixed_rate and hw-queues; the ps file of the source is not there (its patch is not ported). The MT7915_STA_DEBUGFS block is placed after our mt7915_debugfs_fwlog_close() declaration (9999-78).
+
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1512,7 +1512,7 @@
+ 	return true;
+ }
+ 
+-#ifdef CONFIG_MAC80211_DEBUGFS
++#ifdef MT7915_STA_DEBUGFS
+ /** per-station debugfs **/
+ 
+ static ssize_t mt7915_sta_fixed_rate_set(struct file *file,
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -2120,7 +2120,7 @@
+ 	.set_frag_threshold = mt7915_set_frag_threshold,
+ 	CFG80211_TESTMODE_CMD(mt76_testmode_cmd)
+ 	CFG80211_TESTMODE_DUMP(mt76_testmode_dump)
+-#ifdef CONFIG_MAC80211_DEBUGFS
++#ifdef MT7915_STA_DEBUGFS
+ 	.sta_add_debugfs = mt7915_sta_add_debugfs,
+ #endif
+ 	.set_radar_background = mt7915_set_radar_background,
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -742,7 +742,13 @@
+ void mt7915_debugfs_rx_fw_monitor(struct mt7915_dev *dev, const void *data, int len);
+ bool mt7915_debugfs_rx_log(struct mt7915_dev *dev, const void *data, int len);
+ void mt7915_debugfs_fwlog_close(struct mt7915_dev *dev);
+-#ifdef CONFIG_MAC80211_DEBUGFS
++/* mac80211's per-station debugfs; backports (OpenWrt's mac80211) calls the
++ * option CPTCFG_MAC80211_DEBUGFS
++ */
++#if defined(CONFIG_MAC80211_DEBUGFS) || defined(CPTCFG_MAC80211_DEBUGFS)
++#define MT7915_STA_DEBUGFS
++#endif
++#ifdef MT7915_STA_DEBUGFS
+ void mt7915_sta_add_debugfs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, struct dentry *dir);
+ #endif
