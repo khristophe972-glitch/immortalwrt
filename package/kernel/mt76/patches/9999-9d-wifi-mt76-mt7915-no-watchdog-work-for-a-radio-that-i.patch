@@ -1,0 +1,37 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: no watchdog work for a radio that isn't running
+
+mt7915_mac_work() re-arms itself each time, and mt7915_stop() cancels
+it. An L1 recovery and reconfig_complete() queue it for both radios,
+though, and a radio with no interface up was never started, so it is
+never stopped either: from the first recovery on, the work ran for that
+radio for good, querying the firmware twice a second.
+
+It returns without re-arming when its radio isn't running.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0139-wifi-mt76-mt7915-no-watchdog-work-for-a-radio-that-i.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2293,6 +2293,18 @@
+ 
+ 	mutex_lock(&mphy->dev->mutex);
+ 
++	/*
++	 * An L1 recovery and a restart queue this for both radios, a stopped
++	 * one too (mt7915_stop() cancels it, but a radio with no interface
++	 * was never started). It has nothing to watch there, and re-arming
++	 * itself would query the firmware for it twice a second from then on,
++	 * with nothing left to cancel it when the driver is unloaded.
++	 */
++	if (!test_bit(MT76_STATE_RUNNING, &mphy->state)) {
++		mutex_unlock(&mphy->dev->mutex);
++		return;
++	}
++
+ 	mt76_update_survey(mphy);
+ 	if (++mphy->mac_work_count == 5) {
+ 		mphy->mac_work_count = 0;
