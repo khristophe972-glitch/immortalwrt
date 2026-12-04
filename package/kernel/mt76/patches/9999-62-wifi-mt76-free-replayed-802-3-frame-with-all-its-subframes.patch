@@ -1,0 +1,51 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: free a replayed 802.3 frame with all its subframes
+
+mt76_check_ccmp_pn() marks a replayed frame with RX_FLAG_ONLY_MONITOR,
+as the drivers mark a frame with an ICV or MIC error. mac80211 honours
+the flag only in its monitor path. A frame in 802.3 format does not take
+that path, so such a frame reaches the network stack. The flag also sits
+on the first subframe of an A-MSDU only, and mac80211 does not check the
+other subframes, because the IV is stripped.
+
+Free an 802.3 frame that is marked for monitor interfaces only, with all
+its subframes, and mark each subframe of such a frame in 802.11 format.
+
+Fixes: 3c1032e12217 ("mt76: allow receiving frames with invalid CCMP PN via monitor interfaces")
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0198-wifi-mt76-free-a-replayed-802.3-frame-with-all-its-s.patch
+(upstream commit 3115dbc9eedf). Needs 9999-60.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1557,9 +1557,17 @@
+ 
+ 	spin_lock(&dev->rx_lock);
+ 	while ((skb = __skb_dequeue(frames)) != NULL) {
++		struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
+ 		struct sk_buff *nskb = skb_shinfo(skb)->frag_list;
++		bool only_monitor;
+ 
+ 		mt76_check_ccmp_pn(skb);
++		only_monitor = status->flag & RX_FLAG_ONLY_MONITOR;
++		if (only_monitor && (status->flag & RX_FLAG_8023)) {
++			dev_kfree_skb(skb);
++			continue;
++		}
++
+ 		skb_shinfo(skb)->frag_list = NULL;
+ 		mt76_rx_convert(dev, skb, &hw, &sta);
+ 		if (nskb)
+@@ -1572,6 +1580,10 @@
+ 			nskb = nskb->next;
+ 			skb->next = NULL;
+ 
++			status = (struct mt76_rx_status *)skb->cb;
++			if (only_monitor)
++				status->flag |= RX_FLAG_ONLY_MONITOR;
++
+ 			mt76_rx_convert(dev, skb, &hw, &sta);
+ 			if (nskb)
+ 				IEEE80211_SKB_RXCB(skb)->flag |= RX_FLAG_AMSDU_MORE;
