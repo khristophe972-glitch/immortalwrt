@@ -1,0 +1,138 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: count how often a station's MPDUs are sent; a data retry limit
+
+A data frame gets 15 transmissions before the hardware gives up on it
+(REM_TX_COUNT 15, no lifetime). When another network takes most of the
+air, a frame can use most of them, and the station's later frames wait
+behind it.
+
+To see whether that is what happens, the tx-free events' transmission
+count of each MPDU header goes into a per-station histogram (1, 2, 3-4,
+5-8, 9+ transmissions), shown with the never-acked count in the
+station's debugfs file tx_attempts. Its count variable is now zeroed for
+the words that aren't MPDU headers.
+
+data_tx_count (module parameter, 1-31) sets the transmissions for data
+frames on the AC queues; management frames, beacons and the PS queue's
+frames keep 15. The default, 15, is stock.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0107-wifi-mt76-mt7915-count-how-often-a-station-s-MPDUs-a.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Our tx-free accounting lives in mt7915_mac_tx_free_mpdu() (9999-55), not inline in mt7915_mac_tx_free(): the histogram is added there, after the retry and failed counters, and null frames still return before it. Our sta debugfs has no ps file, so tx_attempts is created after hw-queues.
+
+What acts on this hardware, said rather than assumed: the histogram
+sits under !mtk_wed_device_active() in mt7915_mac_tx_free(), and WED is
+built in (CONFIG_NET_MEDIATEK_SOC_WED=y) with wed_enable=Y for this
+target (package/kernel/mt76/Makefile, MODPARAMS.mt7915e), so under WED
+tx_attempts (like tx_retries/tx_failed) stays at 0 and is inert here;
+it becomes live only with wed_enable=N. data_tx_count still acts on the
+host side whatever WED does, at its default 15 it is stock behaviour;
+it lives in mt76-connac-lib.ko, so /sys/module/mt76_connac_lib/
+parameters/data_tx_count. Null frames are type DATA and get the limit
+too (management, beacons and the PS queue keep 15).
+
+---
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -504,6 +504,15 @@
+ 	}
+ }
+ 
++/* How many times the hardware sends a data frame before it gives up on it.
++ * With the air busy, a frame can take most of its 15 tries, holding up the
++ * station's later frames; fewer tries give up sooner and leave the loss to
++ * TCP. Management frames, beacons and frames to the PS queue keep 15.
++ */
++static unsigned int data_tx_count = 15;
++module_param(data_tx_count, uint, 0644);
++MODULE_PARM_DESC(data_tx_count, "Times a data frame is sent before the hardware gives up on it (1-31, 15 as stock)");
++
+ void mt76_connac2_mac_write_txwi(struct mt76_dev *dev, __le32 *txwi,
+ 				 struct sk_buff *skb, struct mt76_wcid *wcid,
+ 				 struct ieee80211_key_conf *key, int pid,
+@@ -521,6 +530,7 @@
+ 	bool inband_disc = !!(changed & (BSS_CHANGED_UNSOL_BCAST_PROBE_RESP |
+ 					 BSS_CHANGED_FILS_DISCOVERY));
+ 	bool amsdu_en = wcid->amsdu;
++	u32 tx_count = 15;
+ 
+ 	if (vif) {
+ 		struct mt76_vif_link *mvif = (struct mt76_vif_link *)vif->drv_priv;
+@@ -546,6 +556,9 @@
+ 		p_fmt = mt76_is_mmio(dev) ? MT_TX_TYPE_CT : MT_TX_TYPE_SF;
+ 		q_idx = wmm_idx * MT76_CONNAC_MAX_WMM_SETS +
+ 			mt76_connac_lmac_mapping(skb_get_queue_mapping(skb));
++		if (is_8023 ||
++		    ieee80211_is_data(((struct ieee80211_hdr *)skb->data)->frame_control))
++			tx_count = clamp_val(READ_ONCE(data_tx_count), 1, 31);
+ 
+ 		/* mt7915 WA only counts WED path */
+ 		if (is_mt7915(dev) && mtk_wed_device_active(&dev->mmio.wed))
+@@ -568,7 +581,7 @@
+ 	txwi[1] = cpu_to_le32(val);
+ 	txwi[2] = 0;
+ 
+-	val = FIELD_PREP(MT_TXD3_REM_TX_COUNT, 15);
++	val = FIELD_PREP(MT_TXD3_REM_TX_COUNT, tx_count);
+ 	if (!is_connac2(dev))
+ 		val |= MT_TXD3_SW_POWER_MGMT;
+ 	if (key)
+--- a/mt76.h
++++ b/mt76.h
+@@ -363,6 +363,7 @@
+ 	u32 tx_packets;		/* unit: MSDU */
+ 	u32 tx_retries;
+ 	u32 tx_failed;
++	u32 tx_attempts[5];	/* MPDUs sent 1, 2, 3-4, 5-8, 9+ times */
+ 	/* WED RX */
+ 	u64 rx_bytes;
+ 	u32 rx_packets;
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1593,11 +1593,34 @@
+ 
+ DEFINE_SHOW_ATTRIBUTE(mt7915_queues);
+ 
++/* How many times the station's MPDUs were sent before they were acked or
++ * given up on (tx-free events): long retry chains are what delays a
++ * station's frames when the air is busy. "failed": never acked.
++ */
++static int
++mt7915_sta_tx_attempts_show(struct seq_file *s, void *data)
++{
++	struct ieee80211_sta *sta = s->private;
++	struct mt76_sta_stats *st = &((struct mt7915_sta *)sta->drv_priv)->wcid.stats;
++	static const char * const name[] = { "1", "2", "3-4", "5-8", "9+" };
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(st->tx_attempts); i++)
++		seq_printf(s, "%s %u\n", name[i], READ_ONCE(st->tx_attempts[i]));
++	seq_printf(s, "failed %u\n", READ_ONCE(st->tx_failed));
++
++	return 0;
++}
++
++DEFINE_SHOW_ATTRIBUTE(mt7915_sta_tx_attempts);
++
+ void mt7915_sta_add_debugfs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			    struct ieee80211_sta *sta, struct dentry *dir)
+ {
+ 	debugfs_create_file("fixed_rate", 0600, dir, sta, &fops_fixed_rate);
+ 	debugfs_create_file("hw-queues", 0400, dir, sta, &mt7915_queues_fops);
++	debugfs_create_file("tx_attempts", 0400, dir, sta,
++			    &mt7915_sta_tx_attempts_fops);
+ }
+ 
+ #endif
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -924,6 +924,8 @@
+ 
+ 	wcid->stats.tx_retries += tx_retries;
+ 	wcid->stats.tx_failed += tx_retries + failed;
++	if (count)
++		wcid->stats.tx_attempts[min_t(u32, fls(count - 1), 4)]++;
+ }
+ 
+ static void
