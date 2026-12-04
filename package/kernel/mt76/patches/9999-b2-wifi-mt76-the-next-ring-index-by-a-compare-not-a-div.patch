@@ -1,0 +1,73 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: the next ring index by a compare, not a division
+
+Queueing a frame, taking one off an rx ring and completing one on a tx ring each computed the next ring index as (idx + 1) % q->ndesc. The ring size is a variable, so that is a division for every frame, and not every ring size is a power of two (the 1536-entry rx rings). mt76_queue_next() steps and wraps with a compare instead: the same index for any ring size.
+
+No test of its own: the DMA suites (mt76-dma, mt76-dma-rx) run it for every frame they queue and take off.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0158-wifi-mt76-the-next-ring-index-by-a-compare-not-a-div.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Inert on this hardware, and said so: every MT7986 ring size is a
+power of two (TX 512, RX/MCU 256, FWDL 128), where (idx+1) % ndesc and
+idx+1 == ndesc ? 0 : idx give the same value for every index. It
+matters for a 1536-entry ring (mt7996), not built here; no witness.
+
+---
+--- a/dma.c
++++ b/dma.c
+@@ -313,7 +313,7 @@
+ 	entry->buf = data;
+ 	entry->wcid = 0xffff;
+ 	entry->skip_buf1 = true;
+-	q->head = (q->head + 1) % q->ndesc;
++	q->head = mt76_queue_next(q, q->head);
+ 	q->queued++;
+ 
+ 	return idx;
+@@ -338,7 +338,7 @@
+ 		u32 buf0 = buf[0].addr, buf1 = 0;
+ 
+ 		idx = q->head;
+-		next = (q->head + 1) % q->ndesc;
++		next = mt76_queue_next(q, q->head);
+ 
+ 		desc = &q->desc[idx];
+ 		entry = &q->entry[idx];
+@@ -649,7 +649,7 @@
+ 		dma_rmb();
+ 	}
+ done:
+-	q->tail = (q->tail + 1) % q->ndesc;
++	q->tail = mt76_queue_next(q, q->tail);
+ 	q->queued--;
+ 
+ 	return mt76_dma_get_buf(dev, q, idx, len, info, more, drop, flush);
+--- a/mt76.h
++++ b/mt76.h
+@@ -2071,6 +2071,14 @@
+ 	return q->flags & MT_QFLAG_NPU;
+ }
+ 
++/* The ring index after @idx: a compare, not a division by a ring size that
++ * isn't a power of two everywhere (1536-entry rx rings)
++ */
++static inline u16 mt76_queue_next(struct mt76_queue *q, u16 idx)
++{
++	return ++idx == q->ndesc ? 0 : idx;
++}
++
+ static inline bool mt76_queue_is_npu_tx(struct mt76_queue *q)
+ {
+ 	return mt76_queue_is_npu(q) &&
+--- a/tx.c
++++ b/tx.c
+@@ -1077,7 +1077,7 @@
+ 		dev->drv->tx_complete_skb(dev, e);
+ 
+ 	spin_lock_bh(&q->lock);
+-	q->tail = (q->tail + 1) % q->ndesc;
++	q->tail = mt76_queue_next(q, q->tail);
+ 	q->queued--;
+ 	spin_unlock_bh(&q->lock);
+ }
