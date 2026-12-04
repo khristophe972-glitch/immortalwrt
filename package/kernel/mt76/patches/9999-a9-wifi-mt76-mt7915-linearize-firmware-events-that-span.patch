@@ -1,0 +1,80 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: linearize firmware events that span rx buffers
+
+A packet longer than one rx buffer (about 1.7 KB of data in a 2 KB page
+pool buffer) comes from mt76_dma_rx_process() as an skb with the later
+buffers attached as page fragments. rx_check doesn't see such packets;
+they go to mt7915_queue_rx_skb(), which hands skb->data and skb->len to
+the tx-free, tx status, MCU event and firmware monitor parsers. skb->len
+counts the fragments but only the first buffer follows skb->data, so the
+parsers read the skb's own shared info and whatever the next buffer
+held: for a tx-free event, as token ids to release. The tokens in the
+event's real tail were never released.
+
+A tx-free event can list up to 1023 MSDUs (MT_TX_FREE_MSDU_CNT), four
+bytes each, so it can need more than one buffer.
+
+Linearize every packet except data frames before parsing it, and count
+how often it happens in debugfs (rx_event_frags), so the router can show
+whether its firmware ever sends one.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0074-wifi-mt76-mt7915-linearize-firmware-events-that-span.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Our mt7915_queue_rx_skb() already refuses a first fragment shorter than the rx descriptor (9999-57); the linearization is inserted after the packet type is read, before @end is computed.
+
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1414,6 +1414,7 @@
+ 	debugfs_create_devm_seqfile(dev->mt76.dev, "twt_stats", dir,
+ 				    mt7915_twt_stats);
+ 	debugfs_create_file("rf_regval", 0600, dir, dev, &fops_rf_regval);
++	debugfs_create_u32("rx_event_frags", 0400, dir, &dev->rx_event_frags);
+ 	if (!is_mt7915(&dev->mt76))
+ 		debugfs_create_file("vow_atf", 0600, dir, dev, &fops_vow_atf);
+ 
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1143,7 +1143,7 @@
+ {
+ 	struct mt7915_dev *dev = container_of(mdev, struct mt7915_dev, mt76);
+ 	__le32 *rxd = (__le32 *)skb->data;
+-	__le32 *end = (__le32 *)&skb->data[skb->len];
++	__le32 *end;
+ 	enum rx_pkt_type type;
+ 
+ 	if (skb_headlen(skb) < sizeof(*rxd)) {
+@@ -1153,6 +1153,21 @@
+ 
+ 	type = le32_get_bits(rxd[0], MT_RXD0_PKT_TYPE);
+ 
++	/*
++	 * An event longer than one rx buffer arrives as page fragments
++	 * (mt76_add_fragment()), but everything below except data frames
++	 * parses skb->data for skb->len bytes.
++	 */
++	if (type != PKT_TYPE_NORMAL && skb_is_nonlinear(skb)) {
++		dev->rx_event_frags++;
++		if (skb_linearize(skb)) {
++			dev_kfree_skb(skb);
++			return;
++		}
++		rxd = (__le32 *)skb->data;
++	}
++	end = (__le32 *)&skb->data[skb->len];
++
+ 	switch (type) {
+ 	case PKT_TYPE_TXRX_NOTIFY:
+ 		mt7915_mac_tx_free(dev, skb->data, skb->len);
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -374,6 +374,8 @@
+ 		struct mt7915_rdd_report ring[MT7915_RDD_REPORTS];
+ 	} rdd_reports;
+ 	u32 ple1_sts;
++	/* firmware events that spanned several rx buffers */
++	u32 rx_event_frags;
+ 
+ 	bool dbdc_support;
+ 	bool flash_mode;
