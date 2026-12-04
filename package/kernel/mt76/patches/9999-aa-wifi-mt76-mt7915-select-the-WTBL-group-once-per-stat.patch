@@ -1,0 +1,57 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: select the WTBL group once per station poll
+
+mt7915_mac_sta_poll() reads three parts of a station's WTBL entry: its
+airtime counters (dw 20-27), the GI bits (dw 7) and the ack signal
+(dw 30). Each went through mt7915_mac_wtbl_lmac_addr(), which writes the
+group register (MT_WTBLON_TOP_WDUCR), with the same group each time. The
+poll runs after every tx-free event for each station on the poll list,
+so two of every three of those writes were for nothing.
+
+Select the group once, for the airtime counters, and address the other
+two words directly: nothing in between selects another group
+(mt7915_mac_wtbl_update() has its own register). The group register's
+other users still write it without a lock, as before; that only matters
+with stations in different groups (wcid 128 and up), and the selection
+now covers all of a station's reads rather than each one.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0104-wifi-mt76-mt7915-select-the-WTBL-group-once-per-stat.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Our mt7915_mac_sta_poll() has no 'if (!published) continue;' guard (that patch is not ported here), so the first hunk is only the new comment, applied on our site.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -127,7 +127,10 @@
+ 
+ 		idx = msta->wcid.idx;
+ 
+-		/* refresh peer's airtime reporting */
++		/* refresh peer's airtime reporting. This selects the WTBL
++		 * group of the station's entry, which the GI and ack signal
++		 * reads below use too: nothing in between selects another.
++		 */
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 20);
+ 
+ 		for (i = 0; i < IEEE80211_NUM_ACS; i++) {
+@@ -184,8 +187,7 @@
+ 		 * from per-sta counters directly.
+ 		 */
+ 		rate = &msta->wcid.rate;
+-		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 7);
+-		val = mt76_rr(dev, addr);
++		val = mt76_rr(dev, MT_WTBL_LMAC_OFFS(idx, 7));
+ 
+ 		switch (rate->bw) {
+ 		case RATE_INFO_BW_160:
+@@ -215,8 +217,7 @@
+ 		}
+ 
+ 		/* get signal strength of resp frames (CTS/BA/ACK) */
+-		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 30);
+-		val = mt76_rr(dev, addr);
++		val = mt76_rr(dev, MT_WTBL_LMAC_OFFS(idx, 30));
+ 
+ 		rssi[0] = to_rssi(GENMASK(7, 0), val);
+ 		rssi[1] = to_rssi(GENMASK(15, 8), val);
