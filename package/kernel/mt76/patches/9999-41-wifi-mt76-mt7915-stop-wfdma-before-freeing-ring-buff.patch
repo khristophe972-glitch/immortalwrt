@@ -1,0 +1,41 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: stop WFDMA before freeing ring buffers on reset
+
+mt7915_dma_reset() frees the tx and rx queue buffers before it disables
+WFDMA, and on a full reset after a firmware crash or MCU timeout nothing
+has stopped the engine yet on MT7986 (interrupts are only masked for
+PCIe devices). Rx DMA that is still running can then write into pages
+already returned to the allocator.
+
+Disable WFDMA and give it a moment to settle first, as
+mt7996_dma_reset() does.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0026-wifi-mt76-mt7915-stop-WFDMA-before-freeing-ring-buff.patch, plus an
+explicit <linux/delay.h> include (usleep_range is not otherwise declared
+through this file's include chain). No upstream equivalent.
+
+---
+--- a/mt7915/dma.c
++++ b/mt7915/dma.c
+@@ -1,5 +1,7 @@
+ // SPDX-License-Identifier: BSD-3-Clause-Clear
+ /* Copyright (C) 2020 MediaTek Inc. */
++
++#include <linux/delay.h>
+ 
+ #include "mt7915.h"
+ #include "../dma.h"
+@@ -593,6 +595,12 @@
+ 	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+ 	int i;
+ 
++	/* On a full reset nothing has stopped WFDMA yet: stop it before
++	 * freeing the buffers its descriptors still point to.
++	 */
++	mt7915_dma_disable(dev, false);
++	usleep_range(1000, 2000);
++
+ 	/* clean up hw queues */
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.phy.q_tx); i++) {
+ 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], true);
