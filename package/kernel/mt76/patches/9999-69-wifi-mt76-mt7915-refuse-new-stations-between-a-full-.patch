@@ -1,0 +1,112 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: refuse new stations between a full reset and the restart
+
+mt7915_mac_full_reset() clears the wcid table and mask, unlocks the
+driver mutex, and only then asks mac80211 to restart, which re-adds
+every station it knows from its own work, after mt7915_start(). A
+NEW_STATION from hostapd that was waiting for the mutex ran in between:
+it got wcid X and was published. mac80211's restart then added the same
+station again: mt7915_mac_sta_add() allocated a second index Y and
+re-initialised poll_list, and mt76_sta_add() re-initialised tx_list,
+list and pktid, all while still linked into the phy's tx list, the
+device's wcid list and the poll list. wcid[X] stayed published with its
+firmware entry; removing the station cleared only Y, so a later rx
+frame, tx-free or tx status for X used the freed station.
+
+Refuse station adds with -EBUSY on a band from the full reset until
+mt7915_start() runs for it; the association fails and the client
+retries it. Stations mac80211 re-adds come after the start.
+
+The reset also re-initialised dev->sta_rc_list while stations were
+still linked on it, so a station removed before the restart re-added it
+wrote its neighbours into the emptied head. Unlink them instead.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0078-wifi-mt76-mt7915-refuse-new-stations-between-a-full-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1563,6 +1563,19 @@
+ 	dev->twt.n_agrt = 0;
+ }
+ 
++/* Unlink the stations waiting for a rate update: the restarted firmware
++ * gets every station's rates again when mac80211 re-adds it.
++ */
++static void mt7915_mac_sta_rc_reset(struct mt7915_dev *dev)
++{
++	struct mt7915_sta *msta, *tmp;
++
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	list_for_each_entry_safe(msta, tmp, &dev->sta_rc_list, rc_list)
++		list_del_init(&msta->rc_list);
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++}
++
+ static void
+ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ {
+@@ -1602,13 +1615,22 @@
+ 
+ 	mt76_reset_device(&dev->mt76);
+ 
+-	INIT_LIST_HEAD(&dev->sta_rc_list);
++	mt7915_mac_sta_rc_reset(dev);
+ 	mt7915_mac_twt_reset(dev);
+ 
+ 	i = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7915_WTBL_STA);
+ 	dev->mt76.global_wcid.idx = i;
+ 	dev->recovery.hw_full_reset = false;
+ 
++	/*
++	 * mac80211's restart work re-adds every station it knows, after
++	 * mt7915_start(). A station hostapd adds before then would be added
++	 * twice (see mt7915_mac_sta_add()).
++	 */
++	dev->phy.restart_pending = true;
++	if (phy2)
++		phy2->restart_pending = true;
++
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	ieee80211_wake_queues(mt76_hw(dev));
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -102,6 +102,7 @@
+ 	flush_work(&dev->init_work);
+ 
+ 	mutex_lock(&dev->mt76.mutex);
++	mt7915_hw_phy(hw)->restart_pending = false;
+ 	ret = mt7915_run(hw);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -862,6 +863,16 @@
+ 	bool ext_phy = mvif->phy != &dev->phy;
+ 	int idx;
+ 
++	/*
++	 * Between a full reset and mac80211's restart: the restart re-adds
++	 * every station mac80211 has, this one included, and a second add
++	 * would allocate it a second wcid while the first stays published
++	 * and its lists are re-initialised while linked. The client retries
++	 * its association.
++	 */
++	if (mvif->phy->restart_pending)
++		return -EBUSY;
++
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+ 	    !is_mt7915(&dev->mt76) &&
+ 	    test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags))
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -241,6 +241,8 @@
+ 
+ 	bool sku_limit_en:1;
+ 	bool sku_path_en:1;
++	/* full reset done, mac80211's restart not yet: no new stations */
++	bool restart_pending:1;
+ 
+ #ifdef CONFIG_NL80211_TESTMODE
+ 	struct {
