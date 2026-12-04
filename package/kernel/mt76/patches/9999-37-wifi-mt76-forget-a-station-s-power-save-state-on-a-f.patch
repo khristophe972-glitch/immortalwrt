@@ -1,0 +1,35 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: forget a station's power save state on a full
+ reset
+
+With MT_DRV_HW_PS_BUFFERING (mt7915, mt7996) MT_WCID_FLAG_PS follows the
+firmware's PS sync events, and while it's set mt76_txq_send_burst() gives
+the firmware one frame per AC, only once the station has no airtime
+pending. mt76_reset_device() left the flag as it was, and mac80211's
+restart re-adds the same station with the same wcid. The restarted
+firmware has every station awake and reports only changes, so a station
+that was dozing at the reset stayed limited to one frame in flight after
+it woke, until it dozed and woke again; one that then stays awake stays
+slow. Clear the flag there for those drivers.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0087-wifi-mt76-forget-a-station-s-power-save-state-on-a-f.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -856,6 +856,13 @@
+ 			continue;
+ 
+ 		wcid->sta = 0;
++		/*
++		 * The restarted firmware has every station awake and reports
++		 * only changes, so a station dozing now would stay limited to
++		 * one frame in flight once mac80211 re-adds it.
++		 */
++		if (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING)
++			clear_bit(MT_WCID_FLAG_PS, &wcid->flags);
+ 		rcu_assign_pointer(dev->wcid[i], NULL);
+ 		mt76_wcid_cleanup(dev, wcid);
+ 	}
