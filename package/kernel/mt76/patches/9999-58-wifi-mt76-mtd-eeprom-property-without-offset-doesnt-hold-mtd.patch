@@ -1,0 +1,51 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: an mtd-eeprom property without its offset doesn't hold the MTD device
+
+mt76_get_of_data_from_mtd() took the MTD device the phandle names, then
+refused a mediatek,mtd-eeprom property of one cell without giving it back:
+the device's driver module could never be unloaded after that. And a
+property of 5 to 7 bytes passed the check, so the offset was read past its
+end.
+
+The property is checked for both cells (phandle and offset) before the
+device is taken.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0163-wifi-mt76-an-mtd-eeprom-property-without-its-offset-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent:
+mainline takes the MTD device before the size check and still reads the
+offset of a 5-to-7-byte property. Not exercised on the GL-MT6000, whose
+DTS reads the EEPROM through the nvmem-cells "eeprom" cell; this is
+hardening of shared code (the only in-tree mediatek,mtd-eeprom user is
+the econet en751627 DTS, not built here).
+
+---
+--- a/eeprom.c
++++ b/eeprom.c
+@@ -59,6 +59,14 @@
+ 	if (!np)
+ 		return -EINVAL;
+ 
++	/* the phandle and the offset in the partition, before the MTD
++	 * device is held: the error path below gives back only the node
++	 */
++	if (size < 2 * sizeof(*list)) {
++		ret = -EINVAL;
++		goto out_put_node;
++	}
++
+ 	part = of_get_property(np, "label", NULL);
+ 	if (!part)
+ 		part = np->name;
+@@ -69,11 +77,6 @@
+ 		goto out_put_node;
+ 	}
+ 
+-	if (size <= sizeof(*list)) {
+-		ret = -EINVAL;
+-		goto out_put_node;
+-	}
+-
+ 	offset += be32_to_cpup(list);
+ 	ret = mtd_read(mtd, offset, len, &retlen, eep);
+ 	put_mtd_device(mtd);
