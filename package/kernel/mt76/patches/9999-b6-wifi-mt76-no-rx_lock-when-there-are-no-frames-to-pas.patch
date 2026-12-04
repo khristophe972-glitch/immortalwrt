@@ -1,0 +1,26 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: no rx_lock when there are no frames to pass on
+
+mt76_rx_complete() took dev->rx_lock even with no frames to pass on: after every NAPI poll of a ring that carries only events (tx-free, TX status), and after a reorder timeout that releases nothing. It returns at once now when there are none.
+
+No test of its own: nothing changes for frames, and mt76-core-rx passes frames through it.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0162-wifi-mt76-no-rx_lock-when-there-are-no-frames-to-pas.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Adapted to our mt76_rx_complete(): it declares the rx status before nskb, so the early return is inserted before the lock.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1636,6 +1636,10 @@
+ 	struct sk_buff *skb, *tmp;
+ 	LIST_HEAD(list);
+ 
++	/* a tx-free or other event-only poll: no frames, no rx_lock */
++	if (skb_queue_empty(frames))
++		return;
++
+ 	spin_lock(&dev->rx_lock);
+ 	while ((skb = __skb_dequeue(frames)) != NULL) {
+ 		struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
