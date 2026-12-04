@@ -1,0 +1,51 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: wed: no flow is bound while the host still holds WED's tokens
+
+When the first flow is bound to a radio, the Ethernet driver has mt76
+give the upper half of the tx tokens to WED: mt76_wed_offload_enable()
+halves the host's range and waits a second for the host's frames that
+still hold tokens of that half to come back. If they didn't, it returned
+1. The Ethernet driver takes only a negative value for a failure:
+mtk_wed_flow_add() counted no flow for it, mtk_flow_offload_replace()
+bound the flow all the same, and WED began handing out tokens the host's
+frames still had. A tx-free event for WED's frame then freed the host's,
+still mapped for the hardware, and the flow count was one short from
+then on, so the host got all the tokens back while a flow was still
+bound.
+
+A timeout is an error now, -EAGAIN, and the host has all of its tokens
+again as with no flow bound: the flow stays on the host's path, and the
+next one tries again.
+
+It takes more than half of the tokens out at once, 4096 frames in the
+hardware, so it is rare.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0152-wifi-mt76-wed-no-flow-is-bound-while-the-host-still-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/wed.c
++++ b/wed.c
+@@ -109,7 +109,20 @@
+ 	dev->token_size = wed->wlan.token_start;
+ 	spin_unlock_bh(&dev->token_lock);
+ 
+-	return !wait_event_timeout(dev->tx_wait, !dev->wed_token_count, HZ);
++	if (wait_event_timeout(dev->tx_wait, !dev->wed_token_count, HZ))
++		return 0;
++
++	/* Frames the host sent with tokens of WED's half are still in the
++	 * hardware. WED must not hand those tokens out as well: a tx-free
++	 * event for its frame would free the host's, still mapped. So no flow
++	 * is bound this time (the caller takes only a negative value for
++	 * that), and the host has all the tokens again.
++	 */
++	spin_lock_bh(&dev->token_lock);
++	dev->token_size = dev->drv->token_size;
++	spin_unlock_bh(&dev->token_lock);
++
++	return -EAGAIN;
+ }
+ EXPORT_SYMBOL_GPL(mt76_wed_offload_enable);
+ 
