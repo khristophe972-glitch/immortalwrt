@@ -1,0 +1,184 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: mt7915: hold the rate update of a station in
+ power save
+
+At each STA_REC_RA the firmware clears every stop reason of the TX
+queue of the wlan index. It also clears the power save reason, and it
+stops the queue again only at the next enter. mt7915_mac_sta_rc_work()
+sends STA_REC_RA for a sleeping station too, so its frames go out while
+it sleeps and are lost. Reachable via a channel width change, an
+Operating Mode Notification and mt7915_set_bitrate_mask().
+
+Keep the update of a station in power save in the work. Send it when
+the PS state clears: at the leave, a TWT add or an L1 recovery. An
+SMPS change of a sleeping station waits too.
+
+While the update waits, PS-Poll and U-APSD deliveries use the old rate
+state. Whether the hardware limits the width to the channel is not
+read. A fixed rate from user space reaches a sleeping station at its
+wake. An enter that the host did not see before the send can still
+restart the queue once.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Link: https://patch.msgid.link/20261125173616.3776951-2-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+[adapted to the fork's power save record: the work keeps the update of a
+ station the firmware reports dozing without a TWT agreement
+ (msta->ps.dozing), as the fork sets MT_WCID_FLAG_PS only while it holds
+ a station's frames; mt7915_mac_sta_rc_release() queues it again from
+ the PS sync event's wake, mt7915_mcu_sta_ps_update() and
+ mt7915_mcu_sta_ps_wake(), and not for a station the firmware doesn't
+ have again yet after a full reset; with a KUnit test]
+(cherry picked from commit 5b32ba1479a4e1c4838db58a21b4ab007040caf7)
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0215-wifi-mt76-mt7915-hold-the-rate-update-of-a-station-i.patch,
+its KUnit part dropped (we do not build tests/).
+Upstream: Felix Fietkau (20261125173616.3776951-2, cherry picked from
+5b32ba1479a4).
+The adaptation to the fork's power save record applies as is: msta->ps.dozing
+is what 9999-ce adds, twt.flowid_mask is the pin's, and
+mt7915_mcu_sta_ps_set(), _sta_ps_wake() and _sta_ps_update() are the ones
+9999-d6 leaves. The record reaches the hold through _sta_ps_set(); the public
+mt7915_mcu_sta_ps_record() wrapper still has no non-test caller.
+Acts on a station the firmware reports dozing without a TWT agreement: its
+STA_REC_RA (an Operating Mode Notification, set_bitrate_mask) waits until it
+wakes, instead of letting the firmware restart its queue while it sleeps and
+send to it unheard. The update goes at the PS sync event's wake, at an
+agreement beginning or ending (a teardown leaves it held: the release checks
+the hold again), and after an L1 recovery. Witness: debugfs ps (dozing 1) with
+a rate change kept; it goes when the station wakes; tx_attempts/retries stay
+flat while it sleeps. Without a dozing station, nothing changes.
+Limits: a STA_REC_RA sent directly - mt7915_sta_update_bw() at a BSS width
+change on the application, the sta_state and 4-address paths, debugfs
+fixed_rate - doesn't wait. An enter the host sees between the work's check and
+its command still lets the update go (the commit's caveat covers only an enter
+the host didn't see). A wake event lost with no L1 leaves the update waiting
+until the station is heard from or re-added; changed isn't cleared by a reset
+or a re-add, so one redundant update can go then.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2340,6 +2340,13 @@
+ 	while (!list_empty(&list)) {
+ 		msta = list_first_entry(&list, struct mt7915_sta, rc_list);
+ 		list_del_init(&msta->rc_list);
++
++		/* kept, with its changes, until it wakes:
++		 * mt7915_mac_sta_rc_release()
++		 */
++		if (mt7915_sta_rc_held(msta))
++			continue;
++
+ 		changed = msta->changed;
+ 		msta->changed = 0;
+ 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+@@ -2364,6 +2371,35 @@
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
++/* A rate update that mt7915_mac_sta_rc_work() kept for a dozing station goes
++ * now, as it is awake again (or has a TWT agreement). Called after the PS
++ * record has changed, not under its lock: the work reads the record under
++ * sta_poll_lock, so it either sees the change or leaves the station off the
++ * list for this to put back.
++ */
++void mt7915_mac_sta_rc_release(struct mt7915_dev *dev, struct mt7915_sta *msta)
++{
++	bool queue;
++
++	if (mt7915_sta_rc_held(msta))
++		return;
++
++	/* Not for a station the firmware doesn't have: after a full reset,
++	 * until mac80211 adds it again (mt7915_mac_sta_add() starts its list
++	 * entry afresh, which must not be on the list then), as
++	 * mt7915_sta_rc_update().
++	 */
++	spin_lock_bh(&dev->mt76.sta_poll_lock);
++	queue = msta->wcid.sta && msta->changed &&
++		list_empty(&msta->rc_list);
++	if (queue)
++		list_add_tail(&msta->rc_list, &dev->sta_rc_list);
++	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++
++	if (queue)
++		ieee80211_queue_work(msta->vif->phy->mt76->hw, &dev->rc_work);
++}
++
+ void mt7915_mac_work(struct work_struct *work)
+ {
+ 	struct mt7915_phy *phy;
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -658,6 +658,9 @@
+ 	mt76_sta_ps_transition(&dev->mt76, &msta->wcid,
+ 			       mt7915_mcu_sta_ps_hold(msta, dozing));
+ 	spin_unlock_bh(&msta->ps.lock);
++
++	if (!dozing)
++		mt7915_mac_sta_rc_release(dev, msta);
+ }
+ 
+ void mt7915_mcu_sta_ps_record(struct mt7915_sta *msta, bool dozing)
+@@ -675,6 +678,8 @@
+ 	if (test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags))
+ 		mt76_sta_ps_transition(&dev->mt76, &msta->wcid, false);
+ 	spin_unlock_bh(&msta->ps.lock);
++
++	mt7915_mac_sta_rc_release(dev, msta);
+ }
+ 
+ static void
+@@ -718,6 +723,9 @@
+ 	if (hold != test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags))
+ 		mt76_sta_ps_transition(&dev->mt76, &msta->wcid, hold);
+ 	spin_unlock_bh(&msta->ps.lock);
++
++	/* an agreement that began lets a kept rate update go */
++	mt7915_mac_sta_rc_release(dev, msta);
+ }
+ 
+ static void
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -204,8 +204,9 @@
+ 		struct mt7915_twt_flow flow[MT7915_MAX_STA_TWT_AGRT];
+ 	} twt;
+ 
+-	/* power save as the firmware reports it, for debugfs (tx doesn't
+-	 * look at it): set by the PS sync events, read by the "ps" file
++	/* power save as the firmware reports it: set by the PS sync events,
++	 * read by the "ps" file and the rate control work (tx doesn't look
++	 * at it)
+ 	 */
+ 	struct {
+ 		spinlock_t lock;
+@@ -217,6 +218,19 @@
+ 	} ps;
+ };
+ 
++/*
++ * At each STA_REC_RA the firmware clears every reason it has stopped a
++ * station's TX queue for, power save among them, and stops it again only at
++ * the station's next doze: an update sent while the station dozes lets the
++ * frames the firmware holds for it go out unheard. The rate control work
++ * keeps it until the station wakes. A station with a TWT agreement isn't
++ * kept: the firmware reports it dozing outside its wake periods.
++ */
++static inline bool mt7915_sta_rc_held(struct mt7915_sta *msta)
++{
++	return READ_ONCE(msta->ps.dozing) && !READ_ONCE(msta->twt.flowid_mask);
++}
++
+ struct mt7915_vif_cap {
+ 	bool ht_ldpc:1;
+ 	bool vht_ldpc:1;
+@@ -789,6 +803,7 @@
+ void mt7915_mac_reset_work(struct work_struct *work);
+ void mt7915_mac_dump_work(struct work_struct *work);
+ void mt7915_mac_sta_rc_work(struct work_struct *work);
++void mt7915_mac_sta_rc_release(struct mt7915_dev *dev, struct mt7915_sta *msta);
+ void mt7915_mac_update_stats(struct mt7915_phy *phy);
+ void mt7915_mac_twt_teardown_flow(struct mt7915_dev *dev,
+ 				  struct mt7915_sta *msta,
