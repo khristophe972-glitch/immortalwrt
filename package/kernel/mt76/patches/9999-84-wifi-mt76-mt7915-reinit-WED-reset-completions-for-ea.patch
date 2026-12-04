@@ -1,0 +1,28 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: reinit WED reset completions for each cycle
+
+wed_reset and wed_reset_complete were initialised once. A cycle that
+failed or timed out left a completion behind, which ended the next
+cycle's wait immediately and let WED DMA restart while the ethernet
+side was still resetting. Reinitialise both before triggering the SER.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0031-wifi-mt76-mt7915-reinit-wed-reset-completions-for-ea.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -612,6 +612,12 @@
+ 	if (test_and_set_bit(MT76_STATE_WED_RESET, &mphy->state))
+ 		return -EBUSY;
+ 
++	/* drop completions left over from an earlier cycle that failed or
++	 * timed out, they would end this cycle's waits immediately
++	 */
++	reinit_completion(&mdev->mmio.wed_reset);
++	reinit_completion(&mdev->mmio.wed_reset_complete);
++
+ 	ret = mt7915_mcu_set_ser(dev, SER_RECOVER, SER_SET_RECOVER_L1,
+ 				 mphy->band_idx);
+ 	if (ret)
