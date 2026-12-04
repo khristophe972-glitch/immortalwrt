@@ -1,0 +1,51 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: no frame counted in flight for a wcid that's
+ being published
+
+wcid->non_aql_packets counts a station's frames in the hardware that
+mac80211's airtime accounting doesn't cover (management frames, null
+frames). It goes up when such a frame is queued and down when its
+completion finds the wcid by its index.
+
+A full reset can leave it one too high. mt7915_mac_restart() clears
+MT76_RESET and lets the tx worker run again before mt76_reset_device()
+unpublishes the stations, so a management frame that waited in a
+station's tx_pending through the firmware's hang can be sent in between
+and counted, and its completion then finds no wcid. The station, and
+its counter, outlive the reset, and nothing ever set the counter back.
+
+With frames held for dozing stations (MT_DRV_HW_PS_BUFFERING),
+mt76_txq_send_burst() and mt76_txq_schedule_list() hold a station's
+frames back while this count is at MT_MAX_NON_AQL_PKT (16). A count left
+over from the previous firmware does not block a station on its own, but
+nothing ever sets it back: it biases the accounting, and once it reaches
+that ceiling the station gets no frame at all, so no TIM bit either,
+until it happens to wake by itself, for as long as it stays associated.
+
+mt76_wcid_init() sets the count to zero.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0137-wifi-mt76-no-frame-counted-in-flight-for-a-wcid-that.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1742,6 +1742,17 @@
+ {
+ 	wcid->hw_key_idx = -1;
+ 	wcid->phy_idx = band_idx;
++	/*
++	 * Nothing is in flight for a wcid about to be published. For a station
++	 * mac80211 re-adds after a full reset this isn't 0 by itself: the tx
++	 * worker runs again before the reset unpublishes the stations, and a
++	 * management frame it sent one from tx_pending in between was counted,
++	 * while its completion found no wcid to count it off. Left to
++	 * accumulate, it would keep the station from ever getting a frame
++	 * while it dozes (the MT_MAX_NON_AQL_PKT test), for as long as it
++	 * stays associated.
++	 */
++	atomic_set(&wcid->non_aql_packets, 0);
+ 
+ 	INIT_LIST_HEAD(&wcid->tx_list);
+ 	skb_queue_head_init(&wcid->tx_pending);
