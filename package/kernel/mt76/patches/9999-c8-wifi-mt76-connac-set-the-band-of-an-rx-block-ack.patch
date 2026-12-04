@@ -1,0 +1,111 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: connac: set the band of an RX block ack
+ scoreboard reset
+
+mt76_connac_mcu_wtbl_ba_tlv() leaves band_idx of the recipient WTBL_BA
+TLV at 0. The firmware takes the band of the RX block ack scoreboard
+reset from this field alone. A session start or stop of a station on
+band 1 thus resets the scoreboard entry of band 0. The entry on band 1
+gets no reset.
+
+Reachable via mt7915_ampdu_action() for every station of a band 1 phy.
+
+Pass the band of the station's interface with the TLV. mt7615 keeps
+band 0, because its firmware's use of the field is not known.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Link: https://patch.msgid.link/20261123134920.154270-19-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+(cherry picked from commit 05e54cdbe3910fbddc87fc61b37a4d0052afd2bd)
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0205-wifi-mt76-connac-set-the-band-of-an-RX-block-ack-sco.patch.
+Upstream: Felix Fietkau (20261123134920.154270-19, cherry picked from
+05e54cdbe391). Active on band 1 (5 GHz here), for every RX BA session of a 5 GHz
+station: the scoreboard reset now lands on its own band instead of
+band 0. mt7615 keeps band 0 (its firmware's use of the field is not
+known). No dedicated counter; tx_stats' BA miss count is the closest.
+
+---
+--- a/mt76_connac_mcu.c
++++ b/mt76_connac_mcu.c
+@@ -1148,8 +1148,8 @@
+ 
+ void mt76_connac_mcu_wtbl_ba_tlv(struct mt76_dev *dev, struct sk_buff *skb,
+ 				 struct ieee80211_ampdu_params *params,
+-				 bool enable, bool tx, void *sta_wtbl,
+-				 void *wtbl_tlv)
++				 bool enable, bool tx, u8 band_idx,
++				 void *sta_wtbl, void *wtbl_tlv)
+ {
+ 	struct wtbl_ba *ba;
+ 	struct tlv *tlv;
+@@ -1171,6 +1171,7 @@
+ 		ba->rst_ba_tid = params->tid;
+ 		ba->rst_ba_sel = RST_BA_MAC_TID_MATCH;
+ 		ba->rst_ba_sb = 1;
++		ba->band_idx = band_idx;
+ 	}
+ 
+ 	if (!is_connac_v1(dev)) {
+@@ -1356,8 +1357,8 @@
+ 	if (IS_ERR(wtbl_hdr))
+ 		return PTR_ERR(wtbl_hdr);
+ 
+-	mt76_connac_mcu_wtbl_ba_tlv(dev, skb, params, enable, tx, sta_wtbl,
+-				    wtbl_hdr);
++	mt76_connac_mcu_wtbl_ba_tlv(dev, skb, params, enable, tx,
++				    mvif->band_idx, sta_wtbl, wtbl_hdr);
+ 
+ 	ret = mt76_connac_mcu_sta_wed_update(dev, skb);
+ 	if (ret) {
+--- a/mt7615/mcu.c
++++ b/mt7615/mcu.c
+@@ -795,7 +795,7 @@
+ 		return PTR_ERR(wtbl_hdr);
+ 
+ 	mt76_connac_mcu_wtbl_ba_tlv(&dev->mt76, skb, params, enable, true,
+-				    NULL, wtbl_hdr);
++				    0, NULL, wtbl_hdr);
+ 
+ 	err = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_EXT_CMD(WTBL_UPDATE), true);
+@@ -843,7 +843,7 @@
+ 		return PTR_ERR(wtbl_hdr);
+ 
+ 	mt76_connac_mcu_wtbl_ba_tlv(&dev->mt76, skb, params, enable, false,
+-				    NULL, wtbl_hdr);
++				    0, NULL, wtbl_hdr);
+ 
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_EXT_CMD(WTBL_UPDATE), true);
+@@ -966,7 +966,7 @@
+ 		return PTR_ERR(wtbl_hdr);
+ 
+ 	mt76_connac_mcu_wtbl_ba_tlv(&dev->mt76, skb, params, enable, tx,
+-				    sta_wtbl, wtbl_hdr);
++				    0, sta_wtbl, wtbl_hdr);
+ 
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_EXT_CMD(STA_REC_UPDATE), true);
+@@ -1200,7 +1200,7 @@
+ 		return PTR_ERR(wtbl_hdr);
+ 
+ 	mt76_connac_mcu_wtbl_ba_tlv(&dev->mt76, skb, params, enable, false,
+-				    sta_wtbl, wtbl_hdr);
++				    0, sta_wtbl, wtbl_hdr);
+ 
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_UNI_CMD(STA_REC_UPDATE), true);
+--- a/mt76_connac_mcu.h
++++ b/mt76_connac_mcu.h
+@@ -2038,8 +2038,8 @@
+ 				 void *wtbl_tlv, bool ht_ldpc, bool vht_ldpc);
+ void mt76_connac_mcu_wtbl_ba_tlv(struct mt76_dev *dev, struct sk_buff *skb,
+ 				 struct ieee80211_ampdu_params *params,
+-				 bool enable, bool tx, void *sta_wtbl,
+-				 void *wtbl_tlv);
++				 bool enable, bool tx, u8 band_idx,
++				 void *sta_wtbl, void *wtbl_tlv);
+ void mt76_connac_mcu_sta_ba_tlv(struct sk_buff *skb,
+ 				struct ieee80211_ampdu_params *params,
+ 				bool enable, bool tx);
