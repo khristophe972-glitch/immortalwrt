@@ -1,0 +1,39 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: serialize station statistics queries with resets
+
+mt7915_sta_statistics() sends MCU queries that wait for a reply without
+holding dev->mt76.mutex. During a full reset the firmware is reloaded
+under that mutex after MT76_MCU_RESET has been cleared, so a station
+dump at that moment queues a query in the middle of the firmware
+download, times out, and makes the restart attempt fail and retry.
+
+Take the mutex around the queries.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0027-wifi-mt76-mt7915-serialize-station-statistics-querie.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -1354,6 +1354,11 @@
+ 	struct rate_info *txrate = &msta->wcid.rate;
+ 	struct rate_info rxrate = {};
+ 
++	/* serialize the MCU queries with mt7915_mac_full_reset(), which
++	 * reloads the firmware with this mutex held
++	 */
++	mutex_lock(&phy->dev->mt76.mutex);
++
+ 	if (!mt7915_mcu_get_rx_rate(phy, vif, sta, &rxrate)) {
+ 		sinfo->rxrate = rxrate;
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BITRATE);
+@@ -1404,6 +1409,8 @@
+ 		}
+ 	}
+ 
++	mutex_unlock(&phy->dev->mt76.mutex);
++
+ 	sinfo->tx_failed = msta->wcid.stats.tx_failed;
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
+ 
