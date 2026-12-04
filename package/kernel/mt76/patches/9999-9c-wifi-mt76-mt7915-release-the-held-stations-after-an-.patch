@@ -1,0 +1,55 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: release the held stations after an L1 recovery
+
+The firmware reports a station's power save state only when it changes,
+and the driver holds back the frames of a station reported dozing. An L1
+recovery stops NAPI and then resets the rx rings with the events still
+in them: an event saying that a station woke can be lost. That station
+would stay held, at one frame in flight per AC, while it is awake.
+
+An L1 recovery now releases the holds once the rings are reset: a
+station that does doze then has its frames buffered by the firmware, as
+without the hold, until its next event.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0138-wifi-mt76-mt7915-release-the-held-stations-after-an-.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1598,6 +1598,26 @@
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ }
+ 
++/* An L1 recovery resets the rx rings with whatever events were still in them,
++ * a station's wake-up among them maybe, and the firmware reports only changes.
++ * A station held since then would stay at one frame in flight for as long as it
++ * stays awake. None is held after it: for one that does doze, the firmware
++ * buffers as it does without the hold, until its next event.
++ */
++static void mt7915_mac_ps_release(struct mt7915_dev *dev)
++{
++	int i;
++
++	rcu_read_lock();
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct mt76_wcid *wcid = rcu_dereference(dev->mt76.wcid[i]);
++
++		if (wcid && test_bit(MT_WCID_FLAG_PS, &wcid->flags))
++			mt76_sta_ps_transition(&dev->mt76, wcid, false);
++	}
++	rcu_read_unlock();
++}
++
+ static void
+ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ {
+@@ -1774,6 +1794,7 @@
+ 	mt7915_dma_reset(dev, false);
+ 
+ 	mt7915_mac_reset_tokens(dev);
++	mt7915_mac_ps_release(dev);
+ 
+ 	mt76_wr(dev, MT_MCU_INT_EVENT, MT_MCU_INT_EVENT_DMA_INIT);
+ 	if (!mt7915_wait_reset_state(dev, MT_MCU_CMD_RECOVERY_DONE))
