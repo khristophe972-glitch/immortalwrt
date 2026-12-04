@@ -1,0 +1,29 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: republish the global wcid after a full reset
+
+mt76_reset_device() clears dev->wcid[], and mt7915_mac_full_reset()
+only reallocated the global wcid's index without publishing it again,
+unlike probe. Status requests for frames sent through the global wcid
+were then reported as not acked and lookups for its index failed.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0028-wifi-mt76-mt7915-republish-the-global-wcid-after-a-f.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1631,7 +1631,12 @@
+ 	mt7915_mac_twt_reset(dev);
+ 
+ 	i = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7915_WTBL_STA);
+-	dev->mt76.global_wcid.idx = i;
++	if (i >= 0) {
++		dev->mt76.global_wcid.idx = i;
++		/* mt76_reset_device() unpublished it */
++		rcu_assign_pointer(dev->mt76.wcid[i],
++				   &dev->mt76.global_wcid);
++	}
+ 	dev->recovery.hw_full_reset = false;
+ 
+ 	/*
