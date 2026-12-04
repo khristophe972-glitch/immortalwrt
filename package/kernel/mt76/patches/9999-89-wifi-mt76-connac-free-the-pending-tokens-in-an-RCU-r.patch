@@ -1,0 +1,36 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: connac: free the pending tokens in an RCU read section
+
+mt76_connac2_txwi_free() looks up the station of a frame it isn't given
+one for with __mt76_wcid_ptr(), an rcu_dereference(). The tx-free path
+calls it inside the rx poll's rcu_read_lock(); mt76_connac2_tx_token_put()
+(full reset, unregister) calls it under spin_lock_bh(&dev->token_lock)
+only. With BH off that's already a read-side section to RCU, but lockdep
+doesn't count it and reports suspicious RCU usage.
+
+Take rcu_read_lock() around the loop.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0109-wifi-mt76-connac-free-the-pending-tokens-in-an-RCU-r.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1250,12 +1250,16 @@
+ 	int id;
+ 
+ 	spin_lock_bh(&dev->token_lock);
++	/* txwi_free() looks up each frame's station, as the rx poll's
++	 * tx-free path does in its RCU read section */
++	rcu_read_lock();
+ 	idr_for_each_entry(&dev->token, txwi, id) {
+ 		mt76_connac2_txwi_free(dev, txwi, NULL, NULL);
+ 		dev->token_count--;
+ 		if (dev->num_phy > 1 && dev->phys[txwi->phy_idx])
+ 			dev->phys[txwi->phy_idx]->tokens--;
+ 	}
++	rcu_read_unlock();
+ 	dev->wed_token_count = 0;
+ 	spin_unlock_bh(&dev->token_lock);
+ 	idr_destroy(&dev->token);
