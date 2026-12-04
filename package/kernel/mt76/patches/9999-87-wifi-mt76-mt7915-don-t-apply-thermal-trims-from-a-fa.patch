@@ -1,0 +1,53 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: don't apply thermal trims from a failed efuse read
+
+mt7986_wmac_adie_thermal_cal() applied the thermal ADC trims when the
+efuse read failed ("ret || enabled"), from a data word the read never
+filled in, and lost the error. And mt7986_wmac_adie_efuse_read() left
+the caller's word as it was when the efuse said the word isn't valid,
+so its callers tested an uninitialised word, or the previous word they
+read, for their enable bits.
+
+Return the error, and read a word that isn't valid as 0 (nothing
+enabled). Boards whose efuse words read back valid see no change.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0051-wifi-mt76-mt7915-don-t-apply-thermal-trims-from-a-fa.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/soc.c
++++ b/mt7915/soc.c
+@@ -142,6 +142,8 @@
+ 	if (FIELD_GET(MT_ADIE_EFUSE_VALID_MASK, val) == 1)
+ 		ret = mt76_wmac_spi_read(dev, adie, MT_ADIE_EFUSE_RDATA0,
+ 					 data);
++	else
++		*data = 0;	/* not programmed: no enable bit set */
+ 
+ 	return ret;
+ }
+@@ -390,7 +392,10 @@
+ 
+ 	ret = mt7986_wmac_adie_efuse_read(dev, adie, MT_ADIE_THADC_ANALOG,
+ 					  &data);
+-	if (ret || FIELD_GET(MT_ADIE_ANA_EN_MASK, data)) {
++	if (ret)
++		return ret;
++
++	if (FIELD_GET(MT_ADIE_ANA_EN_MASK, data)) {
+ 		val = FIELD_GET(MT_ADIE_VRPI_SEL_EFUSE_MASK, data);
+ 		ret = mt76_wmac_spi_rmw(dev, adie, MT_ADIE_RG_TOP_THADC_BG,
+ 					MT_ADIE_VRPI_SEL_CR_MASK,
+@@ -408,7 +413,10 @@
+ 
+ 	ret = mt7986_wmac_adie_efuse_read(dev, adie, MT_ADIE_THADC_SLOP,
+ 					  &data);
+-	if (ret || FIELD_GET(MT_ADIE_ANA_EN_MASK, data)) {
++	if (ret)
++		return ret;
++
++	if (FIELD_GET(MT_ADIE_ANA_EN_MASK, data)) {
+ 		val = FIELD_GET(MT_ADIE_LDO_CTRL_EFUSE_MASK, data);
+ 
+ 		return mt76_wmac_spi_rmw(dev, adie, MT_ADIE_RG_TOP_THADC,
