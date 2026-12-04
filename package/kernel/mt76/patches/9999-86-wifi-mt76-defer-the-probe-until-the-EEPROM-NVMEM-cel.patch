@@ -1,0 +1,40 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: defer the probe until the EEPROM NVMEM cell is ready
+
+mt76_eeprom_init() turned every error from the device tree lookup into
+"no EEPROM in the device tree", including -EPROBE_DEFER from an
+"eeprom" NVMEM cell whose provider hasn't probed yet. The driver then
+went on with efuse or the default EEPROM file, i.e. without the board's
+calibration data, instead of trying again once the cell is there. The
+GL-MT6000 takes its EEPROM from such a cell, on an eMMC partition.
+
+Pass -EPROBE_DEFER on; all callers already return negative values, and
+mt7915 now cleans up after a failed init.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0050-wifi-mt76-defer-the-probe-until-the-EEPROM-NVMEM-ce.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/eeprom.c
++++ b/eeprom.c
+@@ -551,11 +551,18 @@
+ int
+ mt76_eeprom_init(struct mt76_dev *dev, int len)
+ {
++	int ret;
++
+ 	dev->eeprom.size = len;
+ 	dev->eeprom.data = devm_kzalloc(dev->dev, len, GFP_KERNEL);
+ 	if (!dev->eeprom.data)
+ 		return -ENOMEM;
+ 
+-	return !mt76_get_of_eeprom(dev, dev->eeprom.data, len);
++	ret = mt76_get_of_eeprom(dev, dev->eeprom.data, len);
++	/* the EEPROM is there, its NVMEM provider just hasn't probed yet */
++	if (ret == -EPROBE_DEFER)
++		return ret;
++
++	return !ret;
+ }
+ EXPORT_SYMBOL_GPL(mt76_eeprom_init);
