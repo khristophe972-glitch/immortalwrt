@@ -1,0 +1,109 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: ignore backwards channel MIB counters
+
+mt7915_mcu_get_chan_mib_info() adds GET_MIB_INFO airtime with a bare
+unsigned subtract. The counters are not monotonic. On an MT7981
+(Zyxel NWA50AX Pro, OpenWrt 25.12.5, ~3 days up) 5 GHz tx survey
+time read 18446743827918618 ms, which is 2^64/1000 minus 245790934 ms.
+That is one wrapped subtract of a counter that stepped backwards by
+~2.458e11 us. Later samples were sane (5 GHz tx +5192 ms and 2.4 GHz
+busy +8299 ms over ~99 s) and only added to the wrapped total.
+
+mac80211 exports the total as survey time in milliseconds (div by
+1000). hostapd_single_channel_get_survey() updates BSS Load only when
+channel_time is both newer and greater than channel_time_busy, so
+utilization freezes at the last value from before the wrap.
+
+mt7915_mac_sta_poll() already records a zero delta when a per-STA
+airtime counter does not advance, and keeps the new value as the
+baseline. Do the same for the four channel accumulators. A counter
+that does not go backwards still contributes cur - prev.
+
+Not clamped to the ktime since survey_time. mt76_update_survey()
+advances that stamp even when GET_MIB_INFO fails, the command's
+timeout is 2*HZ, and a failure does not move state_ts. The next good
+sample is then a real multi-second delta, and a clamp would drop it.
+
+Closes: https://github.com/openwrt/mt76/issues/1135
+Assisted-by: Grok (xAI)
+Signed-off-by: Jason Russell <me@jasonrussell.io>
+(cherry picked from commit 7f811b5cd4b6c27b1d60e44bad338a949b0e5421)
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0111-wifi-mt76-mt7915-ignore-backwards-channel-MIB-counte.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -3442,6 +3442,26 @@
+ 	return 0;
+ }
+ 
++/*
++ * GET_MIB_INFO airtime counters are not monotonic. A bare unsigned
++ * subtract wraps to ~2^64 when one steps backwards, and chan_state
++ * keeps that value because later samples are sane and only add to it.
++ * mt7915_mac_sta_poll() already records a zero delta when a per-STA
++ * counter does not advance, then keeps the new value as the baseline.
++ * Same here. Do not clamp to the ktime since survey_time: that stamp
++ * moves on in mt76_update_survey() even when this command fails, and
++ * GET_MIB_INFO is allowed 2*HZ, so the next good delta can be a real
++ * multi-second step.
++ */
++static u64
++mt7915_mib_delta(u64 cur, u64 prev)
++{
++	if (cur < prev)
++		return 0;
++
++	return cur - prev;
++}
++
+ int mt7915_mcu_get_chan_mib_info(struct mt7915_phy *phy, bool chan_switch)
+ {
+ 	struct mt76_channel_state *state = phy->mt76->chan_state;
+@@ -3451,7 +3471,7 @@
+ 	struct sk_buff *skb;
+ 	static const u32 *offs;
+ 	int i, ret, len, offs_cc;
+-	u64 cc_tx;
++	u64 cc_tx, cc_rx, cc_bss_rx, cc_busy;
+ 
+ 	/* strict order */
+ 	if (is_mt7915(&dev->mt76)) {
+@@ -3502,20 +3522,22 @@
+ 		cc_tx = __res_u64(1);
+ 	}
+ 
+-	if (chan_switch)
+-		goto out;
+-
+-	state->cc_tx += cc_tx - state_ts->cc_tx;
+-	state->cc_bss_rx += __res_u64(2) - state_ts->cc_bss_rx;
+-	state->cc_rx += __res_u64(2) + __res_u64(3) - state_ts->cc_rx;
+-	state->cc_busy += __res_u64(0) + cc_tx + __res_u64(2) + __res_u64(3) -
+-			  state_ts->cc_busy;
++	cc_bss_rx = __res_u64(2);
++	cc_rx = cc_bss_rx + __res_u64(3);
++	cc_busy = __res_u64(0) + cc_tx + cc_rx;
++
++	if (!chan_switch) {
++		state->cc_tx += mt7915_mib_delta(cc_tx, state_ts->cc_tx);
++		state->cc_bss_rx += mt7915_mib_delta(cc_bss_rx,
++						     state_ts->cc_bss_rx);
++		state->cc_rx += mt7915_mib_delta(cc_rx, state_ts->cc_rx);
++		state->cc_busy += mt7915_mib_delta(cc_busy, state_ts->cc_busy);
++	}
+ 
+-out:
+ 	state_ts->cc_tx = cc_tx;
+-	state_ts->cc_bss_rx = __res_u64(2);
+-	state_ts->cc_rx = __res_u64(2) + __res_u64(3);
+-	state_ts->cc_busy = __res_u64(0) + cc_tx + __res_u64(2) + __res_u64(3);
++	state_ts->cc_bss_rx = cc_bss_rx;
++	state_ts->cc_rx = cc_rx;
++	state_ts->cc_busy = cc_busy;
+ #undef __res_u64
+ 
+ 	dev_kfree_skb(skb);
