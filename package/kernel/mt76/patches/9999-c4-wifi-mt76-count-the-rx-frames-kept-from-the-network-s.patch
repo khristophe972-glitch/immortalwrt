@@ -1,0 +1,180 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: count the rx frames kept from the network stack
+
+A frame whose PN doesn't advance, or that the hardware flagged with an
+ICV or MIC error, goes to monitor interfaces only, and one in 802.3
+format is freed. Nothing counted these, so a burst of them was
+invisible.
+
+Count them per phy, once per MPDU, under rx_lock: a replay when
+mt76_check_ccmp_pn() marked it, ICV otherwise. debugfs mt76/rx_drops
+shows the totals since the driver loaded. mt76_rx_drop_report() logs
+one line at most once a minute with the frames dropped since its last
+line, and nothing when there were none; mt7915 calls it from mac_work
+with the survey update. Frames that go through count nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0209-wifi-mt76-count-the-rx-frames-kept-from-the-network-.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Observable: debugfs mt76/rx_drops (replay, icv) and at most one log line a
+minute when frames were kept.
+
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -787,7 +787,7 @@
+ 		} eht;
+ 	};
+ 
+-	u8 amsdu:1, first_amsdu:1, last_amsdu:1, skip_pn_check:1;
++	u8 amsdu:1, first_amsdu:1, last_amsdu:1, skip_pn_check:1, pn_replay:1;
+ 	u8 rate_idx;
+ 	u8 nss:5, band:3;
+ 	u8 chains;
+@@ -942,6 +942,19 @@
+ 		u16 wcid_idx;	/* the head's station, to check it's still there */
+ 	} rx_amsdu[__MT_RXQ_MAX];
+ 
++	/*
++	 * rx frames kept from the network stack: a PN replay, or one the
++	 * hardware flagged (ICV or MIC error). Written under dev->rx_lock;
++	 * debugfs rx_drops and mt76_rx_drop_report() read them.
++	 */
++	struct {
++		u64 replay;
++		u64 icv;
++		u64 last_replay;
++		u64 last_icv;
++		unsigned long last_report;
++	} rx_drop;
++
+ 	struct mt76_freq_range_power *frp;
+ 
+ 	struct {
+@@ -1859,6 +1872,7 @@
+ 			   struct napi_struct *napi);
+ void mt76_rx_aggr_reorder(struct sk_buff *skb, struct sk_buff_head *frames);
+ void mt76_check_ccmp_pn(struct sk_buff *skb);
++bool mt76_rx_drop_report(struct mt76_phy *phy);
+ void mt76_testmode_tx_pending(struct mt76_phy *phy);
+ void mt76_queue_tx_complete(struct mt76_dev *dev, struct mt76_queue *q,
+ 			    struct mt76_queue_entry *e);
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2352,6 +2352,7 @@
+ 		mt7915_mac_sta_poll(phy->dev);
+ 		mt7915_mac_update_stats(phy);
+ 		mt7915_mac_severe_check(phy);
++		mt76_rx_drop_report(mphy);
+ 
+ 		if (phy->dev->muru_debug && ++phy->muru_work_count >= 20) {
+ 			phy->muru_work_count = 0;
+--- a/debugfs.c
++++ b/debugfs.c
+@@ -103,6 +103,17 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_seq_puts_array);
+ 
++/* the frames kept from the network stack since the driver loaded */
++static int mt76_rx_drops_show(struct seq_file *s, void *data)
++{
++	struct mt76_phy *phy = s->private;
++
++	seq_printf(s, "replay %llu\nicv %llu\n",
++		   READ_ONCE(phy->rx_drop.replay), READ_ONCE(phy->rx_drop.icv));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt76_rx_drops);
++
+ struct dentry *
+ mt76_register_debugfs_fops(struct mt76_phy *phy,
+ 			   const struct file_operations *ops)
+@@ -123,6 +134,7 @@
+ 		debugfs_create_blob("otp", 0400, dir, &dev->otp);
+ 	debugfs_create_devm_seqfile(dev->dev, "rx-queues", dir,
+ 				    mt76_rx_queues_read);
++	debugfs_create_file("rx_drops", 0400, dir, phy, &mt76_rx_drops_fops);
+ 
+ 	return dir;
+ }
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -444,6 +444,7 @@
+ 
+ 	INIT_LIST_HEAD(&phy->tx_list);
+ 	spin_lock_init(&phy->tx_lock);
++	phy->rx_drop.last_report = jiffies;
+ 	INIT_DELAYED_WORK(&phy->roc_work, mt76_roc_complete_work);
+ 	INIT_DELAYED_WORK(&phy->scan_work, mt76_scan_work);
+ 
+@@ -1458,6 +1459,7 @@
+ 		     sizeof(status->iv));
+ 	if (ret <= 0) {
+ 		status->flag |= RX_FLAG_ONLY_MONITOR;
++		status->pn_replay = true;
+ 		return;
+ 	}
+ 
+@@ -1628,6 +1630,51 @@
+ 	ieee80211_sta_ps_transition(sta, ps);
+ }
+ 
++/* a frame that won't reach the network stack, counted once per MPDU */
++static void
++mt76_rx_count_drop(struct mt76_dev *dev, struct mt76_rx_status *status)
++{
++	struct mt76_phy *phy = mt76_dev_phy(dev, status->phy_idx);
++
++	/* rx_lock is held: the only writer */
++	if (status->pn_replay)
++		WRITE_ONCE(phy->rx_drop.replay, phy->rx_drop.replay + 1);
++	else
++		WRITE_ONCE(phy->rx_drop.icv, phy->rx_drop.icv + 1);
++}
++
++#define MT76_RX_DROP_REPORT	(60 * HZ)
++
++/*
++ * At most once a minute, one kernel log line for the frames dropped since
++ * the last one, and nothing when there were none. Called from the driver's
++ * periodic work; returns whether it logged.
++ */
++bool mt76_rx_drop_report(struct mt76_phy *phy)
++{
++	unsigned long now = jiffies;
++	u64 replay, icv;
++
++	if (time_before(now, phy->rx_drop.last_report + MT76_RX_DROP_REPORT))
++		return false;
++
++	replay = READ_ONCE(phy->rx_drop.replay) - phy->rx_drop.last_replay;
++	icv = READ_ONCE(phy->rx_drop.icv) - phy->rx_drop.last_icv;
++	phy->rx_drop.last_replay += replay;
++	phy->rx_drop.last_icv += icv;
++	phy->rx_drop.last_report = now;
++
++	if (!replay && !icv)
++		return false;
++
++	dev_info(phy->dev->dev,
++		 "%s: %llu rx frames dropped in the last %u s (replay %llu, ICV %llu)\n",
++		 wiphy_name(phy->hw->wiphy), replay + icv,
++		 MT76_RX_DROP_REPORT / HZ, replay, icv);
++	return true;
++}
++EXPORT_SYMBOL_GPL(mt76_rx_drop_report);
++
+ void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
+ 		      struct napi_struct *napi)
+ {
+@@ -1648,6 +1695,8 @@
+ 
+ 		mt76_check_ccmp_pn(skb);
+ 		only_monitor = status->flag & RX_FLAG_ONLY_MONITOR;
++		if (only_monitor)
++			mt76_rx_count_drop(dev, status);
+ 		if (only_monitor && (status->flag & RX_FLAG_8023)) {
+ 			dev_kfree_skb(skb);
+ 			continue;
