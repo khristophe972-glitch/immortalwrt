@@ -1,0 +1,29 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: order rx descriptor reads after the DMA done check
+
+mt76_dma_dequeue() checks MT_DMA_CTL_DMA_DONE and mt76_dma_get_buf()
+then reads the length, info and buf1 words of the same descriptor, with
+nothing ordering the loads. Descriptor rings are coherent DMA memory,
+which on non-coherent SoCs such as MT7986 is mapped as normal
+non-cacheable memory, where loads may be reordered: the other fields
+could be read before the device's final write to them.
+
+Add the dma_rmb() Documentation/memory-barriers.txt prescribes after
+seeing the ownership bit.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0023-wifi-mt76-order-rx-descriptor-reads-after-the-DMA-do.patch, its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+
+---
+--- a/dma.c
++++ b/dma.c
+@@ -645,6 +645,8 @@
+ 			 !(q->desc[idx].ctrl & cpu_to_le32(MT_DMA_CTL_M_DONE)))
+ 			return NULL;
+ #endif
++		/* read the rest of the descriptor only after DMA_DONE */
++		dma_rmb();
+ 	}
+ done:
+ 	q->tail = (q->tail + 1) % q->ndesc;
