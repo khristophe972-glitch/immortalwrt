@@ -1,0 +1,93 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: ask again for a tx BA session that never came up
+
+mt76_connac2_tx_check_aggr() sets the TID's bit in wcid->ampdu_state
+before ieee80211_start_tx_ba_session() and clears it only when that call
+fails or at TX_STOP_* in the driver's ampdu_action. mac80211 queues the
+start for its BA work (tid_start_tx), and __ieee80211_stop_tx_ba_session()
+frees a start the work hasn't picked up yet without calling the driver.
+That happens on a PTK rekey without extended key ID (key.c tears the
+sessions down under BLOCK_BA) and on a DELBA from the station in that
+window. The bit then stays set, nothing asks again, and the TID sends
+every frame on its own until the station reassociates.
+
+Remember when the session was asked for (mt76_txq.aggr_asked) and ask
+again when it still isn't up 2 s later (twice mac80211's ADDBA response
+timeout; a normal setup is done well within it). The bit stays set
+whatever the answer: mac80211 refuses a request while a session is
+starting or up (-EAGAIN) and keeps its own back-off, so this costs one
+call per TID every 2 s while a session is pending or refused, and
+nothing once it is up (the driver sets mtxq->aggr at TX_OPERATIONAL;
+mt7915 does — mt7996, which shares this helper, never sets it, so there
+the retry keeps one refused call per TID every 2 s while the session is
+up). A first request mac80211 refuses still clears the bit, as before.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0098-wifi-mt76-ask-again-for-a-tx-BA-session-that-never-c.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -436,6 +436,7 @@
+ 	u16 agg_ssn;
+ 	bool send_bar;
+ 	bool aggr;
++	unsigned long aggr_asked;	/* jiffies: last tx BA session request */
+ };
+ 
+ /* data0 */
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1154,9 +1154,15 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_connac2_mac_fill_rx_rate);
+ 
++/* a tx BA session asked for and not up this long is asked for again: twice
++ * mac80211's ADDBA response timeout
++ */
++#define MT76_CONNAC_AGGR_RETRY	(2 * HZ)
++
+ void mt76_connac2_tx_check_aggr(struct ieee80211_sta *sta, __le32 *txwi)
+ {
+ 	struct mt76_wcid *wcid;
++	struct mt76_txq *mtxq;
+ 	u16 fc, tid;
+ 	u32 val;
+ 
+@@ -1173,10 +1179,31 @@
+ 		return;
+ 
+ 	wcid = (struct mt76_wcid *)sta->drv_priv;
+-	if (!test_and_set_bit(tid, &wcid->ampdu_state)) {
+-		if (ieee80211_start_tx_ba_session(sta, tid, 0))
+-			clear_bit(tid, &wcid->ampdu_state);
+-	}
++	mtxq = (struct mt76_txq *)sta->txq[tid]->drv_priv;
++	if (test_and_set_bit(tid, &wcid->ampdu_state)) {
++		/*
++		 * Asked for already. When a session is torn down before
++		 * mac80211's BA work picked up the start (a PTK rekey without
++		 * extended key ID, the station's DELBA), mac80211 drops the
++		 * start without a driver call and the bit stays set: no
++		 * aggregation on this TID until the station reassociates. Ask
++		 * again when nothing came of the last request. The bit stays:
++		 * mac80211 refuses a request while a session is starting or
++		 * up (-EAGAIN) and keeps its own back-off.
++		 */
++		if (READ_ONCE(mtxq->aggr) ||
++		    time_before(jiffies, READ_ONCE(mtxq->aggr_asked) +
++					 MT76_CONNAC_AGGR_RETRY))
++			return;
++
++		WRITE_ONCE(mtxq->aggr_asked, jiffies);
++		ieee80211_start_tx_ba_session(sta, tid, 0);
++		return;
++	}
++
++	WRITE_ONCE(mtxq->aggr_asked, jiffies);
++	if (ieee80211_start_tx_ba_session(sta, tid, 0))
++		clear_bit(tid, &wcid->ampdu_state);
+ }
+ EXPORT_SYMBOL_GPL(mt76_connac2_tx_check_aggr);
+ 
