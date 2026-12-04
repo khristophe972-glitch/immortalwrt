@@ -1,0 +1,56 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: schedule a station's txqs on the hw it belongs to
+
+mt76_tx_check_non_aql() re-armed a station's txqs on dev->hw. With DBDC
+chips such as MT7986 the second band is a separate ieee80211_hw, so a
+station on it was put on band 0's active txq list, under band 0's
+active_txq_lock, while band 1's mac80211 kept using the same txq with
+its own. mt76_txq_schedule_list() then switched phy to the station's
+and kept calling ieee80211_next_txq() on the other hw for the rest of
+the pass.
+
+Re-arm on the station's own hw, and keep iterating the hw the
+scheduling round was started on.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0032-wifi-mt76-schedule-a-station-s-txqs-on-the-hw-it-bel.patch.
+No upstream equivalent. Our tree already carried the per-station phy
+switch of 9999-18 (wcid_phy, phy = wcid_phy) in
+mt76_txq_schedule_list(); the last hunk is applied on that shape, only
+the hw captured at entry changes. With the 9999-18 guard in place
+(phy->hw != wcid_phy->hw -> continue) the captured hw equals phy->hw at
+every iteration, so that hunk is inert here: it only matters if the
+guard goes away, e.g. on a multi-radio rewrite upstream. The first hunk
+(mt76_tx_check_non_aql()) is the one that acts on this hardware.
+
+---
+--- a/tx.c
++++ b/tx.c
+@@ -284,7 +284,8 @@
+ 		if (!sta->txq[i])
+ 			continue;
+ 
+-		ieee80211_schedule_txq(dev->hw, sta->txq[i]);
++		ieee80211_schedule_txq(mt76_phy_hw(dev, wcid->phy_idx),
++				       sta->txq[i]);
+ 	}
+ }
+ 
+@@ -657,6 +658,7 @@
+ static int
+ mt76_txq_schedule_list(struct mt76_phy *phy, enum mt76_txq_id qid)
+ {
++	struct ieee80211_hw *hw = phy->hw;
+ 	struct mt76_dev *dev = phy->dev;
+ 	struct ieee80211_txq *txq;
+ 	struct mt76_txq *mtxq;
+@@ -668,7 +670,8 @@
+ 		int n_frames = 0;
+ 		struct mt76_phy *wcid_phy;
+ 
+-		txq = ieee80211_next_txq(phy->hw, qid);
++		/* keep iterating the hw that schedule_start() was called on */
++		txq = ieee80211_next_txq(hw, qid);
+ 		if (!txq)
+ 			break;
+ 
