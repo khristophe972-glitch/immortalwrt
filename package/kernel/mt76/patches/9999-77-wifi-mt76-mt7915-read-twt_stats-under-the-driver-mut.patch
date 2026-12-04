@@ -1,0 +1,51 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: read twt_stats under the driver mutex
+
+The twt_stats debugfs file walked dev->twt_list with
+list_for_each_entry_rcu() under rcu_read_lock(), but nothing about the
+list is RCU: flows are added and removed with plain list ops under the
+driver mutex (mac.c), and a flow is part of its station
+(msta->twt.flow[]), which mac80211 can free once the flow is torn down
+at disassociation, with no grace period. A read at that moment could
+follow a freed flow, or, after list_del_init(), one that points at
+itself and never reaches the list head. Take the mutex instead; the
+file prints at most 16 rows.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0097-wifi-mt76-mt7915-read-twt_stats-under-the-driver-mut.patch, its
+KUnit part dropped (we do not build tests/), as is the
+tests/debugfs-test.c include it adds. The debugfs part of
+pesa1234/openwrt next-r4.12.0.rss.mtk 2016 (MediaTek).
+
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1309,11 +1309,17 @@
+ 	struct mt7915_dev *dev = dev_get_drvdata(s->private);
+ 	struct mt7915_twt_flow *iter;
+ 
+-	rcu_read_lock();
++	/*
++	 * twt_list is changed with plain list ops under the driver mutex
++	 * (list_del_init() points a flow at itself, so an RCU walker on it
++	 * never reaches the head), and a flow is part of its station, which
++	 * may be freed with no grace period after the flow is unlinked.
++	 */
++	mutex_lock(&dev->mt76.mutex);
+ 
+ 	seq_puts(s, "     wcid |       id |    flags |      exp | mantissa");
+ 	seq_puts(s, " | duration |            tsf |\n");
+-	list_for_each_entry_rcu(iter, &dev->twt_list, list)
++	list_for_each_entry(iter, &dev->twt_list, list)
+ 		seq_printf(s,
+ 			"%9d | %8d | %5c%c%c%c | %8d | %8d | %8d | %14lld |\n",
+ 			iter->wcid, iter->id,
+@@ -1324,7 +1330,7 @@
+ 			iter->exp, iter->mantissa,
+ 			iter->duration, iter->tsf);
+ 
+-	rcu_read_unlock();
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return 0;
+ }
