@@ -1,0 +1,36 @@
+From: khristophe972-glitch <khristophe972@gmail.com>
+Subject: [PATCH] wifi: mt76: mt7915: check the tx-free header length before reading it
+
+mt7915_mac_tx_free() reads free->txd and free->ctrl before any length
+check. Its v0 twin got the check in 9999-57 (from OddBlueDog 0187),
+which left this handler with the same out-of-bounds read of up to four
+bytes on a short descriptor. Refuse a buffer shorter than the tx-free
+header, as v0 does.
+
+No upstream equivalent: the source of 9999-57 guards only
+mt7915_mac_tx_free_v0().
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -931,7 +931,7 @@
+ 	void *end = data + len;
+ 	bool v3, wake = false;
+ 	u16 total, count = 0;
+-	u32 txd = le32_to_cpu(free->txd);
++	u32 txd;
+ 	__le32 *cur_info;
+ 	/* an MPDU header's station, count and status, until the MSDU after it
+ 	 * says which frame they are of
+@@ -940,6 +940,11 @@
+ 	bool mpdu_failed = false;
+ 	u32 mpdu_count = 0;
+ 
++	if (len < sizeof(*free))
++		return;
++
++	txd = le32_to_cpu(free->txd);
++
+ 	mt7915_mac_tx_free_prepare(dev);
+ 
+ 	total = le16_get_bits(free->ctrl, MT_TX_FREE_MSDU_CNT);
