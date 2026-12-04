@@ -1,0 +1,68 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: an AP's null frame to its station waits in its AC queue
+
+hostapd checks a station silent for ap_max_inactivity with a poll, a
+null frame through nl80211 probe_client, and disassociates it if no ACK
+comes within AP_DISASSOC_DELAY (3 s). With no mgmt txq, mac80211 hands
+it to mt76_tx(), and mt76_txq_schedule_pending_wcid() put every frame
+without data that isn't a bufferable MMPDU on the PS queue, sent at once
+on ALTX without PS buffering: a dozing station doesn't hear it, though
+it would have woken for it at the next beacon had it waited.
+
+With PS buffering in the hardware, a null frame an AP sends one of its
+stations now stays in its AC queue like data, and the firmware holds it
+until the station wakes.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0120-wifi-mt76-an-AP-s-null-frame-to-its-station-waits-in.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/tx.c
++++ b/tx.c
+@@ -737,6 +737,36 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_txq_schedule);
+ 
++/*
++ * Whether a frame without data for a station may wait in the station's AC
++ * queue, buffered by the hardware while the station dozes, rather than go
++ * out at once on the PS queue (ALTX, no PS buffering): a bufferable
++ * management frame, and with PS buffering in the hardware also a null
++ * frame an AP sends its station. That one is hostapd's inactivity poll
++ * (nl80211 probe_client): on ALTX a dozing station misses it, though it
++ * would wake for it at the next beacon, and hostapd disassociates it "due
++ * to inactivity". A station that has left doesn't ACK it either way.
++ */
++static bool
++mt76_tx_ps_bufferable(struct mt76_dev *dev, struct mt76_wcid *wcid,
++		      struct sk_buff *skb)
++{
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	struct ieee80211_vif *vif = info->control.vif;
++
++	if (ieee80211_is_bufferable_mmpdu(skb))
++		return true;
++
++	if (!(dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) || !wcid->sta ||
++	    !vif || vif->type != NL80211_IFTYPE_AP ||
++	    (info->control.flags & IEEE80211_TX_CTRL_PS_RESPONSE))
++		return false;
++
++	return ieee80211_is_nullfunc(hdr->frame_control) ||
++	       ieee80211_is_qos_nullfunc(hdr->frame_control);
++}
++
+ static int
+ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
+ 			       struct sk_buff_head *head)
+@@ -757,7 +787,7 @@
+ 		    !(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+ 		    !ieee80211_is_data_present(hdr->frame_control) &&
+ 		    (!(wcid->tx_info & MT_WCID_TX_INFO_SET) ||
+-		     !ieee80211_is_bufferable_mmpdu(skb) ||
++		     !mt76_tx_ps_bufferable(dev, wcid, skb) ||
+ 		     ieee80211_is_deauth(hdr->frame_control) ||
+ 		     ieee80211_is_disassoc(hdr->frame_control) ||
+ 		     head == &wcid->tx_offchannel))
