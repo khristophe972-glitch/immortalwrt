@@ -1,0 +1,171 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: check rx descriptor linear bounds before reading
+
+mt7915_mac_fill_rx() dereferences the base RXD dwords without checking
+that 24 bytes are linear in the skb, and for RXD groups 4, 1 and 2 it
+reads descriptor fields (and updates phy->ampdu_ref and rx_ampdu_ts)
+before checking the length. The group checks also compare against
+skb->len instead of skb_headlen(skb), which does not guard linear reads
+when a frame carries page fragments. mt7915_rx_check(),
+mt7915_queue_rx_skb(), mt7915_mac_tx_free_v0() and
+mt7915_mac_fill_rx_vector() likewise read their leading header words
+before checking the input length.
+
+Verify linear buffer lengths before reading each RXD, group and event
+header.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0187-wifi-mt76-mt7915-check-rx-descriptor-linear-bounds-b.patch, its
+KUnit part dropped (we do not build tests/). Adapted: our pin does not
+carry mt76_record_rx_if(); the two header guards are placed at the top
+of mt7915_rx_check() and mt7915_queue_rx_skb(), before their first read
+of the descriptor type. Needs 9999-56.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -270,11 +270,7 @@
+ 	struct ieee80211_supported_band *sband;
+ 	__le32 *rxd = (__le32 *)skb->data;
+ 	__le32 *rxv = NULL;
+-	u32 rxd0 = le32_to_cpu(rxd[0]);
+-	u32 rxd1 = le32_to_cpu(rxd[1]);
+-	u32 rxd2 = le32_to_cpu(rxd[2]);
+-	u32 rxd3 = le32_to_cpu(rxd[3]);
+-	u32 rxd4 = le32_to_cpu(rxd[4]);
++	u32 rxd0, rxd1, rxd2, rxd3, rxd4;
+ 	u32 csum_mask = MT_RXD0_NORMAL_IP_SUM | MT_RXD0_NORMAL_UDP_TCP_SUM;
+ 	bool unicast, insert_ccmp_hdr = false;
+ 	u8 remove_pad, amsdu_info;
+@@ -289,6 +285,15 @@
+ 
+ 	memset(status, 0, sizeof(*status));
+ 
++	if (skb_headlen(skb) < 6 * sizeof(__le32))
++		return -EINVAL;
++
++	rxd0 = le32_to_cpu(rxd[0]);
++	rxd1 = le32_to_cpu(rxd[1]);
++	rxd2 = le32_to_cpu(rxd[2]);
++	rxd3 = le32_to_cpu(rxd[3]);
++	rxd4 = le32_to_cpu(rxd[4]);
++
+ 	if ((rxd1 & MT_RXD1_NORMAL_BAND_IDX) && !phy->mt76->band_idx) {
+ 		mphy = dev->mt76.phys[MT_BAND1];
+ 		if (!mphy)
+@@ -357,21 +362,27 @@
+ 
+ 	rxd += 6;
+ 	if (rxd1 & MT_RXD1_NORMAL_GROUP_4) {
+-		u32 v0 = le32_to_cpu(rxd[0]);
+-		u32 v2 = le32_to_cpu(rxd[2]);
++		u32 v0, v2;
++
++		if ((u8 *)(rxd + 4) - skb->data >= skb_headlen(skb))
++			return -EINVAL;
++
++		v0 = le32_to_cpu(rxd[0]);
++		v2 = le32_to_cpu(rxd[2]);
+ 
+ 		fc = cpu_to_le16(FIELD_GET(MT_RXD6_FRAME_CONTROL, v0));
+ 		qos_ctl = FIELD_GET(MT_RXD8_QOS_CTL, v2);
+ 		seq_ctrl = FIELD_GET(MT_RXD8_SEQ_CTRL, v2);
+ 
+ 		rxd += 4;
+-		if ((u8 *)rxd - skb->data >= skb->len)
+-			return -EINVAL;
+ 	}
+ 
+ 	if (rxd1 & MT_RXD1_NORMAL_GROUP_1) {
+ 		u8 *data = (u8 *)rxd;
+ 
++		if ((u8 *)(rxd + 4) - skb->data >= skb_headlen(skb))
++			return -EINVAL;
++
+ 		if (status->flag & RX_FLAG_DECRYPTED) {
+ 			switch (FIELD_GET(MT_RXD1_NORMAL_SEC_MODE, rxd1)) {
+ 			case MT_CIPHER_AES_CCMP:
+@@ -396,11 +407,12 @@
+ 			}
+ 		}
+ 		rxd += 4;
+-		if ((u8 *)rxd - skb->data >= skb->len)
+-			return -EINVAL;
+ 	}
+ 
+ 	if (rxd1 & MT_RXD1_NORMAL_GROUP_2) {
++		if ((u8 *)(rxd + 2) - skb->data >= skb_headlen(skb))
++			return -EINVAL;
++
+ 		status->timestamp = le32_to_cpu(rxd[0]);
+ 		status->flag |= RX_FLAG_MACTIME_START;
+ 
+@@ -418,8 +430,6 @@
+ 		}
+ 
+ 		rxd += 2;
+-		if ((u8 *)rxd - skb->data >= skb->len)
+-			return -EINVAL;
+ 	}
+ 
+ 	/* RXD Group 3 - P-RXV */
+@@ -429,7 +439,7 @@
+ 
+ 		rxv = rxd;
+ 		rxd += 2;
+-		if ((u8 *)rxd - skb->data >= skb->len)
++		if ((u8 *)rxd - skb->data >= skb_headlen(skb))
+ 			return -EINVAL;
+ 
+ 		v0 = le32_to_cpu(rxv[0]);
+@@ -447,7 +457,7 @@
+ 		/* RXD Group 5 - C-RXV */
+ 		if (rxd1 & MT_RXD1_NORMAL_GROUP_5) {
+ 			rxd += 18;
+-			if ((u8 *)rxd - skb->data >= skb->len)
++			if ((u8 *)rxd - skb->data >= skb_headlen(skb))
+ 				return -EINVAL;
+ 		}
+ 
+@@ -572,6 +582,9 @@
+ 	u8 snr;
+ 	int i;
+ 
++	if (skb_headlen(skb) < 26 * sizeof(__le32))
++		goto out;
++
+ 	band_idx = le32_get_bits(rxv_hdr[1], MT_RXV_HDR_BAND_IDX);
+ 	if (band_idx && !phy->mt76->band_idx) {
+ 		phy = mt7915_ext_phy(dev);
+@@ -1028,6 +1041,9 @@
+ 	bool wake = false;
+ 	u8 i, count;
+ 
++	if (len < sizeof(*free))
++		return;
++
+ 	mt7915_mac_tx_free_prepare(dev);
+ 
+ 	count = FIELD_GET(MT_TX_FREE_MSDU_CNT_V0, le16_to_cpu(free->ctrl));
+@@ -1091,6 +1107,9 @@
+ 	__le32 *end = (__le32 *)&rxd[len / 4];
+ 	enum rx_pkt_type type;
+ 
++	if (len < sizeof(*rxd))
++		return false;
++
+ 	type = le32_get_bits(rxd[0], MT_RXD0_PKT_TYPE);
+ 
+ 	switch (type) {
+@@ -1120,6 +1139,11 @@
+ 	__le32 *end = (__le32 *)&skb->data[skb->len];
+ 	enum rx_pkt_type type;
+ 
++	if (skb_headlen(skb) < sizeof(*rxd)) {
++		dev_kfree_skb(skb);
++		return;
++	}
++
+ 	type = le32_get_bits(rxd[0], MT_RXD0_PKT_TYPE);
+ 
+ 	switch (type) {
