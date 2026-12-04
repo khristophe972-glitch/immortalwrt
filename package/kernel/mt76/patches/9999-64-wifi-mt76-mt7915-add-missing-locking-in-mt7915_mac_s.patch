@@ -1,0 +1,38 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: add missing locking in mt7915_mac_sta_rc_work()
+
+mt7915_mac_sta_rc_work() drops sta_poll_lock and then uses the station
+and its vif to send rate control and SMPS updates to the firmware.
+Station removal runs under dev->mt76.mutex and only takes the station
+off sta_rc_list, so it doesn't wait for an update that is already in
+progress and mac80211 can free the station while the work still uses
+it.
+
+Hold dev->mt76.mutex for the duration of the work, as
+mt7996_mac_sta_rc_work() already does.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0009-wifi-mt76-mt7915-add-missing-locking-in-mt7915_mac_s.patch, its
+KUnit part dropped (we do not build tests/). No upstream equivalent.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -2131,6 +2131,8 @@
+ 	u32 changed;
+ 	LIST_HEAD(list);
+ 
++	mutex_lock(&dev->mt76.mutex);
++
+ 	spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 	list_splice_init(&dev->sta_rc_list, &list);
+ 
+@@ -2156,6 +2158,8 @@
+ 	}
+ 
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
++
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ void mt7915_mac_work(struct work_struct *work)
