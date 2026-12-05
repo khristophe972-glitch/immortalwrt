@@ -1,0 +1,99 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: the agreed reorder window, slots rounded up
+ apart
+
+0124 rounded the BA window itself up to a power of two, to keep the
+slots of two in-window sequence numbers apart at the 4096 wrap. That
+also moved the point where the window slides: a transmitter that gave a
+frame up without a BAR (or whose BAR was lost) moves on as soon as it
+sends past its own window, and with a window of 65 rounded to 128 the
+reorder buffer held the next 63 frames back until its timeout (40-100
+ms) instead.
+
+Keep the agreed window (tid->win) for sliding it, and the rounded-up
+count (tid->size) for the slots only. A window of 0, which nothing can
+be rounded up from (roundup_pow_of_two(0) is undefined), is refused.
+
+mt76_test_aggr_window_odd: 1-64 with 0 lost, then 65 passes 1-65 on at
+once. mt76_test_aggr_start_no_window: refused, nothing left. Reported by
+a Gemini review.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0129-wifi-mt76-the-agreed-reorder-window-slots-rounded-up.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Completes 9999-98, which rounds the window itself up (its note names
+0121; this patch's says 0124, so the series was renumbered between the
+two): the agreed window stays beside the rounded slots, so sliding
+follows the agreed one again. Rebased on the
+fork's tree (hunks 11 and 40 lines lower). Witness: a 65-frame window
+where a frame is given up without a BAR - the next 63 no longer wait
+for the reorder timeout. Inert with the usual peers: a power-of-two
+window makes the two fields equal, and 64 or 256 are what devices
+agree on; the effect needs a peer asking for 65.
+
+---
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -244,10 +244,12 @@
+ 
+ 	/*
+ 	 * Frame sequence number exceeds buffering window, free up some space
+-	 * by releasing previous frames
++	 * by releasing previous frames. The window is the agreed one, not the
++	 * slots rounded up: a transmitter that gave a frame up without a BAR
++	 * moves on past it as soon as it sends beyond its own window.
+ 	 */
+-	if (!ieee80211_sn_less(seqno, head + size)) {
+-		head = ieee80211_sn_inc(ieee80211_sn_sub(seqno, size));
++	if (!ieee80211_sn_less(seqno, head + tid->win)) {
++		head = ieee80211_sn_inc(ieee80211_sn_sub(seqno, tid->win));
+ 		mt76_rx_aggr_release_frames(tid, frames, head);
+ 	}
+ 
+@@ -278,22 +280,25 @@
+ 
+ 	mt76_rx_aggr_stop(dev, wcid, tidno);
+ 
++	if (!size)
++		return -EINVAL;
++
+ 	/*
+-	 * A frame's slot is its sequence number modulo the window. Unless the
+-	 * window divides 4096 (a power of two), two sequence numbers within
+-	 * one window share a slot where they wrap (with 63: 4095 and 0), and
+-	 * the second is dropped as a duplicate though the transmitter has its
+-	 * block ack. A window rounded up keeps them apart; the transmitter
+-	 * still sends no further than the window it agreed to.
++	 * A frame's slot is its sequence number modulo the slots. Unless they
++	 * divide 4096 (a power of two), two sequence numbers within one window
++	 * share a slot where they wrap (with 63: 4095 and 0), and the second
++	 * is dropped as a duplicate though the transmitter has its block ack.
++	 * Slots rounded up keep them apart; the window stays as agreed.
+ 	 */
+-	size = roundup_pow_of_two(size);
+-	tid = kzalloc(struct_size(tid, reorder_buf, size), GFP_KERNEL);
++	tid = kzalloc(struct_size(tid, reorder_buf, roundup_pow_of_two(size)),
++		      GFP_KERNEL);
+ 	if (!tid)
+ 		return -ENOMEM;
+ 
+ 	tid->dev = dev;
+ 	tid->head = ssn;
+-	tid->size = size;
++	tid->size = roundup_pow_of_two(size);
++	tid->win = size;
+ 	tid->num = tidno;
+ 	INIT_DELAYED_WORK(&tid->reorder_work, mt76_rx_aggr_reorder_work);
+ 	spin_lock_init(&tid->lock);
+--- a/mt76.h
++++ b/mt76.h
+@@ -522,7 +522,8 @@
+ 
+ 	u16 id;
+ 	u16 head;
+-	u16 size;
++	u16 size;	/* slots: the window rounded up to a power of two */
++	u16 win;	/* the window the session agreed */
+ 	u16 nframes;
+ 
+ 	u8 num;
