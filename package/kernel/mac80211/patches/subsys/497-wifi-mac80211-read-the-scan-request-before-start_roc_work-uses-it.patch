@@ -1,0 +1,41 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] wifi: mac80211: read the scan request before
+ ieee80211_start_roc_work() uses it
+
+350-mac80211-allow-scanning-while-on-radar-channel.patch added a
+ieee80211_can_leave_ch() check at the start of ieee80211_start_roc_work()
+that passes the scan request, which the function reads only further down:
+the check got an uninitialised pointer. ieee80211_is_radar_required()
+dereferences it when an interface on the radio needs radar detection, so
+a remain-on-channel or off-channel management frame on a DFS channel
+could oops.
+
+Read it before the check.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 398-wifi-mac80211-read-the-scan-request-before-ieee80211_start_roc_work-uses-it.patch.
+No upstream equivalent.
+Depends on 350; acts on a DFS channel: witness, a remain-on-channel on a
+channel whose radio needs radar detection no longer reads an
+uninitialised scan request.
+---
+--- a/net/mac80211/offchannel.c
++++ b/net/mac80211/offchannel.c
+@@ -623,6 +623,7 @@
+ 
+ 	cfg80211_chandef_create(&chandef, channel, NL80211_CHAN_NO_HT);
+ 	radio_mask = ieee80211_chandef_radio_mask(local, &chandef);
++	req = wiphy_dereference(local->hw.wiphy, local->scan_req);
+ 	if (!ieee80211_can_leave_ch(sdata, req, radio_mask) &&
+ 	    !ieee80211_scanning_busy(local, &chandef))
+ 		return -EBUSY;
+@@ -661,8 +662,6 @@
+ 		roc->mgmt_tx_cookie = *cookie;
+ 	}
+ 
+-	req = wiphy_dereference(local->hw.wiphy, local->scan_req);
+-
+ 	/* if there's no need to queue, handle it immediately */
+ 	if (list_empty(&local->roc_list) && !local->scanning) {
+ 		/* if not HW assist, just queue & schedule work */
