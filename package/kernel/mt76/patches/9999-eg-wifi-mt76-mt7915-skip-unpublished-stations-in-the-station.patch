@@ -1,0 +1,55 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: skip unpublished stations in the station
+ poll
+
+mt7915_mac_sta_poll() takes a station off the poll list under
+sta_poll_lock and uses it after dropping the lock. Removal only unlinks
+it from that list, so if the station had already been unpublished, the
+RCU read section held by the poll doesn't keep it alive. Only process
+stations whose wcid is still published when they are taken off the
+list.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0035-wifi-mt76-mt7915-skip-unpublished-stations-in-the-station.patch
+(a code-only patch; its tests are separate patches of the series).
+No upstream equivalent.
+Rebased on the fork's tree, where 9999-05 takes rcu_read_lock() before
+splicing the poll list; the published check is as in the source.
+Acts on a station removed while it was still on the poll list: witness,
+no use of a freed station (KASAN) when one is removed and the poll runs
+before the grace period ends.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -109,7 +109,7 @@
+ 	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+ 	while (true) {
+-		bool clear = false;
++		bool clear = false, published;
+ 		u32 addr, val;
+ 		u16 idx;
+ 		s8 rssi[4];
+@@ -123,9 +123,19 @@
+ 		msta = list_first_entry(&sta_poll_list,
+ 					struct mt7915_sta, wcid.poll_list);
+ 		list_del_init(&msta->wcid.poll_list);
++		idx = msta->wcid.idx;
++		/*
++		 * Removal unlinks poll_list under this lock, so msta is alive
++		 * here. If its wcid is still published, the synchronize_net()
++		 * that precedes the free has to wait for our rcu_read_lock();
++		 * otherwise removal may complete while we use msta below.
++		 */
++		published = rcu_access_pointer(dev->mt76.wcid[idx]) ==
++			    &msta->wcid;
+ 		spin_unlock_bh(&dev->mt76.sta_poll_lock);
+ 
+-		idx = msta->wcid.idx;
++		if (!published)
++			continue;
+ 
+ 		/* refresh peer's airtime reporting. This selects the WTBL
+ 		 * group of the station's entry, which the GI and ack signal
