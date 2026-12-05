@@ -39,6 +39,28 @@ let ROUTES = [
 	{ key: 'us', label: 'US', host: 'nj-us-ping.vultr.com' }
 ];
 
+/*
+ * State carried across restarts: the samples younger than an hour, and whether
+ * the gateway answers. Declared before the functions: ucode has no hoisting, a
+ * free variable is resolved when the function is compiled, so a `let` placed
+ * after them stays a global lookup and the strict mode error ("access to
+ * undeclared variable st") is raised at the first round.
+ */
+let st = {
+	samples: [],
+	gw_addr: null,
+	gw_answers: null,
+	route_at: 0,
+	addrs: {},
+	minute: null,
+	minute_rounds: [],
+	quarter: null,
+	quarter_minutes: [],
+	last_pruned: null,
+	history_dir_ready: false,
+	state_dir_ready: false
+};
+
 function settings() {
 	let s = {};
 	try {
@@ -232,19 +254,19 @@ function minute_stat(values) {
 function merge(stats) {
 	let any = false, typ = [], worst = null, lost = 0, rounds = 0;
 
-	for (let st in stats) {
-		if (st == null)
+	for (let smp in stats) {
+		if (smp == null)
 			continue;
 
 		any = true;
 
-		if (st[0] != null)
-			push(typ, st[0]);
-		if (st[1] != null && (worst == null || st[1] > worst))
-			worst = st[1];
+		if (smp[0] != null)
+			push(typ, smp[0]);
+		if (smp[1] != null && (worst == null || smp[1] > worst))
+			worst = smp[1];
 
-		lost += st[2] ?? 0;
-		rounds += st[3] ?? 0;
+		lost += smp[2] ?? 0;
+		rounds += smp[3] ?? 0;
 	}
 
 	if (!any)
@@ -542,22 +564,6 @@ function round(s) {
 	write_state(s, gw, targets);
 }
 
-/* State carried across restarts: the samples younger than an hour, and whether the gateway answers. */
-let st = {
-	samples: [],
-	gw_addr: null,
-	gw_answers: null,
-	route_at: 0,
-	addrs: {},
-	minute: null,
-	minute_rounds: [],
-	quarter: null,
-	quarter_minutes: [],
-	last_pruned: null,
-	history_dir_ready: false,
-	state_dir_ready: false
-};
-
 try {
 	let old = json(fs.readfile(STATE) ?? '');
 
@@ -575,6 +581,35 @@ try {
 		if (type(old.targets) == 'object' && type(old.targets.gateway) == 'string')
 			st.gw_addr = old.targets.gateway;
 	}
+} catch (e) {
+}
+
+/*
+ * The quarter in progress is only in memory. After a restart (respawn or boot)
+ * it would start empty, and the -15m summary written at the next boundary
+ * would cover only the time since the restart: the history plugin trusts a
+ * -15m line to cover its whole quarter, so the earlier minutes of that quarter
+ * would vanish from the 7-day view. Rebuild it from today's minute file.
+ */
+try {
+	let q = int(time() / QUARTER) * QUARTER;
+	let text = fs.readfile(sprintf('%s/%s.jsonl', HISTORY, day_name(q))) ?? '';
+
+	for (let line in split(text, '\n')) {
+		let l = trim(line);
+		if (length(l) == 0)
+			continue;
+		try {
+			let m = json(l);
+			if (type(m) == 'object' && (type(m.t) == 'int' || type(m.t) == 'double') &&
+			    m.t >= q && m.t < q + QUARTER)
+				push(st.quarter_minutes, m);
+		} catch (e) {
+		}
+	}
+
+	if (length(st.quarter_minutes) > 0)
+		st.quarter = q;
 } catch (e) {
 }
 

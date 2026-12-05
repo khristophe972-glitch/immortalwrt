@@ -24,13 +24,15 @@ var HOUR = 3600;
 var rpcStatus = rpc.declare({
 	object: 'netquality',
 	method: 'status',
-	params: [ 'since' ]
+	params: [ 'since' ],
+	reject: true
 });
 
 var rpcHistory = rpc.declare({
 	object: 'netquality',
 	method: 'history',
-	params: [ 'span', 'step' ]
+	params: [ 'span', 'step' ],
+	reject: true
 });
 var MAX_MS = 2500;
 
@@ -175,8 +177,16 @@ function pct(v) {
 	return (v * 100).toFixed(1) + ' %';
 }
 
-function timeLabel(t) {
-	return new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+function timeLabel(t, span) {
+	var d = new Date(t * 1000);
+
+	if (span >= 2 * 86400)
+		return d.toLocaleDateString([], { month: '2-digit', day: '2-digit' });
+	if (span >= 86400)
+		return d.toLocaleDateString([], { month: '2-digit', day: '2-digit' }) + ' ' +
+			d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+	return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 function segments(points) {
@@ -197,6 +207,17 @@ function segments(points) {
 		segs.push(cur);
 
 	return segs;
+}
+
+/*
+ * LuCI's E() applies its attribute object with setAttribute(), so an
+ * `innerHTML` key there does nothing: the markup has to be assigned to the
+ * element's property. The ring and the SVG both go through this.
+ */
+function htmlNode(markup) {
+	var div = E('div');
+	div.innerHTML = markup;
+	return div;
 }
 
 function chart(points, fields, t0, t1, yMax) {
@@ -241,7 +262,7 @@ function chart(points, fields, t0, t1, yMax) {
 
 		svg.push('<text x="' + x(t).toFixed(1) + '" y="' + (H - 8) +
 			'" text-anchor="middle" font-size="11" fill="currentColor" fill-opacity="0.7">' +
-			timeLabel(t) + '</text>');
+			timeLabel(t, span) + '</text>');
 	}
 
 	fields.forEach(function(f) {
@@ -260,7 +281,7 @@ function chart(points, fields, t0, t1, yMax) {
 			fields.map(function(f) {
 				return E('span', { 'style': 'margin-right:16px;color:' + f.color }, '● ' + f.label);
 			})),
-		E('div', { 'innerHTML': svg.join('') })
+		htmlNode(svg.join(''))
 	]);
 }
 
@@ -271,28 +292,30 @@ return view.extend({
 		this.samples = [];
 		this.status = null;
 		this.history = null;
-		this.spanSec = 21600;
-		this.stepSec = 60;
+		this.spanIndex = 0;      /* 0 = the live hour; the other spans come from history */
+		this.spanSeq = 0;        /* drops the answer of a span the user left */
 		this.lastHistory = 0;
 
 		return uci.load('netquality').then(function() {
-			return Promise.all([
-				self.callStatus(0),
-				self.callHistory(self.spanSec, self.stepSec)
-			]);
-		}).then(function(r) {
-			self.applyStatus(r[0], true);
-			self.history = r[1];
+			return self.callStatus(0);
+		}).then(function(st) {
+			self.applyStatus(st, true);
 		});
 	},
 
+	/*
+	 * `params` is an array in both declare() calls, so rpc maps the declared
+	 * names onto POSITIONAL arguments: rpcStatus(0) sends since=0. Passing an
+	 * object here sends `since = {"since":0}`, which the ubus signature
+	 * rejects (Integer expected).
+	 */
 	callStatus: function(since) {
-		return rpcStatus({ since: since || 0 })
+		return rpcStatus(since || 0)
 			.catch(function() { return null; });
 	},
 
 	callHistory: function(span, step) {
-		return rpcHistory({ span: span, step: step })
+		return rpcHistory(span, step)
 			.catch(function() { return null; });
 	},
 
@@ -331,6 +354,10 @@ return view.extend({
 		return this.callStatus(since).then(function(st) {
 			self.applyStatus(st, false);
 			self.updateLive();
+
+			if (self.spanIndex > 0 &&
+			    Math.floor(Date.now() / 1000) - self.lastHistory >= 60)
+				return self.reloadSpan();
 		}).catch(function() {});
 	},
 
@@ -347,15 +374,7 @@ return view.extend({
 		this.nodes.probes.innerHTML = '';
 		this.nodes.probes.appendChild(this.renderProbes(summary));
 
-		var now = this.status ? this.status.now : Math.floor(Date.now() / 1000);
-		var pts = this.samples.filter(function(s) { return s.t >= now - HOUR; });
-
-		this.nodes.chart.innerHTML = '';
-		this.nodes.chart.appendChild(chart(pts, [
-			{ key: 'internet', label: _('Internet'), color: '#1976d2' },
-			{ key: 'dns', label: _('DNS'), color: '#7b1fa2' },
-			{ key: 'gateway', label: _('Gateway'), color: '#388e3c' }
-		], now - HOUR, now));
+		this.updateCharts();
 
 		this.nodes.dnstable.innerHTML = '';
 		this.nodes.dnstable.appendChild(this.renderDnsTable(summary));
@@ -370,6 +389,119 @@ return view.extend({
 				: _('Probe disabled'));
 	},
 
+	/* Title and values of the routes the probe declared. */
+	routeKeys: function() {
+		var t = this.status && this.status.targets;
+
+		if (t && Array.isArray(t.routes) && t.routes.length)
+			return t.routes;
+
+		return [];
+	},
+
+	/*
+	 * Both charts follow the same span: index 0 is the live hour (samples),
+	 * the others read the minute/quarter history. A typical value per bucket.
+	 */
+	updateCharts: function() {
+		if (!this.nodes)
+			return;
+
+		var now = this.status ? this.status.now : Math.floor(Date.now() / 1000);
+		var self = this;
+		var t0, t1, latency, routePts, routes = this.routeKeys();
+
+		if (this.spanIndex === 0) {
+			t0 = now - HOUR;
+			t1 = now;
+
+			var live = this.samples.filter(function(s) { return s.t >= t0; });
+
+			latency = live.map(function(s) {
+				return { t: s.t, internet: s.internet, dns: s.dns, gateway: s.gateway };
+			});
+
+			/*
+			 * Routes are probed once a minute. A sample without `routes` is not
+			 * a hole but simply a round where they were not measured: keeping
+			 * it would split the line into single-point segments, which SVG
+			 * does not draw. Only the samples that carry routes are points.
+			 */
+			routePts = live.filter(function(s) { return s.routes; }).map(function(s) {
+				var o = { t: s.t };
+
+				routes.forEach(function(r) {
+					o[r.key] = s.routes[r.key];
+				});
+
+				return o;
+			});
+		}
+		else {
+			var h = this.history;
+			var buckets = (h && Array.isArray(h.buckets)) ? h.buckets : [];
+
+			t0 = h ? h.start : now - HOUR;
+			t1 = h ? h.now : now;
+
+			latency = buckets.map(function(b) {
+				var gw = possibleStat(b.gateway);
+
+				return {
+					t: h.start + b.i * h.step,
+					internet: possibleStat(b.internet) ? possibleStat(b.internet)[0] : null,
+					dns: possibleStat(b.dns) ? possibleStat(b.dns)[0] : null,
+					gateway: gw ? gw[0] : null
+				};
+			});
+
+			routePts = buckets.map(function(b) {
+				var o = { t: h.start + b.i * h.step };
+				var rb = b.routes || {};
+
+				routes.forEach(function(r) {
+					var st = possibleStat(rb[r.key]);
+					o[r.key] = st ? st[0] : null;
+				});
+
+				return o;
+			});
+		}
+
+		var fields = [
+			{ key: 'internet', label: _('Internet'), color: '#1976d2' },
+			{ key: 'dns', label: _('DNS'), color: '#7b1fa2' }
+		];
+
+		/* The gateway is left out of the score and the chart when it never
+		 * answers: only a known-true gateway_answers puts it on the chart. */
+		if (this.status && this.status.gateway_answers === true)
+			fields.push({ key: 'gateway', label: _('Gateway'), color: '#388e3c' });
+
+		this.nodes.chart.innerHTML = '';
+		this.nodes.chart.appendChild(chart(latency, fields, t0, t1));
+
+		var palette = [ '#1976d2', '#7b1fa2', '#ef6c00', '#00897b', '#5d4037' ];
+		var routeFields = routes.map(function(r, i) {
+			return { key: r.key, label: r.label || r.key, color: palette[i % palette.length] };
+		});
+
+		this.nodes.routechart.innerHTML = '';
+		this.nodes.routechart.appendChild(chart(routePts, routeFields, t0, t1));
+	},
+
+	selectSpan: function(i) {
+		this.spanIndex = i;
+
+		this.nodes.spans.querySelectorAll('button').forEach(function(b, j) {
+			b.classList.toggle('cbi-button-action', j === i);
+		});
+
+		this.updateCharts();
+
+		return this.reloadSpan();
+	},
+
 	renderScore: function(summary) {
 		var score = summary.score;
 		var r = score !== undefined ? rating(score) : { label: _('No data'), color: '#9e9e9e' };
@@ -378,7 +510,7 @@ return view.extend({
 		var ring = '<div style="width:120px;height:120px;border-radius:50%;margin:auto;' +
 			'background:conic-gradient(' + r.color + ' ' + deg + 'deg, rgba(128,128,128,0.18) ' + deg + 'deg);' +
 			'display:flex;align-items:center;justify-content:center">' +
-			'<div style="width:92px;height:92px;border-radius:50%;background:var(--background-color, #fff);' +
+			'<div style="width:92px;height:92px;border-radius:50%;background:var(--background-color, #fff);color:#333;' +
 			'display:flex;align-items:center;justify-content:center;flex-direction:column">' +
 			'<span style="font-size:30px;font-weight:600;line-height:1">' +
 			(score !== undefined ? score : '—') + '</span>' +
@@ -387,7 +519,7 @@ return view.extend({
 
 		return E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, _('Score')),
-			E('div', { 'innerHTML': ring }),
+			htmlNode(ring),
 			E('p', { 'style': 'text-align:center;margin-top:8px;color:inherit;opacity:0.75' },
 				_('Last five minutes')),
 			E('p', { 'style': 'text-align:center;margin:4px 0' },
@@ -525,46 +657,24 @@ return view.extend({
 		]);
 	},
 
-	renderHistory: function() {
-		var h = this.history;
-
-		if (!h || !h.buckets || !h.buckets.length)
-			return E('p', {}, _('No history yet.'));
-
-		var pts = h.buckets.map(function(b) {
-			var net = possibleStat(b.internet);
-			var dns = possibleStat(b.dns);
-
-			return {
-				t: h.start + b.i * h.step,
-				internet: net ? net[0] : null,
-				worst: net ? net[1] : null,
-				dns: dns ? dns[0] : null,
-				loss: (net && net[3]) ? net[2] / net[3] : null
-			};
-		});
-
-		return chart(pts, [
-			{ key: 'internet', label: _('Internet, typical'), color: '#1976d2' },
-			{ key: 'dns', label: _('DNS, typical'), color: '#7b1fa2' },
-			{ key: 'worst', label: _('Internet, worst'), color: '#90a4ae', dash: true, width: 1.2 }
-		], h.start, h.now);
-	},
-
-	loadHistory: function(span, step) {
+	/* Refresh the history behind a non-live span, at most once a minute. */
+	reloadSpan: function() {
 		var self = this;
+		var spans = [[ 0, 0 ], [ 21600, 60 ], [ 86400, 300 ], [ 604800, 3600 ]];
+		var span = spans[this.spanIndex] || spans[0];
+		var seq = ++this.spanSeq;
 
-		this.spanSec = span;
-		this.stepSec = step;
+		if (!span[0])
+			return Promise.resolve();
 
-		return this.callHistory(span, step).then(function(h) {
+		return this.callHistory(span[0], span[1]).then(function(h) {
+			/* A failed or outdated answer must not erase what is displayed. */
+			if (seq !== self.spanSeq || h == null)
+				return;
+
 			self.history = h;
 			self.lastHistory = Math.floor(Date.now() / 1000);
-
-			if (self.nodes) {
-				self.nodes.histchart.innerHTML = '';
-				self.nodes.histchart.appendChild(self.renderHistory());
-			}
+			self.updateCharts();
 		});
 	},
 
@@ -652,7 +762,7 @@ return view.extend({
 		}).concat([
 			E('option', { value: 'custom', selected: !isPreset ? 'selected' : null }, _('Custom…'))
 		]));
-		this.inputs.custom = E('input', { type: 'text', value: isPreset ? '' : target, placeholder: 'IP or host name', style: 'width:16em' });
+		this.inputs.custom = E('input', { type: 'text', value: isPreset ? '' : target, placeholder: _('IP or host name'), style: 'width:16em' });
 		this.inputs.dnsDomain = E('input', { type: 'text', value: get('dns_domain', 'openwrt.org'), style: 'width:16em' });
 		this.inputs.dnsServer = E('input', { type: 'text', value: get('dns_server', ''), placeholder: _('router resolver'), style: 'width:16em' });
 		this.inputs.routes = E('input', { type: 'checkbox', checked: (get('routes', '1') === '1') ? 'checked' : null });
@@ -692,23 +802,21 @@ return view.extend({
 		this.nodes.score = E('div', { 'class': 'nq-score' });
 		this.nodes.probes = E('div');
 		this.nodes.chart = E('div');
-		this.nodes.histchart = E('div');
+		this.nodes.routechart = E('div');
 		this.nodes.dnstable = E('div');
 		this.nodes.routestable = E('div');
 
-		var spanButtons = [
-			[ 21600, 60, _('6 hours') ],
-			[ 86400, 300, _('24 hours') ],
-			[ 604800, 3600, _('7 days') ]
-		].map(function(b) {
-			return E('button', {
-				'class': 'btn cbi-button',
-				'style': 'margin-right:6px',
-				'click': ui.createHandlerFn(self, function() {
-					return self.loadHistory(b[0], b[1]);
-				})
-			}, b[2]);
-		});
+		/* One selector for both charts, as in the milkflint page. */
+		this.nodes.spans = E('div', { 'style': 'margin-bottom:8px' },
+			[ _('Last hour'), _('6 hours'), _('24 hours'), _('7 days') ].map(function(label, i) {
+				return E('button', {
+					'class': 'btn cbi-button' + (i === 0 ? ' cbi-button-action' : ''),
+					'style': 'margin-right:6px',
+					'click': ui.createHandlerFn(self, function() {
+						return self.selectSpan(i);
+					})
+				}, label);
+			}));
 
 		var page = E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('Network quality')),
@@ -722,14 +830,14 @@ return view.extend({
 				this.nodes.score,
 				this.nodes.probes
 			]),
+			this.nodes.spans,
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('Latency, last hour')),
+				E('h3', {}, _('Latency')),
 				this.nodes.chart
 			]),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, _('History')),
-				E('div', { 'style': 'margin-bottom:8px' }, spanButtons),
-				this.nodes.histchart
+				E('h3', {}, _('Routes')),
+				this.nodes.routechart
 			]),
 			E('div', { 'class': 'cbi-section' }, [
 				this.nodes.dnstable,
@@ -738,7 +846,6 @@ return view.extend({
 			this.renderSettings()
 		]);
 
-		this.nodes.histchart.appendChild(this.renderHistory());
 		this.updateLive();
 
 		poll.add(L.bind(function() {
