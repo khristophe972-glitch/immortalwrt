@@ -1,0 +1,43 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: keep restart_pending out of the txpower
+ bitfield
+
+phy->restart_pending shares a bitfield byte with sku_limit_en and
+sku_path_en. mt7915_mac_full_reset() sets restart_pending under
+dev->mt76.mutex without the wiphy lock, whereas mt7915_regd_notifier()
+calls mt7915_init_txpower() and writes sku_limit_en and sku_path_en
+under the wiphy lock without dev->mt76.mutex. Concurrent read-modify-write
+updates to the shared byte can lose either write.
+
+Make restart_pending a plain bool so it occupies its own byte.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0189-wifi-mt76-mt7915-keep-restart-pending-out-of-the-txpower.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Adapted to the fork: the comment says rtnl_lock rather than the wiphy
+lock, as cfg80211 calls reg_notifier in this tree (net/wireless/reg.c).
+A race, so no deterministic witness: a lost write either lets a station
+in during the restart window (the one the flag closes) or loses
+sku_limit_en/sku_path_en, in the other direction; the source's KUnit
+test checked the storage itself and is not ported here.
+
+---
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -333,8 +333,12 @@
+ 	bool muru_unapplied;
+ 	bool sku_limit_en:1;
+ 	bool sku_path_en:1;
+-	/* full reset done, mac80211's restart not yet: no new stations */
+-	bool restart_pending:1;
++	/* full reset done, mac80211's restart not yet: no new stations.
++	 * Not a bit field: reset work writes it under dev->mt76.mutex while
++	 * regd_notifier updates sku_limit_en/sku_path_en under rtnl_lock
++	 * alone (net/wireless/reg.c)
++	 */
++	bool restart_pending;
+ 
+ 	struct mt7915_twt_policy twt_policy;
+ 	struct mt7915_twt_counters twt_counters;
