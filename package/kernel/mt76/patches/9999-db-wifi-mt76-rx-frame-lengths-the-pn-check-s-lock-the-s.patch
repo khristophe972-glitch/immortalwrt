@@ -1,0 +1,295 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: rx frame lengths, the PN check's lock, the
+ silent hold's list
+
+- A-MSDU: a first subframe too short for frame control or for the
+  subframe header it starts with is dropped rather than compared with an
+  LLC/SNAP header past its end.
+- BAR: mt76_rx_aggr_check_ctl() needs the whole request (20 bytes) for
+  its BAR control and starting sequence, not only the 16-byte header.
+- connac2: the first fragment's 802.11 header is rebuilt only for a
+  station's frame with an Ethernet header after the descriptor, and the
+  MT7915's C-RXV word is read only in its branch of fill_rx_rate.
+- PN: a frame of a TID with a BA session that the session didn't take
+  (no-ack policy, before it started, while it stops) has its PN checked
+  in mt76_rx_complete() under the session's lock, which its own frames
+  are checked under (rx path, reorder work); a session stops and is
+  drained before it is unlisted, so that lock is found until then.
+- Silent hold: mt76_tx_result() orders the hold's fields, its flag and
+  its silent_wait bit; the poll clears a bit before it looks again, at
+  the slot's station now, so a station held (or added at a reused slot)
+  meanwhile stays listed and is probed; with silent_hold off it unlists
+  before it releases.
+- record: the state is checked again after a device's first record
+  (which can fill the buffer), memcpy only with something to copy,
+  channels read under the lock.
+
+KUnit for each, with seams where a window has to be hit
+(mt76_tx_silent_unlisted, mt76_rx_pn_update) and a second CPU for the
+session's stop.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0210-wifi-mt76-rx-frame-lengths-the-PN-check-s-lock-the-s.patch.
+No upstream equivalent.
+KUnit parts dropped, as its seams: the static-stub redirects of
+mt76_rx_pn_update and mt76_tx_silent_unlisted and the kunit include
+that came with them (we do not build tests/). The record.c part is
+dropped too: the fork has no record.c (that feature was never ported),
+so "the state is checked again after a device's first record" has no
+site here. Rebased on the fork's tree: the PN check reads pn_wcid (the
+MLD-aware wcid, from the pin), the C-RXV hunks sit 25 lines higher, and
+the silent hold is the fork's (9999-d1/d2), whose poll this refines.
+Limits: the hold's ordering only acts with silent_hold on, and the hold
+itself needs mt76_tx_result(), which runs outside WED only - inert
+under WED, as 9999-d1. The PN lock acts: a frame of a TID with a BA
+session checked outside the session's lock could race its release
+(mt76_rx_aggr_pn_check()) on the same counter. The A-MSDU, BAR and
+C-RXV length guards act on malformed frames and on the MT7915's rate
+report. The lookup happens in the caller's RCU read section (NAPI, the
+reorder work, the USB/SDIO rx worker), as mt76_rx_aggr_reorder()'s. The
+PN lock closes the session's stop; a session installed between the
+lookup and the lock is still missed (the start path, whose
+frames then race the next unlocked check for a moment, as before). The
+silent hold's probe fields are written by the poll without a lock while
+mt76_tx_result() resets them for a new hold: one probe can come a tick
+late, never a hold lost. Witness: debugfs drop counters / dmesg silence
+on a truncated BAR or A-MSDU; no race visible on a healthy link.
+
+---
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -160,6 +160,10 @@
+ 	if (!ieee80211_is_back_req(bar->frame_control))
+ 		return;
+ 
++	/* its BAR control and starting sequence come after the 16-byte header */
++	if ((u8 *)(bar + 1) > skb_tail_pointer(skb))
++		return;
++
+ 	status->qos_ctl = tidno = le16_to_cpu(bar->control) >> 12;
+ 	seqno = IEEE80211_SEQ_TO_SN(le16_to_cpu(bar->start_seq_num));
+ 	tid = rcu_dereference(wcid->aggr[tidno]);
+@@ -335,13 +339,22 @@
+ 
+ void mt76_rx_aggr_stop(struct mt76_dev *dev, struct mt76_wcid *wcid, u8 tidno)
+ {
+-	struct mt76_rx_tid *tid = NULL;
++	struct mt76_rx_tid *tid;
+ 
+-	tid = rcu_replace_pointer(wcid->aggr[tidno], tid,
+-				  lockdep_is_held(&dev->mutex));
+-	if (tid) {
+-		mt76_rx_aggr_shutdown(dev, tid);
+-		kfree_rcu(tid, rcu_head);
+-	}
++	tid = rcu_dereference_protected(wcid->aggr[tidno],
++					lockdep_is_held(&dev->mutex));
++	if (!tid)
++		return;
++
++	/*
++	 * Stopped and drained while still listed: a frame of the TID that
++	 * doesn't go through the session takes its lock for the PN check
++	 * (mt76_rx_check_pn()) only while it finds it, and until the
++	 * shutdown is done the session's own frames can be checked under
++	 * that lock (from the rx path or the reorder work).
++	 */
++	mt76_rx_aggr_shutdown(dev, tid);
++	RCU_INIT_POINTER(wcid->aggr[tidno], NULL);
++	kfree_rcu(tid, rcu_head);
+ }
+ EXPORT_SYMBOL_GPL(mt76_rx_aggr_stop);
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1002,6 +1002,10 @@
+ 		if (!(status->flag & RX_FLAG_8023)) {
+ 			struct ieee80211_hdr *hdr = mt76_skb_get_hdr(skb);
+ 
++			if ((u8 *)hdr + sizeof(hdr->frame_control) >
++			    skb_tail_pointer(skb))
++				goto drop;
++
+ 			subframe = (u8 *)hdr +
+ 				   ieee80211_hdrlen(hdr->frame_control);
+ 
+@@ -1011,10 +1015,12 @@
+ 				subframe += 8;
+ 		}
+ 
+-		if (ether_addr_equal(subframe, rfc1042_header)) {
+-			dev_kfree_skb(skb);
+-			return;
+-		}
++		/* a first subframe without room for its own subframe header
++		 * isn't one
++		 */
++		if (subframe + ETH_ALEN > skb_tail_pointer(skb) ||
++		    ether_addr_equal(subframe, rfc1042_header))
++			goto drop;
+ 	}
+ 
+ 	/* RRO 3.0 data queue skbs are processed and completed in the context
+@@ -1024,6 +1030,10 @@
+ 		q = MT_RXQ_RRO_IND;
+ 
+ 	__skb_queue_tail(&dev->rx_skb[q], skb);
++	return;
++
++drop:
++	dev_kfree_skb(skb);
+ }
+ 
+ static void mt76_rx_release_burst(struct mt76_phy *phy, enum mt76_rxq_id q,
+@@ -1444,6 +1454,12 @@
+ 	*hw = mt76_phy_hw(dev, mstat.phy_idx);
+ }
+ 
++/* the TID's last PN moves on to the frame's */
++static void mt76_rx_pn_update(u8 *rx_pn, const u8 *pn)
++{
++	memcpy(rx_pn, pn, IEEE80211_CCMP_PN_LEN);
++}
++
+ void mt76_check_ccmp_pn(struct sk_buff *skb)
+ {
+ 	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
+@@ -1503,12 +1519,43 @@
+ 		return;
+ 	}
+ 
+-	memcpy(pn_wcid->rx_key_pn[security_idx], status->iv, sizeof(status->iv));
++	mt76_rx_pn_update(pn_wcid->rx_key_pn[security_idx], status->iv);
+ 
+ 	if (status->flag & RX_FLAG_IV_STRIPPED)
+ 		status->flag |= RX_FLAG_PN_VALIDATED;
+ }
+ 
++/*
++ * mt76_rx_complete()'s PN check, under rx_lock. A BA session checks the
++ * frames it releases under its own lock (mt76_rx_aggr_pn_check(), from the
++ * rx path or its reorder timeout work) against the same per-TID counter as
++ * the frames of that TID it doesn't take (no-ack policy, sent before the
++ * session started, while it stops), which come here: take its lock for them.
++ */
++static void mt76_rx_check_pn(struct sk_buff *skb)
++{
++	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
++	struct mt76_wcid *wcid = status->wcid;
++	struct mt76_rx_tid *tid = NULL;
++
++	if (wcid && wcid->rx_check_pn && !status->skip_pn_check &&
++	    (status->flag & RX_FLAG_DECRYPTED)) {
++		u8 tidno = status->qos_ctl & IEEE80211_QOS_CTL_TID_MASK;
++
++		/* the session mt76_rx_aggr_reorder() looks up */
++		if (wcid->def_wcid)
++			tid = rcu_dereference(wcid->def_wcid->aggr[tidno]);
++		else
++			tid = rcu_dereference(wcid->aggr[tidno]);
++	}
++
++	if (tid)
++		spin_lock_bh(&tid->lock);
++	mt76_check_ccmp_pn(skb);
++	if (tid)
++		spin_unlock_bh(&tid->lock);
++}
++
+ static void
+ mt76_airtime_report(struct mt76_dev *dev, struct mt76_rx_status *status,
+ 		    int len)
+@@ -1738,7 +1785,7 @@
+ 		struct sk_buff *nskb = skb_shinfo(skb)->frag_list;
+ 		bool only_monitor;
+ 
+-		mt76_check_ccmp_pn(skb);
++		mt76_rx_check_pn(skb);
+ 		only_monitor = status->flag & RX_FLAG_ONLY_MONITOR;
+ 		if (only_monitor)
+ 			mt76_rx_count_drop(dev, status);
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1016,6 +1016,11 @@
+ 	if (!(le32_to_cpu(rxd[1]) & MT_RXD1_NORMAL_GROUP_4))
+ 		return -EINVAL;
+ 
++	/* a station's frame, with the Ethernet header it was translated to */
++	if (!status->wcid || !status->wcid->sta ||
++	    skb_headlen(skb) < hdr_offset + sizeof(struct ethhdr))
++		return -EINVAL;
++
+ 	sta = container_of((void *)status->wcid, struct ieee80211_sta, drv_priv);
+ 
+ 	/* store the info from RXD and ethhdr to avoid being overridden */
+@@ -1085,7 +1090,6 @@
+ 	bool cck = false;
+ 
+ 	v0 = le32_to_cpu(rxv[0]);
+-	v2 = le32_to_cpu(rxv[2]);
+ 
+ 	idx = i = FIELD_GET(MT_PRXV_TX_RATE, v0);
+ 	nss = FIELD_GET(MT_PRXV_NSTS, v0) + 1;
+@@ -1100,6 +1104,8 @@
+ 			dcm = FIELD_GET(MT_PRXV_DCM, v0);
+ 		bw = FIELD_GET(MT_PRXV_FRAME_MODE, v0);
+ 	} else {
++		/* the C-RXV (group 5): only there with it on the MT7915 */
++		v2 = le32_to_cpu(rxv[2]);
+ 		stbc = FIELD_GET(MT_CRXV_HT_STBC, v2);
+ 		gi = FIELD_GET(MT_CRXV_HT_SHORT_GI, v2);
+ 		*mode = FIELD_GET(MT_CRXV_TX_MODE, v2);
+--- a/tx.c
++++ b/tx.c
+@@ -729,7 +729,8 @@
+ 		return;
+ #endif
+ 	if (!delayed_work_pending(&dev->silent_work) ||
+-	    time_before(jiffies + delay, dev->silent_work.timer.expires))
++	    time_before(jiffies + delay,
++			READ_ONCE(dev->silent_work.timer.expires)))
+ 		mod_delayed_work(dev->wq, &dev->silent_work, delay);
+ }
+ 
+@@ -817,7 +818,13 @@
+ 	wcid->silent_probes_sent = 0;
+ 	wcid->silent_probe = now + msecs_to_jiffies(MT76_SILENT_PROBE_MS);
+ 	wcid->silent_holds++;
++	/* the hold's fields before its flag, which mt76_tx_silent_poll()
++	 * reads them after; the flag before the list bit, which the poll
++	 * clears before it looks at the flag again
++	 */
++	smp_mb__before_atomic();
+ 	set_bit(MT_WCID_FLAG_SILENT, &wcid->flags);
++	smp_mb__after_atomic();
+ 	set_bit(wcid->idx, dev->silent_wait);
+ 	mt76_tx_silent_arm(dev, msecs_to_jiffies(MT76_SILENT_PROBE_MS));
+ }
+@@ -898,12 +905,27 @@
+ 
+ 		if (!wcid || !test_bit(MT_WCID_FLAG_SILENT, &wcid->flags)) {
+ 			clear_bit(idx, dev->silent_wait);
+-			continue;
++			/* held again meanwhile: mt76_tx_result() set the flag
++			 * before the bit, so either the flag is seen here or
++			 * the bit was set again after the clear
++			 */
++			smp_mb__after_atomic();
++			/* the slot's station now: it can be a new one there */
++			wcid = __mt76_wcid_ptr(dev, idx);
++			if (!wcid || !test_bit(MT_WCID_FLAG_SILENT, &wcid->flags))
++				continue;
++			set_bit(idx, dev->silent_wait);
+ 		}
++		/* the hold's fields as mt76_tx_result() set them */
++		smp_rmb();
+ 
+ 		if (!READ_ONCE(silent_hold)) {
+-			mt76_tx_silent_release(dev, wcid);
++			/* off the list first: a hold started after the
++			 * release lists itself again
++			 */
+ 			clear_bit(idx, dev->silent_wait);
++			smp_mb__after_atomic();
++			mt76_tx_silent_release(dev, wcid);
+ 			continue;
+ 		}
+ 
