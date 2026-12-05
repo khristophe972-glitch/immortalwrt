@@ -6,7 +6,8 @@
  *
  * Times a ping to the WAN gateway, one to an internet target and a DNS
  * lookup through the router's resolver every `interval` seconds, plus a
- * ping to a server in the UK, Europe and the US every minute. Keeps the
+ * ping to each route target (`list route`, default UK, Europe, US) every
+ * minute. Keeps the
  * last hour of samples in /tmp/netquality/state.json and a minute (and
  * quarter-hour) history in /root/netquality/.
  *
@@ -38,6 +39,68 @@ let ROUTES = [
 	{ key: 'eu', label: 'Europe', host: 'fra-de-ping.vultr.com' },
 	{ key: 'us', label: 'US', host: 'nj-us-ping.vultr.com' }
 ];
+
+let HOST_RE = /^[A-Za-z0-9.:-]+$/;
+let KEY_RE = /^[A-Za-z0-9_-]+$/;
+let LABEL_RE = /^[A-Za-z0-9 ._-]+$/;
+
+function host_ok(h) {
+	return type(h) == 'string' && length(h) > 0 && substr(h, 0, 1) != '-' && match(h, HOST_RE);
+}
+
+function slug(v) {
+	let s = lc(v);
+	s = replace(s, /[^a-z0-9_-]+/g, '-');
+	s = replace(s, /^-+|-+$/g, '');
+	return length(s) > 0 ? s : null;
+}
+
+/*
+ * Targets of the route measurements, from `list route` in /etc/config/netquality.
+ * Two forms: "Label=host" (key = slug of the label) and "key=Label=host" (the
+ * key names the series in the history; changing it starts a new series). An
+ * invalid, duplicate or empty list falls back to the three defaults.
+ */
+function routes_from(s) {
+	let list = s.route;
+	if (type(list) != 'array')
+		list = list != null ? [list] : [];
+
+	if (length(list) == 0)
+		return ROUTES;
+
+	let out = [], seen = {};
+	for (let entry in list) {
+		let parts = split(entry ?? '', '=');
+		let key, label, host;
+
+		if (length(parts) == 3) {
+			key = parts[0];
+			label = parts[1];
+			host = parts[2];
+		} else if (length(parts) == 2) {
+			label = parts[0];
+			host = parts[1];
+			key = slug(label);
+		} else {
+			continue;
+		}
+
+		key = trim(key ?? '');
+		label = trim(label ?? '');
+		host = trim(host ?? '');
+
+		if (!match(key, KEY_RE) || substr(key, 0, 1) == '-' ||
+		    !match(label, LABEL_RE) || substr(label, 0, 1) == '-' ||
+		    !host_ok(host) || seen[key] != null)
+			continue;
+
+		seen[key] = true;
+		push(out, { key: key, label: label, host: host });
+	}
+
+	return length(out) > 0 ? out : ROUTES;
+}
 
 /*
  * State carried across restarts: the samples younger than an hour, and whether
@@ -85,7 +148,7 @@ function settings() {
 		ping_target: s.ping_target ?? '1.1.1.1',
 		dns_domain: s.dns_domain ?? 'openwrt.org',
 		dns_server: s.dns_server,
-		routes: (s.routes ?? '1') == '1' ? ROUTES : []
+		routes: (s.routes ?? '1') == '1' ? routes_from(s) : []
 	};
 }
 
@@ -101,13 +164,8 @@ function r1(v) {
 	return int(v * 10 + 0.5) / 10;
 }
 
-let HOST_RE = /^[A-Za-z0-9.:-]+$/;
 let DOMAIN_RE = /^[A-Za-z0-9.-]+$/;
 let V4_RE = /^([0-9]{1,3}\.){3}[0-9]{1,3}$/;
-
-function host_ok(h) {
-	return type(h) == 'string' && length(h) > 0 && substr(h, 0, 1) != '-' && match(h, HOST_RE);
-}
 
 function domain_ok(d) {
 	return type(d) == 'string' && length(d) > 0 && substr(d, 0, 1) != '-' && match(d, DOMAIN_RE);
