@@ -1,0 +1,43 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: keep a single implicit BF row at
+ 160 MHz
+
+For implicit beamforming of a VHT station at 160 MHz,
+mt7915_mcu_sta_bfer_vht() sets ibf_nrow to 1, but
+mt7915_mcu_sta_bfer_tlv() then overwrote it with the number of tx
+antennas, so the special case never reached the firmware.
+
+Set the default before the per-mode setup instead of after it. Only
+matters with implicit beamforming on (debugfs, off by default). Un-skip
+mt7915_test_bfer_vht_160_ibf.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0056-wifi-mt76-mt7915-keep-a-single-implicit-BF-row-at-16.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Rebased on the fork's tree (hunks 344 lines lower) and on 9999-dd,
+mine 0055, which reorders the same function. Limit: only with implicit
+beamforming on (debugfs implicit_txbf, off by default) and a VHT
+station at 160 MHz on the 5 GHz radio. Witness: with implicit_txbf=1,
+the STA_REC_BF record of such a station carries ibf_nrow 1 instead of
+the tx antenna count - the firmware log is the only view of it.
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1654,6 +1654,8 @@
+ 
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_BF, sizeof(*bf));
+ 	bf = (struct sta_rec_bf *)tlv;
++	/* all tx antennas, unless the mode's setup below picks fewer */
++	bf->ibf_nrow = tx_ant;
+ 
+ 	if (sta->deflink.he_cap.has_he && ebf)
+ 		mt7915_mcu_sta_bfer_he(sta, vc, bf);
+@@ -1665,7 +1667,6 @@
+ 	bf->bf_cap = ebf ? ebf : dev->ibf << 1;
+ 	bf->bw = sta->deflink.bandwidth;
+ 	bf->ibf_dbw = sta->deflink.bandwidth;
+-	bf->ibf_nrow = tx_ant;
+ 
+ 	if (!ebf && sta->deflink.bandwidth <= IEEE80211_STA_RX_BW_40 && !bf->ncol)
+ 		bf->ibf_timeout = 0x48;
