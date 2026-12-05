@@ -1,0 +1,44 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: allow setting a station's tx power back
+ to automatic
+
+mac80211 passes 0 to sta_set_txpwr for NL80211_TX_POWER_AUTOMATIC.
+mt7915_mcu_set_txpower_frame() bounded that 0 with mt76_get_power_bound()
+first, which subtracts the multi-chain gain, and then refused the
+negative result with -EINVAL. So on any radio with more than one chain
+a station limit, once set, could never be cleared.
+
+Only bound a real limit; automatic sends the frame setting without
+offsets.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0047-wifi-mt76-mt7915-allow-setting-a-station-s-tx-power-.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Acts on this target (four chains): witness, `iw station set <sta>
+txpower auto` returns success and the firmware gets the frame setting
+with zero offsets, where the same write used to fail with -EINVAL.
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -3991,13 +3991,14 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	txpower = mt76_get_power_bound(mphy, txpower);
+-	if (txpower > mphy->txpower_cur || txpower < 0)
+-		return -EINVAL;
+-
++	/* 0 is automatic: no limit, so no offsets and no bound to apply */
+ 	if (txpower) {
+ 		u32 offs, len, i;
+ 
++		txpower = mt76_get_power_bound(mphy, txpower);
++		if (txpower > mphy->txpower_cur || txpower < 0)
++			return -EINVAL;
++
+ 		if (sta->deflink.ht_cap.ht_supported) {
+ 			const u8 *sku_len = mt7915_sku_group_len;
+ 
