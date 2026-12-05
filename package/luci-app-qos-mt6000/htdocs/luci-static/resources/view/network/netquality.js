@@ -1,7 +1,7 @@
 'use strict';
 'require view';
 'require uci';
-'require ubus';
+'require rpc';
 'require poll';
 'require ui';
 
@@ -18,6 +18,20 @@
 
 var WINDOW = 300;
 var HOUR = 3600;
+
+/* LuCI has no `ubus` class any more: its ubus.js was folded into rpc.js,
+ * where calls are declared and the declared function returns a Promise. */
+var rpcStatus = rpc.declare({
+	object: 'netquality',
+	method: 'status',
+	params: [ 'since' ]
+});
+
+var rpcHistory = rpc.declare({
+	object: 'netquality',
+	method: 'history',
+	params: [ 'span', 'step' ]
+});
 var MAX_MS = 2500;
 
 function num(v) {
@@ -273,12 +287,12 @@ return view.extend({
 	},
 
 	callStatus: function(since) {
-		return ubus.call('netquality', 'status', { since: since || 0 })
+		return rpcStatus({ since: since || 0 })
 			.catch(function() { return null; });
 	},
 
 	callHistory: function(span, step) {
-		return ubus.call('netquality', 'history', { span: span, step: step })
+		return rpcHistory({ span: span, step: step })
 			.catch(function() { return null; });
 	},
 
