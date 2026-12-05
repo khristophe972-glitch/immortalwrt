@@ -6,7 +6,8 @@ config netquality 'netquality'
 	option routes '1'
 	option history_days '7'
 	# Cibles des graphes « Routes ». Absentes = les trois défauts Vultr
-	# (uk/eu/us). Deux formes :
+	# (uk/eu/us). Une liste valide REMPLACE ces défauts en entier : une seule
+	# entrée = une seule cible. Deux formes :
 	#   list route 'Paris=par-fr-ping.vultr.com'      (clé = slug du libellé)
 	#   list route 'eu=Paris=par-fr-ping.vultr.com'   (clé=Libellé=hôte)
 	# La clé nomme la série dans l'historique : la changer repart de zéro.
