@@ -1,0 +1,31 @@
+From: Felix Fietkau <nbd@openwrt.org>
+Date: Sat, 23 Oct 2010 23:39:54 +0000
+Subject: [PATCH] nl80211_del_beacon_bss.patch
+
+Tear down every beacon of a BSS when its AP interface goes down: the
+interface keeps a link, and only clearing that link's beacon_set flag
+left the other links' beacons started in the driver.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 350-nl80211_del_beacon_bss.patch
+(an OpenWrt patch from 2010).
+No upstream equivalent.
+Observable when the netdev outlives hostapd (a BSS that was not added by the
+driver): the teardown now stops the beacon of every link, where only the
+first link's beacon_set flag was cleared. When hostapd owns the netdev,
+nl80211_remove_iface() has already run and the DEL_BEACONs fail with -ENODEV
+(logged, harmless).
+---
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -7136,8 +7136,7 @@
+ 	}
+ 
+ 	nl80211_put_wiphy_data_ap(bss);
+-	if (bss->flink)
+-		bss->flink->beacon_set = 0;
++	wpa_driver_nl80211_del_beacon_all(bss);
+ }
+ 
+ 

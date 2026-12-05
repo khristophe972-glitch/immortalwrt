@@ -1,0 +1,88 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] Revert "nl80211: Accept a global nl80211 event to a bridged
+ interface"
+
+This reverts commit 1c994da117ad795766270cf04bc923971e27412f.
+
+A global nl80211 event was handed to the interface bridged to the one it
+names, by matching the bridge's ifindex through nl80211_has_ifidx(), and
+that helper became global for it. On an AP with a bridge, events that
+belong to the bridge (or to another port that shares it) then reached
+the first BSS that matched, not the one the kernel named.
+
+Drop the bridge match and make the helper static again, as before the
+commit.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 030-Revert-nl80211-Accept-a-global-nl80211-event-to-a-br.patch.
+No upstream equivalent (it undoes an upstream commit).
+Rebased on the fork's tree: the nl80211_find_drv() hunk is dropped, that
+function no longer exists here; the other hunks are adapted to the
+current context. Renumbered from 030 to 824: 809 adds a line above the
+prototype this patch removes and cites it in its own context, so the
+revert only applies cleanly (fuzz 0) after 809. A global nl80211 event that
+names the bridge's ifindex is no longer routed to its BSS; it falls back to
+the wiphy/wdev match, or is ignored. EAPOL received on the bridge keeps its
+path (add_ifidx/have_ifidx), so the station sockets still see their frames.
+---
+--- a/src/drivers/driver_nl80211_event.c
++++ b/src/drivers/driver_nl80211_event.c
+@@ -5360,8 +5360,6 @@
+ 		if (wiphy_idx_set)
+ 			wiphy_idx = nl80211_get_wiphy_index(bss);
+ 		if ((ifidx == -1 && !wiphy_idx_set && !wdev_id_set) ||
+-		    (bss->br_ifindex > 0 &&
+-		     nl80211_has_ifidx(drv, bss->br_ifindex, ifidx)) ||
+ 		    (!wdev_id_set && wiphy_idx_set &&
+ 		     wiphy_idx == wiphy_idx_rx) ||
+ 		    (wdev_id_set && bss->wdev_id_set &&
+--- a/src/drivers/driver_nl80211.c
++++ b/src/drivers/driver_nl80211.c
+@@ -193,6 +193,8 @@
+ 		      int ifidx_reason);
+ static void del_ifidx(struct wpa_driver_nl80211_data *drv, int ifidx,
+ 		      int ifidx_reason);
++static int have_ifidx(struct wpa_driver_nl80211_data *drv, int ifidx,
++		      int ifidx_reason);
+ 
+ static int nl80211_set_channel(struct i802_bss *bss,
+ 			       struct hostapd_freq_params *freq, int set_chan);
+@@ -9339,7 +9341,7 @@
+ 	wpa_printf(MSG_DEBUG,
+ 		   "nl80211: Add own interface ifindex %d (ifidx_reason %d)",
+ 		   ifidx, ifidx_reason);
+-	if (nl80211_has_ifidx(drv, ifidx, ifidx_reason)) {
++	if (have_ifidx(drv, ifidx, ifidx_reason)) {
+ 		wpa_printf(MSG_DEBUG, "nl80211: ifindex %d already in the list",
+ 			   ifidx);
+ 		return;
+@@ -9399,7 +9401,7 @@
+ }
+ 
+ 
+-int nl80211_has_ifidx(struct wpa_driver_nl80211_data *drv, int ifidx,
++static int have_ifidx(struct wpa_driver_nl80211_data *drv, int ifidx,
+ 		      int ifidx_reason)
+ {
+ 	int i;
+@@ -9495,7 +9497,7 @@
+ 		return;
+ 	}
+ 
+-	if (nl80211_has_ifidx(drv, lladdr.sll_ifindex, IFIDX_ANY)) {
++	if (have_ifidx(drv, lladdr.sll_ifindex, IFIDX_ANY)) {
+ 		for (bss = drv->first_bss; bss; bss = bss->next)
+ 			drv_event_eapol_rx(bss->ctx, lladdr.sll_addr, buf, len);
+ 	}
+--- a/src/drivers/driver_nl80211.h
++++ b/src/drivers/driver_nl80211.h
+@@ -404,8 +404,6 @@
+ s8 nl80211_get_link_id_by_freq(struct i802_bss *bss, unsigned int freq);
+ int nl80211_remove_link(struct i802_bss *bss, int link_id);
+ void nl80211_update_active_links(struct i802_bss *bss, int link_id);
+-int nl80211_has_ifidx(struct wpa_driver_nl80211_data *drv, int ifidx,
+-		      int ifidx_reason);
+ 
+ static inline bool nl80211_link_valid(u16 links, s8 link_id)
+ {
