@@ -1,0 +1,103 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: keep airtime weights and the vow_atf
+ switch across resets
+
+Two hardware airtime fairness settings were lost on a full reset:
+
+- A station's airtime weight. mt7915_mac_sta_add() always sent the
+  default weight. Keep the weight in the msta, which outlives the reset,
+  and send it from sta_add: in this tree mac80211 sends the weight when
+  it is set, and never for a station the restart re-adds (its subsys/390
+  notifies on insertion only).
+
+- vow_atf_en. mt7915_vow_init() set it to true, and runs again from
+  mt7915_mac_init() on every full reset, so turning airtime fairness off
+  through debugfs lasted until the next reset. Set the default once, in
+  mt7915_register_device().
+
+The DRR value's BSS group mask and its BWC group (upstream pending
+5ed926a3) are left as MediaTek's original code has them: which layout
+the firmware wants can't be told from the driver.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0080-wifi-mt76-mt7915-keep-airtime-weights-and-the-vow_at.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Adapted to the fork: mt7915_sta_set_airtime_weight() takes
+dev->mt76.mutex around the firmware call here, so the weight is kept
+inside that lock and sent only once the station is associated; and the
+source's "mac80211 re-sends a custom weight when it re-adds a station"
+is rewritten: in this tree it does not (subsys/390 notifies on insertion
+only), the kept value is what sta_add sends.
+Acts on this target (MT7986, not MT7915): witness, a custom
+`airtime_weight` stands after a full reset, and vow_atf stays off after
+one.
+
+---
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -669,10 +669,9 @@
+ 	}
+ }
+ 
++/* also after a full reset: keeps vow_atf_en as debugfs left it */
+ void mt7915_vow_init(struct mt7915_dev *dev)
+ {
+-	dev->vow_atf_en = true;
+-
+ 	mt7915_mcu_set_vow_drr_ctrl(dev, NULL, VOW_DRR_CTRL_AIRTIME_DEFICIT_BOUND, 0);
+ 	mt7915_mcu_set_vow_drr_ctrl(dev, NULL, VOW_DRR_CTRL_AIRTIME_QUANTUM_ALL, 0);
+ 	mt7915_mcu_set_vow_feature_ctrl(dev);
+@@ -1363,6 +1362,8 @@
+ 	mutex_init(&dev->dump_mutex);
+ 
+ 	dev->dbdc_support = mt7915_band_config(dev);
++	/* on by default from the MT7916 on; the vow_atf debugfs file sets it */
++	dev->vow_atf_en = !is_mt7915(&dev->mt76);
+ 
+ 	dev->mt76.num_phy = 1 + !!dev->dbdc_support;
+ 
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -970,7 +970,7 @@
+ 	if (!is_mt7915(&dev->mt76)) {
+ 		mt7915_mcu_set_vow_drr_ctrl(dev, msta, VOW_DRR_CTRL_STA_PAUSE, 0);
+ 		mt7915_sta_vow_set_airtime_weight(dev, msta,
+-						  IEEE80211_DEFAULT_AIRTIME_WEIGHT);
++			msta->airtime_weight ?: IEEE80211_DEFAULT_AIRTIME_WEIGHT);
+ 	}
+ 
+ 	return 0;
+@@ -1647,8 +1647,18 @@
+ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+-	if (!is_mt7915(&dev->mt76) && msta->wcid.sta)
+-		mt7915_sta_vow_set_airtime_weight(dev, msta, weight);
++	if (!is_mt7915(&dev->mt76)) {
++		/*
++		 * Kept for mt7915_mac_sta_add(): the msta outlives a full
++		 * reset, and in this tree mac80211 sends the weight when it is
++		 * set, never for the station the restart re-adds (subsys/390
++		 * notifies on insertion only), so the value is what the
++		 * station is re-added with.
++		 */
++		msta->airtime_weight = weight;
++		if (msta->wcid.sta)
++			mt7915_sta_vow_set_airtime_weight(dev, msta, weight);
++	}
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -190,6 +190,8 @@
+ 
+ 	struct list_head rc_list;
+ 	u32 airtime_ac[8];
++	/* mac80211's airtime weight, 0 until it sets one */
++	u16 airtime_weight;
+ 
+ 	int ack_signal;
+ 	struct ewma_avg_signal avg_ack_signal;
