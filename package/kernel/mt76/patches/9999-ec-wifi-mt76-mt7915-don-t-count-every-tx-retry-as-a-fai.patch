@@ -1,0 +1,38 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: don't count every tx retry as a failure
+
+The tx-free event's MPDU header words carry how many times a frame was
+sent and whether it was finally acked. mt7915_mac_tx_free() counted
+tx_failed as the retries plus the status bit, so a frame acked on its
+third try added 2 to tx_failed as well as to tx_retries. On the router
+`iw station dump` showed tx failed equal to tx retries for every client,
+which hides the frames that were actually lost.
+
+Count a failure only when the status says the frame wasn't acked, as
+mt7921 and mt7925 do. tx_retries is unchanged.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0065-wifi-mt76-mt7915-don-t-count-every-tx-retry-as-a-fai.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Rebased on the fork's tree: the two branches now feed one
+mt7915_mac_tx_free_mpdu(), which already takes the status bit alone as
+failed and added the retries itself.
+Inert under WED (live here): this block is skipped when the PPE runs the
+tx-free events, and the WED tx status reports retries and failures
+apart. Acts without WED: witness, `iw station dump` tx failed stops
+equalling tx retries for a client that retries.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -965,7 +965,7 @@
+ 		return;
+ 
+ 	wcid->stats.tx_retries += tx_retries;
+-	wcid->stats.tx_failed += tx_retries + failed;
++	wcid->stats.tx_failed += failed;
+ 	if (count)
+ 		wcid->stats.tx_attempts[min_t(u32, fls(count - 1), 4)]++;
+ }
