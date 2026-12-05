@@ -1,0 +1,41 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: reset spatial reuse shadow state on full
+ reset
+
+mt7915_mac_full_reset() restarts the firmware and clears dev->vif_mask
+and phy->omac_mask, after which mac80211 re-adds interfaces with fresh
+VIF indices. phy->spr_vifs, spr_dpd_off and spr_forced_off were not
+cleared, leaving stale VIF bits that prevent disabling spatial reuse
+and stale firmware-state flags on both bands.
+
+Reset spr_vifs, spr_dpd_off and spr_forced_off on both phys during
+mt7915_mac_full_reset() while keeping the configured spr_mode.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0190-wifi-mt76-mt7915-reset-spatial-reuse-shadow-state-on.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Depends on 9999-e7 (spatial reuse mode per radio): without it the
+spr_* fields it clears do not exist.
+
+---
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1736,8 +1736,15 @@
+ 	}
+ 
+ 	dev->phy.omac_mask = 0;
+-	if (phy2)
++	dev->phy.spr_vifs = 0;
++	dev->phy.spr_dpd_off = false;
++	dev->phy.spr_forced_off = false;
++	if (phy2) {
+ 		phy2->omac_mask = 0;
++		phy2->spr_vifs = 0;
++		phy2->spr_dpd_off = false;
++		phy2->spr_forced_off = false;
++	}
+ 
+ 	/* the restarted firmware has no radar detector running */
+ 	dev->mphy.dfs_state = MT_DFS_STATE_UNKNOWN;
