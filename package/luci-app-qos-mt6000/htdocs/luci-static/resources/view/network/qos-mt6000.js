@@ -2,6 +2,7 @@
 'require view';
 'require form';
 'require fs';
+'require poll';
 
 /*
  * GL-MT6000 QoS : formulaire de /etc/config/qos-mt6000.
@@ -55,13 +56,15 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'chain' ]), ''),
-			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'status' ]), '')
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'status' ]), ''),
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'stats' ]), '')
 		]);
 	},
 
 	render: function(data) {
 		var chain = (data && data[0]) || '';
 		var status = (data && data[1]) || '';
+		var statsText = (data && data[2]) || '';
 		var m, s, o;
 
 		m = new form.Map('qos-mt6000', _('GL-MT6000 QoS'),
@@ -386,10 +389,174 @@ return view.extend({
 			_('Recorded by the init script alongside the rate.'));
 		o.optional = true;
 
+		/*
+		 * Etat live : l'action `stats` du script (lecture seule) compare la
+		 * configuration au qdisc, aux knobs debugfs et a la chaine descendante
+		 * reellement poses. Un ecart est signale, le formulaire n'est pas modifie.
+		 */
+		var liveNode = E('div', { 'class': 'cbi-section' });
+
+		function badge(ok, label) {
+			/* The bootstrap theme of this image knows .label.success/.label.warning,
+			 * not the .label-success/.label-danger names. */
+			return E('span', {
+				'class': ok ? 'label success' : 'label warning',
+				'style': 'margin-right:6px'
+			}, label);
+		}
+
+		function text(v) {
+			/* E() puts a lone string through innerHTML; an array of strings goes
+			 * through createTextNode, so a value from UCI/tc is never parsed. */
+			return [ v ];
+		}
+
+		function table(head, rows) {
+			var trs = [ E('tr', { 'class': 'tr table-titles' }, head.map(function(h) {
+				return E('th', { 'class': 'th' }, text(h));
+			})) ];
+
+			rows.forEach(function(r) {
+				trs.push(E('tr', { 'class': 'tr' }, r.map(function(v) {
+					return E('td', { 'class': 'td' }, text(v));
+				})));
+			});
+
+			return E('table', { 'class': 'table' }, trs);
+		}
+
+		var liveText = null;
+
+		function renderLive(raw) {
+			/* Same text: leave the DOM alone, so a selection or a scroll position
+			 * in the <pre> blocks survives an idle poll tick. */
+			if (raw === liveText)
+				return;
+
+			liveText = raw;
+
+			var d = null, out = [];
+
+			try {
+				d = JSON.parse(raw || '');
+			}
+			catch (e) {
+				d = null;
+			}
+
+			out.push(E('h3', {}, _('Live')));
+
+			if (!d || !d.config || !d.live) {
+				out.push(E('p', { 'class': 'alert-message warning' },
+					_('No live state: is the service installed and enabled?')));
+			}
+			else {
+				var c = d.config, l = d.live;
+				var problems = Array.isArray(d.problems) ? d.problems : [];
+				var knobsC = (c.knobs && typeof(c.knobs) === 'object') ? c.knobs : {};
+				var knobsL = (l.knobs && typeof(l.knobs) === 'object') ? l.knobs : {};
+				var allKnobs = [], seen = {};
+
+				Object.keys(knobsC).concat(Object.keys(knobsL)).forEach(function(k) {
+					if (!seen[k]) {
+						seen[k] = true;
+						allKnobs.push(k);
+					}
+				});
+
+				if (problems.length) {
+					out.push(E('div', { 'class': 'alert-message warning' }, [
+						E('strong', {}, _('The live state does not match the configuration:')),
+						E('ul', {}, problems.map(function(p) {
+							return E('li', {}, text(p));
+						}))
+					]));
+				}
+				else {
+					out.push(E('div', { 'class': 'alert-message success' },
+						_('The live state matches the configuration.')));
+				}
+
+				var bw = l.root ? (/\bbandwidth\s+(\S+)/.exec(l.root) || [])[1] : null;
+
+				out.push(table([ _('Setting'), _('Configuration'), _('Live') ], [
+					[ _('Enabled'),
+					  c.enabled == null ? '-' : (c.enabled ? _('yes') : _('no')),
+					  '-' ],
+					[ _('Root qdisc'), c.qdisc || '-',
+					  l.root_kind ? l.root_kind : _('none') ],
+					[ _('Device'), c.device || '-', '-' ],
+					[ _('Bandwidth'), c.bandwidth || _('default'),
+					  bw ? bw : '-' ],
+					[ _('ECN'), _('out %s / in %s').format(c.ecn_egress, c.ecn_ingress), '-' ],
+					[ _('QDMA TX moderation'),
+					  c.qdma_tx_dim == null ? '-' : c.qdma_tx_dim,
+					  l.qdma_tx_dim == null ? '-' : l.qdma_tx_dim ],
+					[ _('TCP window clamp (cake-wnd)'),
+					  c.qdisc === 'cake-wnd' ? _('on') : _('off'),
+					  l.wnd_clamp == null ? _('no module parameter') : l.wnd_clamp ]
+				]));
+
+				if (allKnobs.length) {
+					out.push(E('h4', {}, _('cake_mq tuning, configuration against debugfs')));
+					out.push(table([ _('Knob'), _('Configuration'), _('Live') ],
+						allKnobs.map(function(k) {
+							var cv = k in knobsC ? knobsC[k] : '';
+							var lv = k in knobsL ? knobsL[k] : '';
+							return [ k, cv === '' ? _('kernel default') : cv,
+							         lv === '' ? _('empty') : lv ];
+						})));
+				}
+
+				out.push(E('h4', {}, _('Download chain')));
+				out.push(E('p', {}, [
+					badge(l.ifb && l.ifb.present, _('ifb4eth1 present')),
+					badge(l.ifb && l.ifb.up, _('up')),
+					badge(l.ifb && l.ifb.cake, _('cake')),
+					badge(l.ifb && l.ifb.cake_ingress, _('ingress')),
+					badge(l.ifb && l.ifb.clsact, _('clsact')),
+					badge(l.mirred, _('mirred eth1'))
+				]));
+
+				if (Array.isArray(l.qdiscs) && l.qdiscs.length) {
+					out.push(E('h4', {}, _('Qdiscs on %s').format(c.device || '')));
+					out.push(E('pre', { 'style': 'overflow:auto' }, text(l.qdiscs.join('\n'))));
+				}
+
+				if (Array.isArray(l.stats_lines) && l.stats_lines.length) {
+					out.push(E('h4', {}, _('cake_mq counters')));
+					out.push(E('pre', { 'style': 'overflow:auto' }, text(l.stats_lines.join('\n'))));
+				}
+			}
+
+			while (liveNode.firstChild)
+				liveNode.removeChild(liveNode.firstChild);
+
+			for (var i = 0; i < out.length; i++)
+				liveNode.appendChild(out[i]);
+		}
+
+		try {
+			renderLive(statsText);
+		}
+		catch (e) {
+			liveText = null;
+			renderLive('');
+		}
+
+		poll.add(function() {
+			return fs.exec_direct(SCRIPT, [ 'stats' ]).then(function(text) {
+				renderLive(text);
+			}, function() {
+				renderLive('');
+			});
+		}, 5);
+
 		return Promise.all([ m.render(), m2.render() ]).then(function(nodes) {
 			return E('div', {}, [
 				nodes[0],
 				nodes[1],
+				liveNode,
 				E('h3', {}, _('Status')),
 				E('pre', { 'style': 'overflow:auto' }, (status && status.trim()) || _('No status available.'))
 			]);

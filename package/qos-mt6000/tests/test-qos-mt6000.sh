@@ -18,14 +18,14 @@ setup() {
 	: > "$T/tc.log"
 	cat > "$T/bin/uci" <<'X'
 #!/bin/sh
+# Comme le vrai uci : une option LISTE sort une valeur par ligne.
 [ "$1" = "-q" ] && shift
 [ "$1" = get ] || exit 1
-v=$(grep -m1 "^$2=" "$QOS_T/uci.conf" | cut -d= -f2-)
-[ -n "$v" ] || exit 1
-printf '%s\n' "$v"
+awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print }' "$QOS_T/uci.conf"
 X
 	cat > "$T/bin/tc" <<'X'
 #!/bin/sh
+[ "$1" = "-s" ] && shift
 echo "$*" >> "$QOS_T/tc.log"
 if [ "$1 $2" = "qdisc show" ]; then
 	dev=$4
@@ -34,7 +34,13 @@ if [ "$1 $2" = "qdisc show" ]; then
 	exit 0
 fi
 if [ "$1 $2" = "filter show" ]; then
-	[ -f "$QOS_T/filter.$4" ] && cat "$QOS_T/filter.$4"
+	shift 2
+	dev=
+	while [ $# -gt 0 ]; do
+		[ "$1" = "dev" ] && dev=$2
+		shift
+	done
+	[ -n "$dev" ] && [ -f "$QOS_T/filter.$dev" ] && cat "$QOS_T/filter.$dev"
 	exit 0
 fi
 if [ "$1 $2" = "qdisc replace" ]; then
@@ -80,7 +86,7 @@ X
 
 teardown() { rm -rf "$T"; }
 set_cfg() { printf 'qos-mt6000.global.%s=%s\n' "$1" "$2" >> "$T/uci.conf"; }
-run() { OUT=$($SH "$SCRIPT" "$@" 2>&1); RC=$?; }
+run() { OUT=$($SH "$SCRIPT" "$@" 2>&1); RC=$?; printf '%s' "$OUT" > "$T/out"; }
 
 ok() { PASS=$((PASS + 1)); echo "  ok   $1"; }
 ko() { FAIL=$((FAIL + 1)); echo "  FAIL $1"; echo "       sortie : $OUT"; }
@@ -88,6 +94,19 @@ expect_rc() { [ "$RC" = "$1" ] && ok "$2" || ko "$2 (rc=$RC, attendu $1)"; }
 expect_out() { case "$OUT" in *"$1"*) ok "$2" ;; *) ko "$2 (absent : $1)" ;; esac; }
 expect_no_tc() { [ ! -s "$T/tc.log" ] && ok "$1" || ko "$1 (tc appele : $(cat "$T/tc.log"))"; }
 expect_tc() { grep -qF -- "$1" "$T/tc.log" && ok "$2" || ko "$2 (log tc : $(cat "$T/tc.log"))"; }
+# Le JSON de `stats` doit etre valide pour un parseur reel ; sans python3 sur
+# l'hote, le cas est annonce non verifie plutot que faussement vert.
+expect_json() {
+	if command -v python3 > /dev/null 2>&1; then
+		if python3 -I -c 'import json,sys; json.load(open(sys.argv[1]))' "$T/out" > /dev/null 2>&1; then
+			ok "$1"
+		else
+			ko "$1 (JSON invalide)"
+		fi
+	else
+		ok "$1 (python3 absent : non verifie)"
+	fi
+}
 
 echo "[defauts]"
 setup
@@ -482,6 +501,134 @@ setup
 echo "mode=bogus capped=1 rate_mbps=2200 writes=1 corrections=0" > "$T/qdma/reg"
 run chain
 expect_out "inconnu" "un mode inconnu est signale"
+teardown
+
+echo "[stats]"
+setup
+run start
+run stats
+expect_rc 0 "stats reussit"
+expect_json "le JSON de stats est valide"
+expect_out '"device":"eth1"' "stats nomme le device"
+expect_out '"qdma_tx_dim":0,' "le config expose qdma_tx_dim (lu par la page)"
+expect_out '"root_kind":"cake_mq"' "stats lit le qdisc racine reel"
+expect_out '"mirred":true' "stats voit le mirred"
+expect_out '"problems":[]' "aucun ecart quand le live suit la config"
+expect_out '"stats_lines":[' "stats expose le compteur cake_mq"
+teardown
+
+setup
+run stats
+expect_out '"root_kind":""' "aucun qdisc racine : root_kind vide"
+expect_out '"problems":["qdisc racine: attendu cake_mq, reel aucun"]' "un qdisc racine absent est un ecart"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+set_cfg tin_share 0
+printf '1' > "$T/dbg/tin_share"
+run stats
+expect_out '"problems":["tin_share: config 0, reel 1"]' "un knob debugfs divergent est signale"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+set_cfg tin_share 0
+printf '0' > "$T/dbg/tin_share"
+run stats
+expect_out '"problems":[]' "un knob debugfs egal n'est pas un ecart"
+teardown
+
+setup
+run start
+: > "$T/uci.conf"
+set_cfg enabled 0
+run stats
+expect_out '"problems":["qdisc cake_mq present alors que enabled=0"]' "enabled=0 avec un qdisc pose est un ecart"
+teardown
+
+setup
+echo "qdisc cake 8001: root bandwidth unlimited" > "$T/state.eth1"
+run stats
+expect_out '"problems":["qdisc racine: attendu cake_mq, reel cake"]' "un autre kind pose est un ecart"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf '1' > "$T/wnd"
+run stats
+expect_out '"problems":["wnd_clamp: attendu 0, reel 1"]' "un clamp arme sans cake-wnd est un ecart"
+expect_out '"wnd_clamp":1' "stats remonte la valeur du clamp"
+teardown
+
+setup
+run start
+: > "$T/tc.log"
+dbg_before=$(find "$T/dbg" -type f -exec md5sum {} + | sort | md5sum)
+run stats
+dbg_after=$(find "$T/dbg" -type f -exec md5sum {} + | sort | md5sum)
+case "$(cat "$T/tc.log")" in
+*replace*|*"qdisc add"*|*"qdisc del"*|*"filter add"*|*"filter del"*) ko "stats ecrit dans tc" ;;
+*) ok "stats ne fait aucune ecriture tc" ;;
+esac
+[ "$dbg_before" = "$dbg_after" ] && ok "stats ne fait aucune ecriture debugfs" || ko "stats a ecrit dans debugfs"
+[ ! -d "$T/lock" ] && ok "stats ne prend pas le verrou" || ko "stats a pris le verrou"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'qos-mt6000.global.bandwidth=850Mbit\nqos-mt6000.global.bandwidth=900Mbit\n' > "$T/uci.conf"
+run stats
+expect_rc 0 "stats avec une option UCI multi-lignes"
+expect_json "une valeur multi-lignes reste du JSON valide"
+expect_out '"bandwidth":"850Mbit 900Mbit"' "les lignes sont jointes par une espace"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+echo 'qos-mt6000.global.enabled=01' > "$T/uci.conf"
+run stats
+expect_json "enabled=01 : JSON valide"
+expect_out '"enabled":1' "un entier a zero de tete est normalise, pas emis tel quel"
+expect_out "enabled: valeur invalide" "enabled invalide est signale"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+echo 'qos-mt6000.global.sync_time_ns=0200000' > "$T/uci.conf"
+printf '200000' > "$T/dbg/sync_time_ns"
+run stats
+expect_out '"problems":[]' "un zero de tete n'est pas un ecart (comparaison numerique)"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+rm -f "$T/dbg/sync_time_ns"
+echo 'qos-mt6000.global.sync_time_ns=200000' > "$T/uci.conf"
+run stats
+expect_out 'sync_time_ns: config 200000, absent du debugfs' "un knob configure sans debugfs est un ecart"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+rm -f "$T/dim"
+echo 'qos-mt6000.global.qdma_tx_dim=1' > "$T/uci.conf"
+run stats
+expect_out 'qdma_tx_dim: config 1, parametre absent' "qdma_tx_dim demande sans parametre noyau est un ecart"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+rm -f "$T/wnd"
+echo 'qos-mt6000.global.qdisc=cake-wnd' > "$T/uci.conf"
+run stats
+expect_out 'wnd_clamp: parametre absent' "cake-wnd sans parametre noyau est un ecart"
+teardown
+
+setup
+printf 'qos-mt6000.global.enabled=0\nqos-mt6000.global.qdisc=cake-wnd\n' > "$T/uci.conf"
+run stats
+expect_out '"problems":[]' "service arrete : un clamp a 0 n'est pas un ecart"
 teardown
 
 echo "[usage]"

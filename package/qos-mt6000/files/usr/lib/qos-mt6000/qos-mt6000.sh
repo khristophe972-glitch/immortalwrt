@@ -4,7 +4,7 @@
 # qos-mt6000.sh : gere le qdisc racine cake_mq du port WAN a partir de
 # /etc/config/qos-mt6000.
 #
-# usage : qos-mt6000.sh start | stop | check | status
+# usage : qos-mt6000.sh start | stop | check | status | stats | chain
 #   start  : valide la configuration, remplace le qdisc racine (tc qdisc
 #            replace, jamais change), applique les reglages debugfs de
 #            cake_mq, pose les filtres d'effacement ECN demandes, puis
@@ -13,6 +13,8 @@
 #   check  : valide la configuration et affiche les commandes, sans rien
 #            appliquer (dry-run)
 #   status : affiche la configuration, le qdisc reel et les reglages debugfs
+#   stats  : etat reel en JSON pour LuCI (lecture seule, aucune ecriture)
+#   chain  : vue de la chaine du descendant (lecture seule)
 #
 # Toutes les valeurs lues dans UCI sont validees avant d'etre utilisees dans
 # une commande : une valeur invalide arrete l'operation sans rien modifier.
@@ -39,6 +41,47 @@ KNOBS="sync_time_ns active_window_ns active_release active_hold tin_share tin_ho
 log() {
 	logger -t "$NAME" "$*" 2> /dev/null
 	echo "$NAME: $*" >&2
+}
+
+# --- JSON (action stats, lecture seule) --------------------------------
+# Une valeur peut venir d'une option UCI de type LISTE : `uci get` imprime
+# alors une ligne par element. Un retour a la ligne brut casse le JSON, donc
+# tout caractere de controle disparait (les retours a la ligne et les
+# tabulations deviennent une espace) avant l'echappement de \ et ".
+json_string() {
+	printf '"%s"' "$(printf '%s' "$1" | LC_ALL=C tr -d '\001-\010\013-\037' \
+		| tr '\012\011' '  ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"
+}
+
+# Entier JSON : les zeros de tete (que l'UCI accepte) rendraient "01", invalide.
+json_uint_or_null() {
+	local v
+	case "$1" in
+	'' | *[!0-9]*) printf 'null'; return ;;
+	esac
+	v=$(printf '%s' "$1" | sed 's/^0*//')
+	printf '%s' "${v:-0}"
+}
+
+# Meme normalisation pour comparer une valeur de config a une lecture kernel.
+norm_uint() {
+	local v
+	case "$1" in
+	'' | *[!0-9]*) printf '%s' "$1"; return ;;
+	esac
+	v=$(printf '%s' "$1" | sed 's/^0*//')
+	printf '%s' "${v:-0}"
+}
+
+# Ecrit les lignes d'une commande en tableau JSON de chaines.
+json_lines() {
+	local sep= line
+	printf '['
+	while IFS= read -r line || [ -n "$line" ]; do
+		printf '%s%s' "$sep" "$(json_string "$line")"
+		sep=,
+	done
+	printf ']'
 }
 
 cfg() {
@@ -507,7 +550,7 @@ chain_check() {
 		case "$q" in
 		*cake*) f=$(printf '%s\n' "$q" | grep -c ingress)
 			[ "$f" -ge 1 ] && chain_line ok "$IFB qdisc" "cake, mode ingress" ||
-				chain_line ko "$IFB qdisc" "cake SANS ingress (le clamp ne marc ! pas)"
+				chain_line ko "$IFB qdisc" "cake SANS ingress (le clamp ne marche pas)"
 			;;
 		*) chain_line ko "$IFB qdisc" "pas de cake" ;;
 		esac
@@ -587,8 +630,155 @@ do_status() {
 	return 0
 }
 
+# Accumule les problemes de l'action stats en tableau JSON.
+PROBLEMS=
+PSEP=
+problem() {
+	PROBLEMS=$PROBLEMS$PSEP$(json_string "$1")
+	PSEP=,
+}
+
+# do_stats : etat reel en JSON pour la page LuCI. LECTURE SEULE : aucun tc qui
+# ecrit, aucun debugfs ecrit, aucun verrou pris (une lecture pendant un start
+# peut voir l'instant d'avant ou d'apres, jamais un etat arme).
+do_stats() {
+	local root kind sep k v f st q actual exp
+	local ifb_present=false ifb_up=false ifb_cake=false ifb_ingress=false ifb_clsact=false mirred=false
+	load_config
+	PROBLEMS=
+	PSEP=
+
+	root=$(current_qdisc)
+	kind=
+	case "$root" in
+	"qdisc "*) kind=$(printf '%s' "${root#qdisc }" | cut -d' ' -f1) ;;
+	esac
+
+	printf '{"config":{"enabled":%s,"device":%s,"qdisc":%s,"bandwidth":%s,"ecn_egress":%s,"ecn_ingress":%s,"qdma_tx_dim":%s,"knobs":{' \
+		"$(json_uint_or_null "$ENABLED")" "$(json_string "$DEV")" \
+		"$(json_string "$QDISC")" "$(json_string "$BW")" \
+		"$(json_string "$ECN_EG")" "$(json_string "$ECN_IG")" \
+		"$(json_uint_or_null "$QDMA_DIM")"
+	sep=
+	for k in $KNOBS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		printf '%s%s:%s' "$sep" "$(json_string "$k")" "$(json_string "$v")"
+		sep=,
+	done
+	printf '}},'
+
+	printf '"live":{"root":%s,"root_kind":%s,"qdiscs":' \
+		"$(json_string "$root")" "$(json_string "$kind")"
+	"$TC" -s qdisc show dev "$DEV" 2> /dev/null | json_lines
+	printf ',"knobs":{'
+	sep=
+	for k in $KNOBS; do
+		f="$DEBUGFS/$k"
+		[ -r "$f" ] || continue
+		v=$(cat "$f" 2> /dev/null)
+		printf '%s%s:%s' "$sep" "$(json_string "$k")" "$(json_string "$v")"
+		sep=,
+	done
+	printf '},"stats_lines":'
+	if [ -r "$DEBUGFS/stats" ]; then
+		cat "$DEBUGFS/stats" 2> /dev/null | json_lines
+	else
+		printf '[]'
+	fi
+	printf ',"wnd_clamp":'
+	if [ -r "$WND_PARAM" ]; then
+		json_uint_or_null "$(cat "$WND_PARAM" 2> /dev/null)"
+	else
+		printf 'null'
+	fi
+	printf ',"qdma_tx_dim":'
+	if [ -r "$MTK_DIM_PARAM" ]; then
+		json_uint_or_null "$(cat "$MTK_DIM_PARAM" 2> /dev/null)"
+	else
+		printf 'null'
+	fi
+
+	if [ -e "$SYSNET/$IFB" ]; then
+		ifb_present=true
+		st=$(cat "$SYSNET/$IFB/flags" 2> /dev/null)
+		case "$st" in
+		0x* | 0X*) st=$((st)) ;;
+		*) st=0 ;;
+		esac
+		[ $((st & 1)) -eq 1 ] && ifb_up=true
+		q=$("$TC" qdisc show dev "$IFB" 2> /dev/null)
+		case "$q" in
+		*cake*)
+			ifb_cake=true
+			printf '%s\n' "$q" | grep -q ingress && ifb_ingress=true
+			;;
+		esac
+		case "$q" in
+		*clsact*) ifb_clsact=true ;;
+		esac
+	fi
+	"$TC" filter show dev "$DEV" ingress 2> /dev/null | grep -q "mirred.*$IFB" && mirred=true
+
+	printf ',"ifb":{"present":%s,"up":%s,"cake":%s,"cake_ingress":%s,"clsact":%s},"mirred":%s},' \
+		"$ifb_present" "$ifb_up" "$ifb_cake" "$ifb_ingress" "$ifb_clsact" "$mirred"
+
+	# --- ecarts configuration <-> etat reel ---------------------------
+	# Une valeur qui n'est pas 0/1 n'est pas appliquee par start : la nommer,
+	# plutot que la laisser passer pour un "null" muet.
+	case "$ENABLED" in
+	0 | 1) ;;
+	*) problem "enabled: valeur invalide '$ENABLED' (0 ou 1)" ;;
+	esac
+	if [ "$ENABLED" = 1 ]; then
+		[ "$kind" = "$(tc_kind "$QDISC")" ] ||
+			problem "qdisc racine: attendu $(tc_kind "$QDISC"), reel ${kind:-aucun}"
+	elif [ "$ENABLED" = 0 ]; then
+		case "$kind" in
+		cake | cake_mq) problem "qdisc $kind present alors que enabled=0" ;;
+		esac
+	fi
+	# Les knobs ne sont ecrits que pour cake_mq : comparer ailleurs serait un faux ecart.
+	if [ "$ENABLED" = 1 ] && [ "$(tc_kind "$QDISC")" = cake_mq ]; then
+		for k in $KNOBS; do
+			v=$(cfg "$k")
+			[ -n "$v" ] || continue
+			f="$DEBUGFS/$k"
+			if [ ! -r "$f" ]; then
+				problem "$k: config $v, absent du debugfs"
+				continue
+			fi
+			actual=$(cat "$f" 2> /dev/null)
+			[ "$(norm_uint "$actual")" = "$(norm_uint "$v")" ] ||
+				problem "$k: config $v, reel $actual"
+		done
+	fi
+	if [ "$ENABLED" = 1 ]; then
+		# A l'arret, do_start/do_stop laissent le clamp a 0 : c'est l'attendu.
+		exp=0
+		[ "$QDISC" = cake-wnd ] && exp=1
+		if [ -r "$WND_PARAM" ]; then
+			actual=$(cat "$WND_PARAM" 2> /dev/null)
+			[ "$(norm_uint "$actual")" = "$exp" ] ||
+				problem "wnd_clamp: attendu $exp, reel $actual"
+		elif [ "$QDISC" = cake-wnd ]; then
+			problem "wnd_clamp: parametre absent (module sans le clamp, cake-wnd impossible)"
+		fi
+		if [ -r "$MTK_DIM_PARAM" ]; then
+			actual=$(cat "$MTK_DIM_PARAM" 2> /dev/null)
+			[ "$(norm_uint "$actual")" = "$(norm_uint "$QDMA_DIM")" ] ||
+				problem "qdma_tx_dim: config $QDMA_DIM, reel $actual"
+		elif [ "$QDMA_DIM" = 1 ]; then
+			problem "qdma_tx_dim: config 1, parametre absent (noyau sans 999-2731)"
+		fi
+	fi
+
+	printf '"problems":[%s]}\n' "$PROBLEMS"
+	return 0
+}
+
 usage() {
-	echo "usage : $0 start | stop | check | status | chain" >&2
+	echo "usage : $0 start | stop | check | status | stats | chain" >&2
 }
 
 case "$1" in
@@ -606,6 +796,10 @@ check)
 	;;
 status)
 	do_status
+	exit $?
+	;;
+stats)
+	do_stats
 	exit $?
 	;;
 chain)

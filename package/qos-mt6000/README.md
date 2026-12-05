@@ -7,10 +7,10 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 
 | Fichier | Role |
 |---|---|
-| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status |
+| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000` et sur `ifup` de l'interface declenchante |
 | `package/qos-mt6000/files/etc/config/qos-mt6000` | configuration UCI, valeurs par defaut = qdisc de production du 04/10/2026 |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 123 tests avec faux tc/uci/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 208 tests avec faux tc/uci/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
 ## Comportement
@@ -66,12 +66,25 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   et le retour a `keep` les retirent. Cout : `pedit` force le chemin lent (skb modifiable).
 * `enabled '0'` : rien n'est modifie. `stop` supprime le qdisc racine (retour au qdisc par defaut).
 * Un verrou (`/tmp/qos-mt6000.lock`) evite deux applications simultanees.
+* `stats` : etat reel en JSON pour la page LuCI (`config`, `live`, `problems`). LECTURE SEULE
+  et sans verrou : il lit le qdisc racine et ses compteurs (`tc -s qdisc show`), les knobs
+  debugfs de cake_mq, `/sys/kernel/debug/cake_mq/stats`, `wnd_clamp`, `qdma_tx_dim`, l'ifb
+  et son `mirred` ; aucun `tc` ni `debugfs` n'est ecrit. `problems` liste, quand le service
+  est actif, les ecarts entre `/etc/config/qos-mt6000` et le live : kind du qdisc racine,
+  qdisc encore pose avec `enabled=0`, `enabled` hors 0/1, knob configure mais absent du
+  debugfs ou different (comparaison numerique : un zero de tete n'est pas un ecart),
+  `wnd_clamp` arme sans `cake-wnd` ou parametre absent quand `cake-wnd` est demande,
+  `qdma_tx_dim` divergent ou parametre noyau absent quand il vaut 1. Les valeurs de config
+  sont normalisees pour rester du JSON valide (une option UCI de type liste sort une valeur
+  par ligne : les lignes sont jointes par une espace). La page QoS le sonde toutes les 5 s
+  dans sa section « Live ».
 
 ## Commandes
 
     /etc/init.d/qos-mt6000 check     # valide et affiche les commandes, sans rien appliquer
     /etc/init.d/qos-mt6000 reload    # applique
     /etc/init.d/qos-mt6000 status    # configuration, qdisc reel, reglages debugfs
+    /usr/lib/qos-mt6000/qos-mt6000.sh stats   # meme etat, en JSON (page LuCI)
     logread -e qos-mt6000            # journal
 
 ## Migration depuis rc.local
