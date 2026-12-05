@@ -1,0 +1,305 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: spatial reuse mode per radio
+
+The firmware's spatial reuse switches are per band, but sr_scene_detect is
+one module parameter for every radio, and takes effect only when a BSS next
+starts.
+
+A debugfs file per radio, spatial_reuse: auto (the firmware's scene
+detection, as before, and still following sr_scene_detect), fixed (the
+thresholds the BSS advertises) or off. A write takes effect at once on
+what's running, without restarting Wi-Fi, under the wiphy lock through
+wiphy_locked_debugfs_write(), as removing the file waits for a writer. If
+the firmware refuses, the writer gets the error, the mode stays asked for,
+and the same write tries again.
+
+Each way between the modes works, which took more than the switch:
+- a fixed threshold turns the firmware's own adjustment off (SPR_ENABLE_DPD)
+  and off turns spatial reuse off (SPR_ENABLE), and with scene detection
+  nothing turned either back on: going back to auto does now, once;
+- the switches are the band's and the settings a BSS's, so an interface whose
+  BSS doesn't use spatial reuse no longer switches off what another set up
+  on the band (spr_vifs);
+- a firmware restart loses the settings and mac80211 doesn't send
+  BSS_CHANGED_HE_OBSS_PD for it: reconfig_complete applies them again.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0134-wifi-mt76-mt7915-spatial-reuse-mode-per-radio.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Rebased on the fork's tree: in mt7915_reconfig_complete() the source's
+own RESTART block is merged with the fork's BSS colour restore (9999-91)
+into one block, so the spatial reuse settings are reapplied beside the
+colour, before ieee80211_wake_queues() as in the source.
+
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1424,6 +1424,50 @@
+ DEFINE_DEBUGFS_ATTRIBUTE(fops_rf_regval, mt7915_rf_regval_get,
+ 			 mt7915_rf_regval_set, "0x%08llx\n");
+ 
++static ssize_t
++mt7915_spatial_reuse_read(struct file *file, char __user *userbuf,
++			  size_t count, loff_t *ppos)
++{
++	struct mt7915_phy *phy = file->private_data;
++	char buf[8];
++	int len;
++
++	len = scnprintf(buf, sizeof(buf), "%s\n", mt7915_spr_mode_name(phy));
++
++	return simple_read_from_buffer(userbuf, count, ppos, buf, len);
++}
++
++static ssize_t
++mt7915_spatial_reuse_handler(struct wiphy *wiphy, struct file *file, char *buf,
++			     size_t count, void *data)
++{
++	int ret = mt7915_spr_set_mode(data, buf);
++
++	return ret ? ret : count;
++}
++
++/* auto, fixed or off: see enum mt7915_spr_mode. In the wiphy lock's own way
++ * for debugfs: removing the file waits for a writer, under that lock.
++ */
++static ssize_t
++mt7915_spatial_reuse_write(struct file *file, const char __user *userbuf,
++			   size_t count, loff_t *ppos)
++{
++	struct mt7915_phy *phy = file->private_data;
++	char buf[8];
++
++	return wiphy_locked_debugfs_write(phy->mt76->hw->wiphy, file, buf,
++					  sizeof(buf), userbuf, count,
++					  mt7915_spatial_reuse_handler, phy);
++}
++
++static const struct file_operations mt7915_spatial_reuse_fops = {
++	.open = simple_open,
++	.read = mt7915_spatial_reuse_read,
++	.write = mt7915_spatial_reuse_write,
++	.llseek = default_llseek,
++};
++
+ static const char * const mt7915_twt_trigger_names[] = {
+ 	[MT7915_TWT_TRIGGER_ALLOW] = "allow",
+ 	[MT7915_TWT_TRIGGER_NEVER] = "never",
+@@ -1687,6 +1731,8 @@
+ 	debugfs_create_file("twt_teardown", 0200, dir, phy,
+ 			    &mt7915_twt_teardown_fops);
+ 	debugfs_create_file("rf_regval", 0600, dir, dev, &fops_rf_regval);
++	debugfs_create_file("spatial_reuse", 0600, dir, phy,
++			    &mt7915_spatial_reuse_fops);
+ 	debugfs_create_u32("rx_event_frags", 0400, dir, &dev->rx_event_frags);
+ 	if (!is_mt7915(&dev->mt76))
+ 		debugfs_create_file("vow_atf", 0600, dir, dev, &fops_vow_atf);
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -327,6 +327,7 @@
+ 	mutex_lock(&dev->mt76.mutex);
+ 	dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
+ 	phy->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
++	phy->spr_vifs &= ~BIT_ULL(mvif->mt76.idx);
+ 	mt76_wcid_mask_clear(dev->mt76.wcid_mask, mvif->sta.wcid.idx);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -2061,6 +2062,78 @@
+ }
+ #endif
+ 
++static const char * const mt7915_spr_mode_names[] = {
++	[MT7915_SPR_AUTO] = "auto",
++	[MT7915_SPR_FIXED] = "fixed",
++	[MT7915_SPR_OFF] = "off",
++};
++
++const char *mt7915_spr_mode_name(const struct mt7915_phy *phy)
++{
++	return mt7915_spr_mode_names[phy->spr_mode];
++}
++
++struct mt7915_spr_apply_data {
++	struct mt7915_phy *phy;
++	int err;	/* the first firmware error */
++};
++
++static void mt7915_spr_apply_iter(void *_data, u8 *mac, struct ieee80211_vif *vif)
++{
++	struct mt7915_spr_apply_data *data = _data;
++	int ret;
++
++	if (!vif->bss_conf.he_support)
++		return;
++
++	ret = mt7915_mcu_add_obss_spr(data->phy, vif, &vif->bss_conf.he_obss_pd);
++	if (ret && !data->err)
++		data->err = ret;
++}
++
++/* What mac80211's BSS_CHANGED_HE_OBSS_PD does when a BSS starts, for the
++ * ones already running. Under the wiphy lock.
++ */
++static int mt7915_spr_apply(struct mt7915_phy *phy)
++{
++	struct mt7915_spr_apply_data data = { .phy = phy };
++	struct mt7915_dev *dev = phy->dev;
++
++	mutex_lock(&dev->mt76.mutex);
++	ieee80211_iterate_active_interfaces_mtx(phy->mt76->hw,
++						IEEE80211_IFACE_ITER_NORMAL,
++						mt7915_spr_apply_iter, &data);
++	mutex_unlock(&dev->mt76.mutex);
++
++	if (data.err)
++		dev_warn(dev->mt76.dev, "spatial reuse %s not applied: %d\n",
++			 mt7915_spr_mode_name(phy), data.err);
++
++	return data.err;
++}
++
++/* A radio's spatial reuse mode, by name, at once. Under the wiphy lock. If the
++ * firmware refuses it, the mode stays asked for, for what starts later, the
++ * writer hears why, and writing it again tries again.
++ */
++int mt7915_spr_set_mode(struct mt7915_phy *phy, const char *name)
++{
++	int mode = sysfs_match_string(mt7915_spr_mode_names, name);
++	int ret;
++
++	if (mode < 0)
++		return mode;
++
++	if (mode == phy->spr_mode && !phy->spr_unapplied)
++		return 0;
++
++	phy->spr_mode = mode;
++	ret = mt7915_spr_apply(phy);
++	phy->spr_unapplied = !!ret;
++
++	return ret;
++}
++
+ /* The restarted firmware has no BSS colour either: mac80211 sends
+  * BSS_CHANGED_HE_BSS_COLOR when a BSS starts with one and when its colour
+  * changes, not for a restart, while the beacon goes on announcing the colour.
+@@ -2109,11 +2182,13 @@
+ {
+ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
+ 
+-	/* the firmware restarted without its BSS colour: mac80211 sends
+-	 * BSS_CHANGED_HE_BSS_COLOR for a start and a change, not a restart
++	/* the firmware restarted without its BSS colour or its spatial reuse
++	 * settings: mac80211 sends neither for a restart
+ 	 */
+-	if (reconfig_type == IEEE80211_RECONFIG_TYPE_RESTART)
++	if (reconfig_type == IEEE80211_RECONFIG_TYPE_RESTART) {
+ 		mt7915_bss_color_restore(phy);
++		phy->spr_unapplied = !!mt7915_spr_apply(phy);
++	}
+ 
+ 	ieee80211_wake_queues(hw);
+ 
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -4395,6 +4395,7 @@
+ 	ret = mt7915_mcu_enable_obss_spr(phy, SPR_ENABLE_DPD, false);
+ 	if (ret)
+ 		return ret;
++	phy->spr_dpd_off = true;
+ 
+ 	if (he_obss_pd->sr_ctrl &
+ 	    IEEE80211_HE_SPR_NON_SRG_OBSS_PD_SR_DISALLOWED)
+@@ -4497,23 +4498,47 @@
+ int mt7915_mcu_add_obss_spr(struct mt7915_phy *phy, struct ieee80211_vif *vif,
+ 			    struct ieee80211_he_obss_pd *he_obss_pd)
+ {
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	bool detect = phy->spr_mode == MT7915_SPR_AUTO && sr_scene_detect;
++	bool enable = he_obss_pd->enable && phy->spr_mode != MT7915_SPR_OFF;
+ 	int ret;
+ 
++	/* The firmware's switches are the band's: an interface whose BSS
++	 * doesn't use spatial reuse leaves alone what another's set up.
++	 */
++	if (he_obss_pd->enable)
++		phy->spr_vifs |= BIT_ULL(mvif->mt76.idx);
++	else
++		phy->spr_vifs &= ~BIT_ULL(mvif->mt76.idx);
++	if (!he_obss_pd->enable && phy->spr_vifs)
++		return 0;
++
+ 	/* enable firmware scene detection algorithms */
+-	ret = mt7915_mcu_enable_obss_spr(phy, SPR_ENABLE_SD, sr_scene_detect);
++	ret = mt7915_mcu_enable_obss_spr(phy, SPR_ENABLE_SD, detect);
+ 	if (ret)
+ 		return ret;
+ 
+-	/* firmware dynamically adjusts PD threshold so skip manual control */
+-	if (sr_scene_detect && !he_obss_pd->enable)
++	/* a fixed threshold turned firmware's own adjustment off */
++	if (detect && phy->spr_dpd_off) {
++		ret = mt7915_mcu_enable_obss_spr(phy, SPR_ENABLE_DPD, true);
++		if (ret)
++			return ret;
++		phy->spr_dpd_off = false;
++	}
++
++	/* firmware dynamically adjusts PD threshold so skip manual control,
++	 * unless the driver turned spatial reuse off: only it can undo that
++	 */
++	if (detect && !enable && !phy->spr_forced_off)
+ 		return 0;
+ 
+ 	/* enable spatial reuse */
+-	ret = mt7915_mcu_enable_obss_spr(phy, SPR_ENABLE, he_obss_pd->enable);
++	ret = mt7915_mcu_enable_obss_spr(phy, SPR_ENABLE, enable || detect);
+ 	if (ret)
+ 		return ret;
++	phy->spr_forced_off = !enable && !detect;
+ 
+-	if (sr_scene_detect || !he_obss_pd->enable)
++	if (detect || !enable)
+ 		return 0;
+ 
+ 	ret = mt7915_mcu_enable_obss_spr(phy, SPR_ENABLE_TX, true);
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -273,10 +273,26 @@
+ 	u32 index;
+ };
+ 
++/* What a radio does about other networks' transmissions it could talk over
++ * (OBSS PD spatial reuse), each radio's debugfs file spatial_reuse. The
++ * BSS's own beacons, what its devices may do, come from hostapd.
++ */
++enum mt7915_spr_mode {
++	MT7915_SPR_AUTO,	/* firmware's scene detection (sr_scene_detect) */
++	MT7915_SPR_FIXED,	/* the thresholds the BSS advertises */
++	MT7915_SPR_OFF,		/* none */
++};
++
+ struct mt7915_phy {
+ 	struct mt76_phy *mt76;
+ 	struct mt7915_dev *dev;
+ 
++	u8 spr_mode;		/* enum mt7915_spr_mode */
++	bool spr_dpd_off;	/* a fixed threshold turned firmware's adjustment off */
++	bool spr_forced_off;	/* the driver turned the band's spatial reuse off */
++	bool spr_unapplied;	/* the firmware refused the mode: a write tries again */
++	u64 spr_vifs;		/* the interfaces whose BSS uses it, by mvif idx */
++
+ 	struct ieee80211_sband_iftype_data iftype[NUM_NL80211_BANDS][NUM_NL80211_IFTYPES];
+ 
+ 	struct ieee80211_vif *monitor_vif;
+@@ -669,6 +685,8 @@
+ 			  int enable, u32 changed);
+ int mt7915_mcu_set_protection(struct mt7915_phy *phy, struct ieee80211_vif *vif,
+ 			      u8 ht_mode, bool use_cts_prot);
++const char *mt7915_spr_mode_name(const struct mt7915_phy *phy);
++int mt7915_spr_set_mode(struct mt7915_phy *phy, const char *name);
+ int mt7915_mcu_add_obss_spr(struct mt7915_phy *phy, struct ieee80211_vif *vif,
+ 			    struct ieee80211_he_obss_pd *he_obss_pd);
+ int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
