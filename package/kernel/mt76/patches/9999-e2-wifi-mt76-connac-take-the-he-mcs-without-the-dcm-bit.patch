@@ -1,0 +1,59 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: connac: take the HE MCS without the DCM bit
+ from tx status
+
+For HE rates, bits 4 and 5 of the tx rate index are DCM and the SU
+extended range tone, not part of the MCS. mt76_connac2_mac_fill_txs()
+read the MCS with MT_TX_RATE_IDX, so an HE frame sent with DCM read as
+MCS 16 and up: the status was dropped as an invalid HE MCS, it never
+updated the station's tx rate or the per-MCS counters, and rate.he_dcm
+could never be set. The rx path already masks the HE MCS to 4 bits.
+
+Mask it for HE modes too. Un-skip mt76_connac_test_txs_he_dcm.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0048-wifi-mt76-connac-take-the-HE-MCS-without-the-DCM-bit.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Rebased on the fork's tree (hunks 18 lines lower, in the fill_txs the
+fork carries). Acts on an HE frame sent with DCM (dual carrier
+modulation, the AP's or a station's choice for a long-range link): its
+tx status keeps the real MCS (4 bits) instead of being dropped as MCS
+16+, so the station's tx rate and the per-MCS counters move and
+rate.he_dcm is reported. Witness: a station at a DCM rate shows its
+MCS in debugfs tx_stats and no longer freezes its rate; the counters
+advance. Limit: the driver never sets the DCM/ER_SU bits in the txwi
+itself, so the corrected status is seen only when the firmware's rate
+control picks such a rate (the AP does advertise DCM, and the peer's
+DCM caps reach STA_REC_HE). Not fixed here, pre-existing: the MT7915's
+rx path computes dcm as idx & GENMASK(3, 0) & MT_PRXV_TX_DCM
+(mt76_connac_mac.c), always 0, so he_dcm from rx stays 0 whatever this
+patch does on tx.
+
+---
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -681,11 +681,16 @@
+ 	}
+ 
+ 	txrate = FIELD_GET(MT_TXS0_TX_RATE, txs);
++	mode = FIELD_GET(MT_TX_RATE_MODE, txrate);
+ 
+ 	rate.mcs = FIELD_GET(MT_TX_RATE_IDX, txrate);
+ 	rate.nss = FIELD_GET(MT_TX_RATE_NSS, txrate) + 1;
+ 	stbc = FIELD_GET(MT_TX_RATE_STBC, txrate);
+ 
++	/* for HE, bits 4 and 5 of the index are DCM and the SU ext tone */
++	if (mode >= MT_PHY_TYPE_HE_SU && mode <= MT_PHY_TYPE_HE_MU)
++		rate.mcs &= GENMASK(3, 0);
++
+ 	if (stbc && rate.nss > 1)
+ 		rate.nss >>= 1;
+ 
+@@ -694,7 +699,6 @@
+ 	if (rate.mcs < ARRAY_SIZE(stats->tx_mcs))
+ 		stats->tx_mcs[rate.mcs]++;
+ 
+-	mode = FIELD_GET(MT_TX_RATE_MODE, txrate);
+ 	switch (mode) {
+ 	case MT_PHY_TYPE_CCK:
+ 		cck = true;
