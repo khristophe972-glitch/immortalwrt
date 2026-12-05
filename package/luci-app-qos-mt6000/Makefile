@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI support for the GL-MT6000 root cake_mq qdisc
-LUCI_DEPENDS:=+qos-mt6000
+LUCI_DEPENDS:=+qos-mt6000 +netquality
 LUCI_PKGARCH:=all
 
 PKG_LICENSE:=GPL-2.0-only

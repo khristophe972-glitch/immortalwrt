@@ -126,6 +126,9 @@ jobs:
           # qos-mt6000 + page LuCI : paquets du fork (package/), hors feed
           echo "CONFIG_PACKAGE_qos-mt6000=y" >> .config
           echo "CONFIG_PACKAGE_luci-app-qos-mt6000=y" >> .config
+          # netquality : sonde de latence de la page Network quality (package/), tiree aussi
+          # par +netquality de la page ; ligne explicite pour que l'image la porte
+          echo "CONFIG_PACKAGE_netquality=y" >> .config
           # ifb-local-bypass : filtre eBPF du fork (package/) qui laisse sortir de la
           # chaine ingress d'eth1 le trafic termine sur un socket du routeur, avant le
           # mirred vers ifb4eth1 ; hors DEFAULT_PACKAGES ⇒ jamais construit sans cette ligne
@@ -185,6 +188,9 @@ jobs:
           echo "CONFIG_PACKAGE_bridger=y" >> .config
           echo "CONFIG_PACKAGE_qos-mt6000=y" >> .config
           echo "CONFIG_PACKAGE_luci-app-qos-mt6000=y" >> .config
+          # netquality : sonde de latence de la page Network quality (package/), tiree aussi
+          # par +netquality de la page ; ligne explicite pour que l'image la porte
+          echo "CONFIG_PACKAGE_netquality=y" >> .config
           echo "CONFIG_PACKAGE_ifb-local-bypass=y" >> .config
           echo "CONFIG_PACKAGE_irqbalance=y" >> .config
           echo "CONFIG_PACKAGE_luci-app-irqbalance=y" >> .config
@@ -210,6 +216,8 @@ jobs:
           # Preuve que kconfig a garde qos-mt6000 et sa page LuCI (commit inerte)
           grep -q '^CONFIG_PACKAGE_qos-mt6000=y$' .config || { echo "ERREUR: CONFIG_PACKAGE_qos-mt6000 non pose ; .config porte :"; grep -n "qos-mt6000" .config; exit 1; }
           grep -q '^CONFIG_PACKAGE_luci-app-qos-mt6000=y$' .config || { echo "ERREUR: CONFIG_PACKAGE_luci-app-qos-mt6000 non pose ; .config porte :"; grep -n "qos-mt6000" .config; exit 1; }
+          # Preuve que kconfig a garde netquality : sinon la page Network quality n'a pas de sonde
+          grep -q '^CONFIG_PACKAGE_netquality=y$' .config || { echo "ERREUR: CONFIG_PACKAGE_netquality non pose ; .config porte :"; grep -n "netquality" .config; exit 1; }
           # Preuve que kconfig a garde ifb-local-bypass (sinon le filtre BPF est absent de l'image)
           grep -q '^CONFIG_PACKAGE_ifb-local-bypass=y$' .config || { echo "ERREUR: CONFIG_PACKAGE_ifb-local-bypass non pose ; .config porte :"; grep -n "ifb-local-bypass\|BPF_TOOLCHAIN" .config; exit 1; }
           # Preuve que kconfig a garde irqbalance + sa page LuCI : sinon page ABSENTE de l'image (commit inerte)

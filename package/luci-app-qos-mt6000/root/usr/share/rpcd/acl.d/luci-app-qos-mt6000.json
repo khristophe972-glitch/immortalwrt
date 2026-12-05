@@ -1,21 +1,29 @@
 {
 	"luci-app-qos-mt6000": {
-		"description": "Grant access to the GL-MT6000 QoS configuration (qos-mt6000 and qdma-autorate)",
+		"description": "Grant access to the GL-MT6000 QoS configuration (qos-mt6000, qdma-autorate) and the Network quality page",
 		"read": {
 			"uci": [
 				"qos-mt6000",
-				"qdma-autorate"
+				"qdma-autorate",
+				"netquality"
 			],
 			"file": {
 				"/usr/lib/qos-mt6000/qos-mt6000.sh": [
 					"exec"
+				]
+			},
+			"ubus": {
+				"netquality": [
+					"status",
+					"history"
 				]
 			}
 		},
 		"write": {
 			"uci": [
 				"qos-mt6000",
-				"qdma-autorate"
+				"qdma-autorate",
+				"netquality"
 			]
 		}
 	}

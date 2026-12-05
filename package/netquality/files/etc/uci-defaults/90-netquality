@@ -1,0 +1,6 @@
+#!/bin/sh
+# The probe serves the Network quality page; it must run at boot even while
+# `enabled` is 0 (it then only idles, and status says disabled).
+[ -x /etc/init.d/netquality ] && /etc/init.d/netquality enable
+
+exit 0

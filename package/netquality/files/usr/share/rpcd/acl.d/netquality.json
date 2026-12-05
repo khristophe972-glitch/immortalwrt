@@ -1,0 +1,13 @@
+{
+	"netquality": {
+		"description": "Grant read access to the latency and DNS quality probe",
+		"read": {
+			"ubus": {
+				"netquality": [
+					"status",
+					"history"
+				]
+			}
+		}
+	}
+}
