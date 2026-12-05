@@ -1,0 +1,54 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: DL MU-MIMO only when we're an MU
+ beamformer
+
+mt7915_mcu_sta_muru_tlv() enabled downlink MU-MIMO for a station when
+the interface was an HE or VHT MU beamformer, or a VHT MU beamformee.
+The last one is about receiving MU-MIMO, which an access point never
+does, and hostapd advertises it by default (mu_beamformee), so on 5 GHz
+setting mu_beamformer=0 and he_mu_beamformer=0 still left the firmware's
+MU-RU scheduler free to group every station for DL MU-MIMO. Only our
+beamformer capabilities count now.
+
+The beamformee term came with the capability rework of 655a6c65, next
+to a separate clause for HE stations; in station mode every capability
+bit is set (c50be0b5), so nothing changes there.
+
+mt7915_test_sta_muru expected the old behaviour; it now checks a VHT MU
+beamformee alone leaves DL MU-MIMO off (24/25 without the fix).
+
+Found while adding MilkFlint's MU-MIMO switch, which until now also had
+to clear mu_beamformee.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0088-wifi-mt76-mt7915-DL-MU-MIMO-only-when-we-re-an-MU-be.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Rebased on the fork's tree (the hunk sits 321 lines lower). Acts when an
+AP is not an MU beamformer (hostapd mu_beamformer=0 and
+he_mu_beamformer=0): its STA_REC_MURU no longer sets mimo_dl_en just
+because the interface is a VHT MU beamformee (mu_beamformee=1, the
+default), so the firmware's MU-RU scheduler cannot group stations for
+DL MU-MIMO. With a beamformer capability on, nothing changes. Witness:
+the firmware log's STA_REC_MURU for a station shows mimo_dl_en 0 on
+such an AP.
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1280,9 +1280,12 @@
+ 
+ 	muru = (struct sta_rec_muru *)tlv;
+ 
++	/* we send DL MU-MIMO, so it takes our MU beamformer capability; our
++	 * VHT MU beamformee bit (hostapd's mu_beamformee, on by default) is
++	 * about receiving it and doesn't count
++	 */
+ 	muru->cfg.mimo_dl_en = mvif->cap.he_mu_ebfer ||
+-			       mvif->cap.vht_mu_ebfer ||
+-			       mvif->cap.vht_mu_ebfee;
++			       mvif->cap.vht_mu_ebfer;
+ 	if (!is_mt7915(&dev->mt76))
+ 		muru->cfg.mimo_ul_en = true;
+ 	muru->cfg.ofdma_dl_en = true;
