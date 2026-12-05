@@ -1,0 +1,119 @@
+From: Felix Fietkau <nbd@nbd.name>
+Subject: [PATCH] wifi: mt76: check the RX PN of CCMP-256, GCMP and GCMP-256
+ keys
+
+mt76_wcid_key_link_setup() enables the RX PN check for CCMP keys only.
+mac80211 does not check the PN either, because the IV is stripped, so
+on mt7996, whose hardware does not check it, replayed frames of the
+other AES ciphers reach the stack.
+
+Check the PN for all four ciphers. Keep the PN state of a wcid when an
+IGTK or BIGTK is installed on it, since these keys do not use it.
+
+Fixes: 04b8e65922f6 ("mt76: add mac80211 driver for MT7615 PCIe-based chipsets")
+Link: https://patch.msgid.link/20261117180134.2940930-13-nbd@nbd.name
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+(cherry picked from commit 3c17c4d96e584233334935416abfac23fb0f5617)
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0207-wifi-mt76-check-the-RX-PN-of-CCMP-256-GCMP-and-GCMP-.patch.
+Upstream: Felix Fietkau (20261117180134.2940930-13, cherry picked from
+3c17c4d96e).
+Rebased on the fork's tree: the pin already carries a reduced form of
+the same upstream series (mt76_wcid_key_link_setup() testing the CCMP
+cipher alone), so the header's hunk replaces that block instead of
+inserting the helpers after it, and mt76_wcid_key_setup()'s early
+return keeps its !key test. That software check is the one this target
+runs: mt76_rx_complete() hands a decrypted frame to mt76_check_ccmp_pn()
+once wcid->rx_check_pn (the field these helpers set) allows it, and not
+for a monitor-only or skip_pn_check one. Acts on a station whose key is CCMP-256, GCMP or GCMP-256 (a
+WPA3-Enterprise or GCMP-negotiating client): a replayed frame is
+dropped as it already was for CCMP. An IGTK/BIGTK install no longer
+clears the GTK's PN state. Limit, pre-existing and widened to the other
+ciphers: mt76_wcid_key_setup() copies rx_key_pn under dev->mutex while
+RX updates it under the TID's lock, so a rekey during traffic can see a
+torn PN and drop a frame as a replay for a moment. Witness: debugfs
+counters / dmesg silence on replayed GCMP frames - none here today
+(CCMP only).
+
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -1330,21 +1330,28 @@
+ 			 struct ieee80211_key_conf *key)
+ {
+ 	struct ieee80211_key_seq seq;
++	u8 *pn;
+ 	int i;
+ 
+ 	mt76_wcid_key_link_setup(wcid, key);
+-	if (!wcid->rx_check_pn)
++	if (!key || !mt76_key_has_rx_pn(key))
+ 		return;
+ 
++	if (key->cipher == WLAN_CIPHER_SUITE_GCMP ||
++	    key->cipher == WLAN_CIPHER_SUITE_GCMP_256)
++		pn = seq.gcmp.pn;
++	else
++		pn = seq.ccmp.pn;
++
+ 	/* data frame */
+ 	for (i = 0; i < IEEE80211_NUM_TIDS; i++) {
+ 		ieee80211_get_key_rx_seq(key, i, &seq);
+-		memcpy(wcid->rx_key_pn[i], seq.ccmp.pn, sizeof(seq.ccmp.pn));
++		memcpy(wcid->rx_key_pn[i], pn, sizeof(wcid->rx_key_pn[i]));
+ 	}
+ 
+ 	/* robust management frame */
+ 	ieee80211_get_key_rx_seq(key, -1, &seq);
+-	memcpy(wcid->rx_key_pn[i], seq.ccmp.pn, sizeof(seq.ccmp.pn));
++	memcpy(wcid->rx_key_pn[i], pn, sizeof(wcid->rx_key_pn[i]));
+ 
+ }
+ EXPORT_SYMBOL(mt76_wcid_key_setup);
+--- a/mt76.h
++++ b/mt76.h
+@@ -1683,11 +1683,43 @@
+ 		       u16 ssn, u16 size);
+ void mt76_rx_aggr_stop(struct mt76_dev *dev, struct mt76_wcid *wcid, u8 tid);
+ 
++static inline bool
++mt76_key_has_rx_pn(struct ieee80211_key_conf *key)
++{
++	switch (key->cipher) {
++	case WLAN_CIPHER_SUITE_CCMP:
++	case WLAN_CIPHER_SUITE_CCMP_256:
++	case WLAN_CIPHER_SUITE_GCMP:
++	case WLAN_CIPHER_SUITE_GCMP_256:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static inline bool
++mt76_key_is_bip(struct ieee80211_key_conf *key)
++{
++	switch (key->cipher) {
++	case WLAN_CIPHER_SUITE_AES_CMAC:
++	case WLAN_CIPHER_SUITE_BIP_CMAC_256:
++	case WLAN_CIPHER_SUITE_BIP_GMAC_128:
++	case WLAN_CIPHER_SUITE_BIP_GMAC_256:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static inline void
+ mt76_wcid_key_link_setup(struct mt76_wcid *wcid,
+ 			 struct ieee80211_key_conf *key)
+ {
+-	wcid->rx_check_pn = key && key->cipher == WLAN_CIPHER_SUITE_CCMP;
++	/* an IGTK or BIGTK shares the wcid of the GTK */
++	if (key && mt76_key_is_bip(key))
++		return;
++
++	wcid->rx_check_pn = key && mt76_key_has_rx_pn(key);
+ }
+ 
+ void mt76_wcid_key_setup(struct mt76_dev *dev, struct mt76_wcid *wcid,
