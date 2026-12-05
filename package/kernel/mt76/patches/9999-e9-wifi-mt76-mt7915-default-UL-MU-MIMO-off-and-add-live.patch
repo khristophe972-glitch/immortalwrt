@@ -1,0 +1,576 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: default UL MU-MIMO off and add live MURU
+ flag control
+
+Scheduled uplink triggers on MT798x can briefly pause best-effort
+downlink traffic when either uplink MU flag is enabled. Previously
+mimo_ul_en was unconditionally set on !MT7915, the AP always advertised
+UL MU-MIMO in its HE PHY capabilities, and the firmware took the band
+and BSS MURU flags from the first station record only, so changing them
+needed a driver reload or a reboot.
+
+- Add muru_mimo_ul (default off) and muru_ofdma_dl (default on) module
+  parameters alongside muru_ofdma_ul (default off). muru_mimo_ul also
+  gates IEEE80211_HE_PHY_CAP2_UL_MU_FULL_MU_MIMO; the capabilities
+  follow it when the radio is set up, not the live control below.
+- Stop sending muru->mimo_ul.partial_ul_mimo: the AP advertises
+  full-bandwidth UL MU-MIMO only, so the firmware isn't told a station
+  can do it in part of the channel.
+- Add mt7915_mcu_set_muru_dl_ul() (MURU_CTRL subcmd 81) and send the
+  flags for the band and the BSS on AP start, for the band and every AP
+  and station BSS after a firmware restart, and through a new per-phy
+  debugfs file (muru), so all four flags can be changed live per band.
+  The band keeps DL MU-MIMO only while one of its APs MU beamforms;
+  station interfaces don't count. A refused update is sent again by
+  the next write. mimo_ul=1 is taken on the MT7915 but stays off there,
+  so a line with all four flags still sets the other three.
+- muru_unapplied is a plain bool, not a bit field next to
+  restart_pending: it is written under the wiphy lock alone, and the
+  reset work writes restart_pending without that lock.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0185-wifi-mt76-mt7915-default-UL-MU-MIMO-off-and-add-live.patch,
+its KUnit part dropped (we do not build tests/).
+The muru_ofdma_ul module parameter comes with it, a minimal piece of
+milkflint 0091 (its description as amended by 0094; the rest of 0091 is a
+separate decision, not taken here).
+No upstream equivalent.
+Depends on 9999-e6 (its STA_REC_MURU comment) and 9999-e7 (the
+reconfig_complete reapply it sits beside).
+Declared limits: (1) the HE capability UL_MU_FULL_MU_MIMO follows
+muru_mimo_ul at radio setup only, so a live mimo_ul=1 has the firmware
+schedule it without the BSS advertising it; (2) a refused update from
+start_ap leaves muru_unapplied set until the next write successfully
+applies, which only costs a re-send; (3) the band's MIMO_DL flag is not
+re-evaluated when the last MU beamformer AP stops, until the next
+start_ap, write or restart. Acts on MT7986: defaults are DL OFDMA on, UL
+OFDMA and UL MU-MIMO off, and the debugfs muru file changes all four
+live. Witness: debugfs muru reads back the four flags, and a station's
+STA_REC_MURU follows them.
+
+---
+--- a/mt7915/debugfs.c
++++ b/mt7915/debugfs.c
+@@ -1468,6 +1468,63 @@
+ 	.llseek = default_llseek,
+ };
+ 
++/* The band's flags as set (a band without an MU beamformer AP still sends
++ * no DL MU-MIMO), one "<name> <0|1>" line each, as MilkFlint's rpcd reads them
++ */
++static int mt7915_muru_show(const struct mt7915_phy *phy, char *buf,
++			    size_t size)
++{
++	u8 flags = mt7915_muru_band_flags(phy);
++
++	return scnprintf(buf, size,
++			 "ofdma_dl %u\nofdma_ul %u\nmimo_dl %u\nmimo_ul %u\n",
++			 !!(flags & MURU_OFDMA_DL_EN),
++			 !!(flags & MURU_OFDMA_UL_EN),
++			 !!(flags & MURU_MIMO_DL_EN),
++			 !!(flags & MURU_MIMO_UL_EN));
++}
++
++static ssize_t
++mt7915_muru_read(struct file *file, char __user *userbuf,
++		 size_t count, loff_t *ppos)
++{
++	struct mt7915_phy *phy = file->private_data;
++	char buf[64];
++	int len;
++
++	len = mt7915_muru_show(phy, buf, sizeof(buf));
++
++	return simple_read_from_buffer(userbuf, count, ppos, buf, len);
++}
++
++static ssize_t
++mt7915_muru_handler(struct wiphy *wiphy, struct file *file, char *buf,
++		    size_t count, void *data)
++{
++	int ret = mt7915_muru_set_flags(data, buf);
++
++	return ret ? ret : count;
++}
++
++static ssize_t
++mt7915_muru_write(struct file *file, const char __user *userbuf,
++		  size_t count, loff_t *ppos)
++{
++	struct mt7915_phy *phy = file->private_data;
++	char buf[64];
++
++	return wiphy_locked_debugfs_write(phy->mt76->hw->wiphy, file, buf,
++					  sizeof(buf), userbuf, count,
++					  mt7915_muru_handler, phy);
++}
++
++static const struct file_operations mt7915_muru_fops = {
++	.open = simple_open,
++	.read = mt7915_muru_read,
++	.write = mt7915_muru_write,
++	.llseek = default_llseek,
++};
++
+ static const char * const mt7915_twt_trigger_names[] = {
+ 	[MT7915_TWT_TRIGGER_ALLOW] = "allow",
+ 	[MT7915_TWT_TRIGGER_NEVER] = "never",
+@@ -1701,6 +1758,7 @@
+ 
+ 	dir = mt76_register_debugfs_fops(phy->mt76, NULL);
+ 
++	debugfs_create_file("muru", 0600, dir, phy, &mt7915_muru_fops);
+ 	debugfs_create_file("muru_debug", 0600, dir, dev, &fops_muru_debug);
+ 	debugfs_create_file("muru_stats", 0400, dir, phy,
+ 			    &mt7915_muru_stats_fops);
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1071,7 +1071,7 @@
+ 	elem->phy_cap_info[7] &= ~c;
+ 
+ 	c = IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US;
+-	if (!is_mt7915(&dev->mt76))
++	if (!is_mt7915(&dev->mt76) && READ_ONCE(mt7915_muru_mimo_ul))
+ 		c |= IEEE80211_HE_PHY_CAP2_UL_MU_FULL_MU_MIMO;
+ 	elem->phy_cap_info[2] |= c;
+ 
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -713,6 +713,51 @@
+ 	vc->he_mu_ebfer = vif->bss_conf.he_mu_beamformer;
+ }
+ 
++/* Whether the band keeps DL MU-MIMO goes by its access points alone: an AP
++ * sends it, a station interface doesn't, and a station's caps are never read
++ * (they stay all set from mt7915_add_interface()).
++ */
++static void mt7915_muru_any_mimo_dl_iter(void *data, u8 *mac,
++					 struct ieee80211_vif *vif)
++{
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	bool *any = data;
++
++	if (vif->type == NL80211_IFTYPE_AP &&
++	    (mvif->cap.he_mu_ebfer || mvif->cap.vht_mu_ebfer))
++		*any = true;
++}
++
++static void mt7915_muru_update_vif(struct mt7915_phy *phy,
++				   struct ieee80211_vif *vif)
++{
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	struct mt7915_dev *dev = phy->dev;
++	u8 band_flags = mt7915_muru_band_flags(phy);
++	u8 bss_flags = mt7915_muru_bss_flags(phy, vif);
++	int ret, bss_ret;
++
++	if ((band_flags & MURU_MIMO_DL_EN) && !(bss_flags & MURU_MIMO_DL_EN)) {
++		bool any = false;
++
++		ieee80211_iterate_active_interfaces_mtx(phy->mt76->hw,
++							IEEE80211_IFACE_ITER_NORMAL,
++							mt7915_muru_any_mimo_dl_iter,
++							&any);
++		if (!any)
++			band_flags &= ~MURU_MIMO_DL_EN;
++	}
++
++	ret = mt7915_mcu_set_muru_dl_ul(dev, MURU_DL_UL_TYPE_BAND,
++					phy->mt76->band_idx,
++					MURU_DL_UL_EN_MASK, band_flags);
++	bss_ret = mt7915_mcu_set_muru_dl_ul(dev, MURU_DL_UL_TYPE_BSS,
++					    mvif->mt76.idx,
++					    MURU_DL_UL_EN_MASK, bss_flags);
++	if (ret || bss_ret)
++		phy->muru_unapplied = true;
++}
++
+ static int
+ mt7915_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		struct ieee80211_bss_conf *link_conf)
+@@ -729,6 +774,9 @@
+ 	if (err)
+ 		goto out;
+ 	err = mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_PORT_SECURE, false);
++	if (err)
++		goto out;
++	mt7915_muru_update_vif(phy, vif);
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -2134,6 +2182,167 @@
+ 	return ret;
+ }
+ 
++static const char * const mt7915_muru_flag_names[] = {
++	[0] = "ofdma_dl",
++	[1] = "ofdma_ul",
++	[2] = "mimo_dl",
++	[3] = "mimo_ul",
++};
++
++static int mt7915_muru_parse_flag(const char *name, const char *val,
++				  u8 *mask, u8 *bits)
++{
++	int idx = match_string(mt7915_muru_flag_names,
++			       ARRAY_SIZE(mt7915_muru_flag_names), name);
++
++	if (idx < 0)
++		return -EINVAL;
++	if (!strcmp(val, "1"))
++		*bits |= BIT(idx);
++	else if (!strcmp(val, "0"))
++		*bits &= ~BIT(idx);
++	else
++		return -EINVAL;
++
++	*mask |= BIT(idx);
++	return 0;
++}
++
++static int mt7915_muru_parse_flags(const char *buf, u8 *mask, u8 *bits)
++{
++	char tmp[64], *p, *tok, *eq;
++	char name[16], val[8], extra[2];
++	int n;
++
++	if (strscpy(tmp, buf, sizeof(tmp)) < 0)
++		return -EINVAL;
++
++	*mask = 0;
++	*bits = 0;
++	p = strim(tmp);
++	if (!*p)
++		return -EINVAL;
++
++	if (!strchr(p, '=')) {
++		n = sscanf(p, "%15s %7s %1s", name, val, extra);
++		if (n != 2)
++			return -EINVAL;
++		return mt7915_muru_parse_flag(name, val, mask, bits);
++	}
++
++	while ((tok = strsep(&p, " \t\n\r")) != NULL) {
++		if (!*tok)
++			continue;
++		eq = strchr(tok, '=');
++		if (!eq)
++			return -EINVAL;
++		*eq = '\0';
++		if (mt7915_muru_parse_flag(tok, eq + 1, mask, bits))
++			return -EINVAL;
++	}
++
++	return *mask ? 0 : -EINVAL;
++}
++
++struct mt7915_muru_apply_data {
++	struct mt7915_phy *phy;
++	bool has_ap;		/* an AP interface is up */
++	bool any_mimo_dl;	/* and one of them sends DL MU-MIMO */
++	int err;
++};
++
++static void mt7915_muru_apply_iter(void *_data, u8 *mac,
++				   struct ieee80211_vif *vif)
++{
++	struct mt7915_muru_apply_data *data = _data;
++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++	u8 flags;
++	int ret;
++
++	if (vif->type != NL80211_IFTYPE_AP &&
++	    vif->type != NL80211_IFTYPE_STATION)
++		return;
++
++	flags = mt7915_muru_bss_flags(data->phy, vif);
++	/* the band's DL MU-MIMO goes by its APs, as in
++	 * mt7915_muru_any_mimo_dl_iter()
++	 */
++	if (vif->type == NL80211_IFTYPE_AP) {
++		data->has_ap = true;
++		if (flags & MURU_MIMO_DL_EN)
++			data->any_mimo_dl = true;
++	}
++
++	ret = mt7915_mcu_set_muru_dl_ul(data->phy->dev, MURU_DL_UL_TYPE_BSS,
++					mvif->mt76.idx, MURU_DL_UL_EN_MASK,
++					flags);
++	if (ret && !data->err)
++		data->err = ret;
++}
++
++/* Push this radio's multi-user (OFDMA / MU-MIMO) flags to the firmware for the
++ * band and every active AP/STA BSS. Under the wiphy lock.
++ */
++static int mt7915_muru_apply(struct mt7915_phy *phy)
++{
++	struct mt7915_muru_apply_data data = { .phy = phy };
++	struct mt7915_dev *dev = phy->dev;
++	u8 band_flags = mt7915_muru_band_flags(phy);
++	int ret;
++
++	mutex_lock(&dev->mt76.mutex);
++	ieee80211_iterate_active_interfaces_mtx(phy->mt76->hw,
++						IEEE80211_IFACE_ITER_NORMAL,
++						mt7915_muru_apply_iter, &data);
++	if (data.has_ap && !data.any_mimo_dl)
++		band_flags &= ~MURU_MIMO_DL_EN;
++
++	ret = mt7915_mcu_set_muru_dl_ul(dev, MURU_DL_UL_TYPE_BAND,
++					phy->mt76->band_idx,
++					MURU_DL_UL_EN_MASK, band_flags);
++	mutex_unlock(&dev->mt76.mutex);
++
++	if (ret && !data.err)
++		data.err = ret;
++
++	if (data.err)
++		dev_warn(dev->mt76.dev, "muru flags 0x%x not applied: %d\n",
++			 band_flags, data.err);
++
++	return data.err;
++}
++
++/* Update one or more per-band multi-user flags live. Accepts either a single
++ * "<name> <0|1>" pair or whitespace-separated "<name>=<0|1>" tokens. Under the
++ * wiphy lock. mimo_ul=1 is taken on the MT7915 too but stays off there
++ * (mt7915_muru_band_flags()), so a line with all four flags still sets the
++ * other three.
++ */
++int mt7915_muru_set_flags(struct mt7915_phy *phy, const char *buf)
++{
++	u8 mask, bits, old_flags, ov, new_ov, new_flags;
++	int ret;
++
++	ret = mt7915_muru_parse_flags(buf, &mask, &bits);
++	if (ret)
++		return ret;
++
++	old_flags = mt7915_muru_band_flags(phy);
++	ov = READ_ONCE(phy->muru_en);
++	new_ov = (((ov >> 4) | mask) << 4) |
++		 ((ov & MURU_DL_UL_EN_MASK & ~mask) | bits);
++	WRITE_ONCE(phy->muru_en, new_ov);
++	new_flags = mt7915_muru_band_flags(phy);
++
++	if (new_flags == old_flags && !phy->muru_unapplied)
++		return 0;
++
++	ret = mt7915_muru_apply(phy);
++	phy->muru_unapplied = !!ret;
++
++	return ret;
++}
++
+ /* The restarted firmware has no BSS colour either: mac80211 sends
+  * BSS_CHANGED_HE_BSS_COLOR when a BSS starts with one and when its colour
+  * changes, not for a restart, while the beacon goes on announcing the colour.
+@@ -2188,6 +2398,7 @@
+ 	if (reconfig_type == IEEE80211_RECONFIG_TYPE_RESTART) {
+ 		mt7915_bss_color_restore(phy);
+ 		phy->spr_unapplied = !!mt7915_spr_apply(phy);
++		phy->muru_unapplied = !!mt7915_muru_apply(phy);
+ 	}
+ 
+ 	ieee80211_wake_queues(hw);
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -39,6 +39,27 @@
+ module_param(sr_scene_detect, bool, 0644);
+ MODULE_PARM_DESC(sr_scene_detect, "Enable firmware scene detection algorithm");
+ 
++/* On by default: off is there to compare or work around client issues. */
++static bool muru_ofdma_dl = true;
++module_param(muru_ofdma_dl, bool, 0644);
++MODULE_PARM_DESC(muru_ofdma_dl, "Let the firmware schedule DL OFDMA (default on)");
++
++/* Off by default, as stock mt76 has it since upstream found UL OFDMA hung
++ * the firmware (75977a85).
++ */
++static bool muru_ofdma_ul;
++module_param(muru_ofdma_ul, bool, 0644);
++MODULE_PARM_DESC(muru_ofdma_ul, "Let the firmware schedule UL OFDMA for HE stations (default off, as stock mt76; the firmware keeps the first station's setting per band, so set it before stations join)");
++
++/* Off by default: scheduled uplink triggers can pause best-effort downlink
++ * traffic on MT798x. It also decides whether the HE capabilities advertise
++ * full-bandwidth UL MU-MIMO, which they take when the radio is set up: the
++ * debugfs muru file switches the firmware's scheduling only.
++ */
++bool mt7915_muru_mimo_ul;
++module_param_named(muru_mimo_ul, mt7915_muru_mimo_ul, bool, 0644);
++MODULE_PARM_DESC(muru_mimo_ul, "Let the firmware schedule UL MU-MIMO on MT7916/MT798x and advertise it in the HE capabilities, which follow it at load (default off)");
++
+ static u8
+ mt7915_mcu_get_sta_nss(u16 mcs_map)
+ {
+@@ -1263,6 +1284,38 @@
+ 	he->pkt_ext = 2;
+ }
+ 
++u8 mt7915_muru_band_flags(const struct mt7915_phy *phy)
++{
++	u8 ov = READ_ONCE(phy->muru_en);
++	u8 set = ov >> 4;
++	u8 flags = MURU_MIMO_DL_EN;
++
++	if (READ_ONCE(muru_ofdma_dl))
++		flags |= MURU_OFDMA_DL_EN;
++	if (READ_ONCE(muru_ofdma_ul))
++		flags |= MURU_OFDMA_UL_EN;
++	if (!is_mt7915(&phy->dev->mt76) && READ_ONCE(mt7915_muru_mimo_ul))
++		flags |= MURU_MIMO_UL_EN;
++
++	flags = (flags & ~set) | (ov & set);
++	if (is_mt7915(&phy->dev->mt76))
++		flags &= ~MURU_MIMO_UL_EN;
++
++	return flags;
++}
++
++u8 mt7915_muru_bss_flags(const struct mt7915_phy *phy,
++			 const struct ieee80211_vif *vif)
++{
++	const struct mt7915_vif *mvif = (const struct mt7915_vif *)vif->drv_priv;
++	u8 flags = mt7915_muru_band_flags(phy);
++
++	if (!mvif->cap.he_mu_ebfer && !mvif->cap.vht_mu_ebfer)
++		flags &= ~MURU_MIMO_DL_EN;
++
++	return flags;
++}
++
+ static void
+ mt7915_mcu_sta_muru_tlv(struct mt7915_dev *dev, struct sk_buff *skb,
+ 			struct ieee80211_sta *sta, struct ieee80211_vif *vif)
+@@ -1271,6 +1324,7 @@
+ 	struct ieee80211_he_cap_elem *elem = &sta->deflink.he_cap.he_cap_elem;
+ 	struct sta_rec_muru *muru;
+ 	struct tlv *tlv;
++	u8 flags;
+ 
+ 	if (vif->type != NL80211_IFTYPE_STATION &&
+ 	    vif->type != NL80211_IFTYPE_AP)
+@@ -1284,11 +1338,11 @@
+ 	 * VHT MU beamformee bit (hostapd's mu_beamformee, on by default) is
+ 	 * about receiving it and doesn't count
+ 	 */
+-	muru->cfg.mimo_dl_en = mvif->cap.he_mu_ebfer ||
+-			       mvif->cap.vht_mu_ebfer;
+-	if (!is_mt7915(&dev->mt76))
+-		muru->cfg.mimo_ul_en = true;
+-	muru->cfg.ofdma_dl_en = true;
++	flags = mt7915_muru_bss_flags(mvif->phy, vif);
++	muru->cfg.mimo_dl_en = !!(flags & MURU_MIMO_DL_EN);
++	muru->cfg.mimo_ul_en = !!(flags & MURU_MIMO_UL_EN);
++	muru->cfg.ofdma_dl_en = !!(flags & MURU_OFDMA_DL_EN);
++	muru->cfg.ofdma_ul_en = !!(flags & MURU_OFDMA_UL_EN);
+ 
+ 	if (sta->deflink.vht_cap.vht_supported)
+ 		muru->mimo_dl.vht_mu_bfee =
+@@ -1300,10 +1354,12 @@
+ 	muru->mimo_dl.partial_bw_dl_mimo =
+ 		HE_PHY(CAP6_PARTIAL_BANDWIDTH_DL_MUMIMO, elem->phy_cap_info[6]);
+ 
++	/* no partial_ul_mimo: the AP advertises full-bandwidth UL MU-MIMO
++	 * only (mt7915_set_stream_he_txbf_caps()), so the firmware isn't told
++	 * a station can do it in part of the channel
++	 */
+ 	muru->mimo_ul.full_ul_mimo =
+ 		HE_PHY(CAP2_UL_MU_FULL_MU_MIMO, elem->phy_cap_info[2]);
+-	muru->mimo_ul.partial_ul_mimo =
+-		HE_PHY(CAP2_UL_MU_PARTIAL_MU_MIMO, elem->phy_cap_info[2]);
+ 
+ 	muru->ofdma_dl.punc_pream_rx =
+ 		HE_PHY(CAP1_PREAMBLE_PUNC_RX_MASK, elem->phy_cap_info[1]);
+@@ -2781,6 +2837,27 @@
+ 
+ 	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(MURU_CTRL), &req,
+ 				 sizeof(req), false);
++}
++
++int mt7915_mcu_set_muru_dl_ul(struct mt7915_dev *dev, u8 type, u8 idx,
++			      u8 mask, u8 val)
++{
++	struct {
++		__le32 cmd;
++		u8 type;
++		u8 idx;
++		u8 mask;
++		u8 val;
++	} __packed req = {
++		.cmd = cpu_to_le32(MURU_SET_DL_UL_EN),
++		.type = type,
++		.idx = idx,
++		.mask = mask & MURU_DL_UL_EN_MASK,
++		.val = val & mask & MURU_DL_UL_EN_MASK,
++	};
++
++	return mt76_mcu_send_msg(&dev->mt76, MCU_EXT_CMD(MURU_CTRL), &req,
++				 sizeof(req), false);
+ }
+ 
+ static int
+--- a/mt7915/mcu.h
++++ b/mt7915/mcu.h
+@@ -509,9 +509,23 @@
+ enum {
+ 	MURU_SET_ARB_OP_MODE = 14,
+ 	MURU_SET_PLATFORM_TYPE = 25,
++	MURU_SET_DL_UL_EN = 81,
+ };
+ 
+ enum {
++	MURU_DL_UL_TYPE_BAND = 0,
++	MURU_DL_UL_TYPE_BSS = 1,
++	MURU_DL_UL_TYPE_QUERY = 2,
++};
++
++#define MURU_OFDMA_DL_EN		BIT(0)
++#define MURU_OFDMA_UL_EN		BIT(1)
++#define MURU_MIMO_DL_EN			BIT(2)
++#define MURU_MIMO_UL_EN			BIT(3)
++#define MURU_DL_UL_EN_MASK		(MURU_OFDMA_DL_EN | MURU_OFDMA_UL_EN | \
++					 MURU_MIMO_DL_EN | MURU_MIMO_UL_EN)
++
++enum {
+ 	MURU_PLATFORM_TYPE_PERF_LEVEL_1 = 1,
+ 	MURU_PLATFORM_TYPE_PERF_LEVEL_2,
+ };
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -323,6 +323,12 @@
+ 
+ 	bool counter_reset;
+ 	u8 muru_work_count;	/* mac_work's MIB rounds since the MU stats */
++	u8 muru_en;		/* low 4 bits: MURU_*_EN, high 4 bits: set mask */
++	/* the firmware didn't take the flags: a write tries again. Not a bit
++	 * field: it's written under the wiphy lock alone, and the reset work
++	 * writes restart_pending without that lock
++	 */
++	bool muru_unapplied;
+ 	bool sku_limit_en:1;
+ 	bool sku_path_en:1;
+ 	/* full reset done, mac80211's restart not yet: no new stations */
+@@ -687,6 +693,11 @@
+ 			      u8 ht_mode, bool use_cts_prot);
+ const char *mt7915_spr_mode_name(const struct mt7915_phy *phy);
+ int mt7915_spr_set_mode(struct mt7915_phy *phy, const char *name);
++extern bool mt7915_muru_mimo_ul;
++u8 mt7915_muru_band_flags(const struct mt7915_phy *phy);
++u8 mt7915_muru_bss_flags(const struct mt7915_phy *phy,
++			 const struct ieee80211_vif *vif);
++int mt7915_muru_set_flags(struct mt7915_phy *phy, const char *buf);
+ int mt7915_mcu_add_obss_spr(struct mt7915_phy *phy, struct ieee80211_vif *vif,
+ 			    struct ieee80211_he_obss_pd *he_obss_pd);
+ int mt7915_mcu_add_rate_ctrl(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+@@ -732,6 +743,8 @@
+ int mt7915_mcu_set_radar_th(struct mt7915_dev *dev, int index,
+ 			    const struct mt7915_dfs_pattern *pattern);
+ int mt7915_mcu_set_muru_ctrl(struct mt7915_dev *dev, u32 cmd, u32 val);
++int mt7915_mcu_set_muru_dl_ul(struct mt7915_dev *dev, u8 type, u8 idx,
++			      u8 mask, u8 val);
+ int mt7915_rdd_reports_get(struct mt7915_dev *dev,
+ 			   struct mt7915_rdd_report *r);
+ 
