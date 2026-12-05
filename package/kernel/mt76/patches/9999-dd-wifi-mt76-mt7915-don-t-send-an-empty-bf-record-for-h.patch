@@ -1,0 +1,64 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: don't send an empty BF record for
+ HE-only stations
+
+With implicit beamforming on (dev->ibf), mt7915_mcu_sta_bfer_tlv() added
+the STA_REC_BF TLV before finding out that an HE-only station (one
+without HT and VHT, as on 6 GHz) we can't beamform explicitly has no
+beamforming mode at all: HE is explicit only. It returned with the TLV
+still in the request, so the firmware got an all-zero BF record.
+
+Decide before adding the TLV. Un-skip mt7915_test_bfer_he_ibf.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0055-wifi-mt76-mt7915-don-t-send-an-empty-BF-record-for-H.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Rebased on the fork's tree (the hunk sits 344 lines lower, in the
+mt7915 mcu.c the fork carries). Limit: only with implicit beamforming
+on (debugfs implicit_txbf, off by default), and only for a station that
+supports neither HT nor VHT - the AP's 2.4/5 GHz beacons advertise
+both, so a client would have to be HE-only on purpose. Witness: with
+implicit_txbf=1, the STA_REC_BF TLV is absent from the association's
+MCU dump for such a station (debugfs mt76 fw_util/muru_debug give no
+TLV view; the fw log does).
+
+---
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1638,27 +1638,29 @@
+ 	if (!ebf && !dev->ibf)
+ 		return;
+ 
++	/* he: eBF only, in accordance with spec
++	 * vht: support eBF and iBF
++	 * ht: iBF only, since mac80211 lacks of eBF support
++	 */
+ 	if (sta->deflink.he_cap.has_he && ebf) {
+ 		vc = mt76_connac_get_he_phy_cap(phy->mt76, vif);
+ 		if (!vc)
+ 			return;
++	} else if (!sta->deflink.vht_cap.vht_supported &&
++		   !sta->deflink.ht_cap.ht_supported) {
++		/* HE only: no iBF, so nothing to send */
++		return;
+ 	}
+ 
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_BF, sizeof(*bf));
+ 	bf = (struct sta_rec_bf *)tlv;
+ 
+-	/* he: eBF only, in accordance with spec
+-	 * vht: support eBF and iBF
+-	 * ht: iBF only, since mac80211 lacks of eBF support
+-	 */
+ 	if (sta->deflink.he_cap.has_he && ebf)
+ 		mt7915_mcu_sta_bfer_he(sta, vc, bf);
+ 	else if (sta->deflink.vht_cap.vht_supported)
+ 		mt7915_mcu_sta_bfer_vht(sta, phy, bf, ebf);
+-	else if (sta->deflink.ht_cap.ht_supported)
+-		mt7915_mcu_sta_bfer_ht(sta, phy, bf);
+ 	else
+-		return;
++		mt7915_mcu_sta_bfer_ht(sta, phy, bf);
+ 
+ 	bf->bf_cap = ebf ? ebf : dev->ibf << 1;
+ 	bf->bw = sta->deflink.bandwidth;
