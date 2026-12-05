@@ -631,6 +631,32 @@ run stats
 expect_out '"problems":[]' "service arrete : un clamp a 0 n'est pas un ecart"
 teardown
 
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'Y' > "$T/wnd"
+echo 'qos-mt6000.global.qdisc=cake-wnd' > "$T/uci.conf"
+run stats
+expect_out '"problems":[]' "un parametre sysfs Y vaut 1 (pas un ecart)"
+expect_out '"wnd_clamp":1' "le JSON live normalise Y en 1"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'N' > "$T/wnd"
+run stats
+expect_out '"wnd_clamp":0' "le JSON live normalise N en 0"
+expect_out '"problems":[]' "un parametre sysfs N vaut 0 (pas un ecart)"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'Y' > "$T/dim"
+echo 'qos-mt6000.global.qdma_tx_dim=1' > "$T/uci.conf"
+run stats
+expect_out '"problems":[]' "qdma_tx_dim Y = 1 : aucun ecart"
+expect_out '"qdma_tx_dim":1' "le JSON live normalise le parametre bool"
+teardown
+
 echo "[usage]"
 setup
 run bogus

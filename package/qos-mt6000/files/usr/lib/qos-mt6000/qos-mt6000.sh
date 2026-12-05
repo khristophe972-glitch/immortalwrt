@@ -73,6 +73,26 @@ norm_uint() {
 	printf '%s' "${v:-0}"
 }
 
+# Un parametre de module booleen (wnd_clamp, qdma_tx_dim) s'affiche Y/N dans
+# sysfs, pas 0/1 : sans cette normalisation la comparaison a la config UCI
+# produisait une fausse alerte ("attendu 1, reel Y").
+norm_bool() {
+	case "$1" in
+	Y | y | yes | on | 1) printf 1 ;;
+	N | n | no | off | 0) printf 0 ;;
+	*) printf '%s' "$1" ;;
+	esac
+}
+
+json_bool_or_null() {
+	local v
+	v=$(norm_bool "$1")
+	case "$v" in
+	0 | 1) printf '%s' "$v" ;;
+	*) printf 'null' ;;
+	esac
+}
+
 # Ecrit les lignes d'une commande en tableau JSON de chaines.
 json_lines() {
 	local sep= line
@@ -688,13 +708,13 @@ do_stats() {
 	fi
 	printf ',"wnd_clamp":'
 	if [ -r "$WND_PARAM" ]; then
-		json_uint_or_null "$(cat "$WND_PARAM" 2> /dev/null)"
+		json_bool_or_null "$(cat "$WND_PARAM" 2> /dev/null)"
 	else
 		printf 'null'
 	fi
 	printf ',"qdma_tx_dim":'
 	if [ -r "$MTK_DIM_PARAM" ]; then
-		json_uint_or_null "$(cat "$MTK_DIM_PARAM" 2> /dev/null)"
+		json_bool_or_null "$(cat "$MTK_DIM_PARAM" 2> /dev/null)"
 	else
 		printf 'null'
 	fi
@@ -759,14 +779,14 @@ do_stats() {
 		[ "$QDISC" = cake-wnd ] && exp=1
 		if [ -r "$WND_PARAM" ]; then
 			actual=$(cat "$WND_PARAM" 2> /dev/null)
-			[ "$(norm_uint "$actual")" = "$exp" ] ||
+			[ "$(norm_bool "$actual")" = "$exp" ] ||
 				problem "wnd_clamp: attendu $exp, reel $actual"
 		elif [ "$QDISC" = cake-wnd ]; then
 			problem "wnd_clamp: parametre absent (module sans le clamp, cake-wnd impossible)"
 		fi
 		if [ -r "$MTK_DIM_PARAM" ]; then
 			actual=$(cat "$MTK_DIM_PARAM" 2> /dev/null)
-			[ "$(norm_uint "$actual")" = "$(norm_uint "$QDMA_DIM")" ] ||
+			[ "$(norm_bool "$actual")" = "$(norm_bool "$QDMA_DIM")" ] ||
 				problem "qdma_tx_dim: config $QDMA_DIM, reel $actual"
 		elif [ "$QDMA_DIM" = 1 ]; then
 			problem "qdma_tx_dim: config 1, parametre absent (noyau sans 999-2731)"
