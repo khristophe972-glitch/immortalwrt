@@ -1,0 +1,39 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: mt7915: clear HE STBC above 80 MHz when the
+ chains change
+
+mt7915_set_stream_he_txbf_caps() updates the HE caps in place each time
+the antennas change. It cleared the beamforming bits it may set, but not
+STBC tx/rx above 80 MHz, which an AP on 2 or more chains sets. So after
+set_antenna dropped to a single chain, the AP still advertised them,
+unlike a band that starts with one chain.
+
+Clear them with the other phy_cap_info[7] bits. Un-skip
+mt7915_init_test_he_caps_shrink.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 0054-wifi-mt76-mt7915-clear-HE-STBC-above-80-MHz-when-the.patch,
+its KUnit part dropped (we do not build tests/).
+No upstream equivalent.
+Rebased on the fork's tree (the hunk sits 37 lines lower). Acts on a
+running AP only when its antenna mask changes (hostapd set_antenna or a
+uci antenna setting) and drops below two chains: the HE caps recomputed
+in place then lose the STBC tx/rx above 80 MHz bits too. Inert on a
+fixed antenna mask, as here today. Witness: iw phy's HE capabilities
+(phy_cap_info[7] bits 6-7; MAX_NC's bits 3-5 were already cleared)
+before and after a chain reduction - none without the change.
+
+---
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -1065,7 +1065,10 @@
+ 	    IEEE80211_HE_PHY_CAP6_TRIG_MU_BEAMFORMING_PARTIAL_BW_FB;
+ 	elem->phy_cap_info[6] &= ~c;
+ 
+-	elem->phy_cap_info[7] &= ~IEEE80211_HE_PHY_CAP7_MAX_NC_MASK;
++	c = IEEE80211_HE_PHY_CAP7_MAX_NC_MASK |
++	    IEEE80211_HE_PHY_CAP7_STBC_TX_ABOVE_80MHZ |
++	    IEEE80211_HE_PHY_CAP7_STBC_RX_ABOVE_80MHZ;
++	elem->phy_cap_info[7] &= ~c;
+ 
+ 	c = IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US;
+ 	if (!is_mt7915(&dev->mt76))
