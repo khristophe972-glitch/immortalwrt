@@ -1,0 +1,131 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] wifi: mac80211: aqm debugfs: right drop counters, CoDel's
+ target and interval
+
+The aqm file printed fq->overmemory as fq_overlimit and fq->overlimit as
+fq_overmemory. fq->overlimit counts every drop for space, fq->overmemory
+those for memory, so "fq_overmemory" showed all drops.
+
+CoDel's target (20 ms) and interval (100 ms) are fixed for every txq of
+a radio. With the radio as the bottleneck a bulk flow keeps up to the target
+of standing queue in mac80211 on top of the AQL limit. Make both readable
+and writable there, in us, to try other values at runtime:
+
+  echo "codel_target_us 5000" > /sys/kernel/debug/ieee80211/phy1/aqm
+
+The target must stay above 0 and below the interval, the interval at most
+a second. The defaults don't change.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+
+Ported from OddBlueDog/openwrt, milkflint-25.12, 397-wifi-mac80211-aqm-debugfs-right-drop-counters-CoDel-s-target-and-interval.patch.
+No upstream equivalent (the drop-counter swap is already fixed in this
+tree: overlimit and overmemory are printed from their own fields, so
+only the CoDel knobs are added).
+Acts: witness, the aqm file lists codel_target_us 20000 and
+codel_interval_us 100000, and writing either changes what the fq CoDel
+uses at once.
+---
+--- a/net/mac80211/debugfs.c
++++ b/net/mac80211/debugfs.c
+@@ -71,6 +71,12 @@
+ DEBUGFS_READONLY_FILE(rate_ctrl_alg, "%s",
+ 	local->rate_ctrl ? local->rate_ctrl->ops->name : "hw/driver");
+ 
++/* CoDel's times are in units of 1.024 us: rounded both ways to round-trip */
++static u32 aqm_codel_to_us(codel_time_t t)
++{
++	return DIV_ROUND_CLOSEST_ULL((u64)t << CODEL_SHIFT, NSEC_PER_USEC);
++}
++
+ static ssize_t aqm_read(struct file *file,
+ 			char __user *user_buf,
+ 			size_t count,
+@@ -78,7 +84,7 @@
+ {
+ 	struct ieee80211_local *local = file->private_data;
+ 	struct fq *fq = &local->fq;
+-	char buf[200];
++	char buf[400];
+ 	int len = 0;
+ 
+ 	spin_lock_bh(&local->fq.lock);
+@@ -93,7 +99,9 @@
+ 			"R fq_memory_usage %u\n"
+ 			"RW fq_memory_limit %u\n"
+ 			"RW fq_limit %u\n"
+-			"RW fq_quantum %u\n",
++			"RW fq_quantum %u\n"
++			"RW codel_target_us %u\n"
++			"RW codel_interval_us %u\n",
+ 			fq->flows_cnt,
+ 			fq->backlog,
+ 			fq->overlimit,
+@@ -102,7 +110,9 @@
+ 			fq->memory_usage,
+ 			fq->memory_limit,
+ 			fq->limit,
+-			fq->quantum);
++			fq->quantum,
++			aqm_codel_to_us(local->cparams.target),
++			aqm_codel_to_us(local->cparams.interval));
+ 
+ 	spin_unlock_bh(&local->fq.lock);
+ 
+@@ -110,6 +120,31 @@
+ 				       buf, len);
+ }
+ 
++/*
++ * CoDel's target and interval for every txq of the radio, in us: the target
++ * above 0 and below the interval, the interval up to a second.
++ */
++static int aqm_write_codel(struct ieee80211_local *local, bool target, u32 us)
++{
++	codel_time_t t = DIV_ROUND_CLOSEST_ULL((u64)us * NSEC_PER_USEC,
++					       1 << CODEL_SHIFT);
++	int ret = 0;
++
++	if (!t || us > USEC_PER_SEC)
++		return -EINVAL;
++
++	spin_lock_bh(&local->fq.lock);
++	if (target ? t >= local->cparams.interval : t <= local->cparams.target)
++		ret = -EINVAL;
++	else if (target)
++		local->cparams.target = t;
++	else
++		local->cparams.interval = t;
++	spin_unlock_bh(&local->fq.lock);
++
++	return ret;
++}
++
+ static ssize_t aqm_write(struct file *file,
+ 			 const char __user *user_buf,
+ 			 size_t count,
+@@ -117,6 +152,8 @@
+ {
+ 	struct ieee80211_local *local = file->private_data;
+ 	char buf[100];
++	u32 us;
++	int ret;
+ 
+ 	if (count >= sizeof(buf))
+ 		return -EINVAL;
+@@ -135,8 +172,14 @@
+ 		return count;
+ 	else if (sscanf(buf, "fq_quantum %u", &local->fq.quantum) == 1)
+ 		return count;
++	else if (sscanf(buf, "codel_target_us %u", &us) == 1)
++		ret = aqm_write_codel(local, true, us);
++	else if (sscanf(buf, "codel_interval_us %u", &us) == 1)
++		ret = aqm_write_codel(local, false, us);
++	else
++		ret = -EINVAL;
+ 
+-	return -EINVAL;
++	return ret ?: count;
+ }
+ 
+ static const struct debugfs_short_fops aqm_ops = {
