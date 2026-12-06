@@ -3,6 +3,10 @@ config netquality 'netquality'
 	option interval '5'
 	option ping_target '1.1.1.1'
 	option dns_domain 'openwrt.org'
+	# Mesure DNS "a froid" : chaque tour interroge un libelle JAMAIS vu sous
+	# dns_domain, donc le temps mesure le vrai aller-retour du resolveur (DoT)
+	# et non un coup de cache (0 ms). '0' mesure dns_domain lui-meme.
+	option dns_cold '1'
 	option routes '1'
 	option history_days '7'
 	# Cibles des graphes « Routes ». Absentes = les trois défauts Vultr

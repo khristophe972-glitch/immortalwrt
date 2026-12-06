@@ -147,6 +147,7 @@ function settings() {
 		history_days: days,
 		ping_target: s.ping_target ?? '1.1.1.1',
 		dns_domain: s.dns_domain ?? 'openwrt.org',
+		dns_cold: (s.dns_cold ?? '1') == '1',
 		dns_server: s.dns_server,
 		routes: (s.routes ?? '1') == '1' ? routes_from(s) : []
 	};
@@ -552,6 +553,16 @@ function route_round(s) {
 	return got;
 }
 
+/*
+ * A label never queried before, under the configured domain: no resolver can
+ * answer it from a cache, so dig's "Query time" is the resolver's real round
+ * trip (with dns_cold='0', the configured name itself is measured and a cache
+ * hit shows 0 ms).
+ */
+function cold_name(base, t, i) {
+	return sprintf('cold%x%x.%s', t, i, base);
+}
+
 function round(s) {
 	let gw = gateway();
 
@@ -569,7 +580,8 @@ function round(s) {
 	let main = null;
 
 	for (let i, tgt in targets) {
-		let v = dns_time(s.dns_domain, tgt);
+		let name = s.dns_cold ? cold_name(s.dns_domain, t, i) : s.dns_domain;
+		let v = dns_time(name, tgt);
 		servers[tgt.key] = v;
 		if (i == 0)
 			main = v;
