@@ -1,0 +1,38 @@
+From: Maoyi Xie <maoyixie.tju@gmail.com>
+Subject: [PATCH mt76 2/3] wifi: mt76: mt7915: fix out-of-bounds read in
+Date: Wed,  2 Dec 2026 09:01:29 +0800
+
+mt7915_queue_rx_skb() walks the TXS entries up to skb->len. A frame of
+several DMA buffers is not linear, so skb->data only covers
+skb_headlen(skb) bytes, and the loop reads past the head buffer of the
+skb.
+
+Bound the walk by skb_headlen(skb). For a linear skb both lengths are
+equal.
+
+Found with a CodeQL-based static analysis tool. Reproduced in a
+userspace harness under AddressSanitizer. Not tested on hardware.
+
+Fixes: 3de4cb175656 ("mt76: mt7915: add support for tx status reporting")
+Signed-off-by: Maoyi Xie <maoyixie.tju@gmail.com>
+
+Ported by hand: the fork already linearises non-data event skbs, so the
+hunk was rebased onto the remaining end = &skb->data[skb->len] line.
+
+No effect on the fork's MT7986: every non-NORMAL event skb is linearised
+before this line, so skb_headlen() == skb->len. Kept as a defence for a
+caller that hands a non-linear TXS event; no witness on this target.
+
+diff --git a/mt7915/mac.c b/mt7915/mac.c
+index 884ce805..075e80cc 100644
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1230,7 +1230,7 @@ void mt7915_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
+ 		}
+ 		rxd = (__le32 *)skb->data;
+ 	}
+-	end = (__le32 *)&skb->data[skb->len];
++	end = (__le32 *)&skb->data[skb_headlen(skb)];
+ 
+ 	switch (type) {
+ 	case PKT_TYPE_TXRX_NOTIFY:

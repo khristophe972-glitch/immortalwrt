@@ -1,0 +1,38 @@
+From: Eason Lai <eason.lai@mediatek.com>
+Subject: [PATCH v2] wifi: mt76: fix possible NULL access in mt76_tx
+Date: Thu, 3 Dec 2026 15:48:11 +0800
+
+Add WARN_ON_ONCE(!wcid) early return and drop redundant wcid NULL check
+
+Co-developed-by: Anthony Liu <anthony.liu@mediatek.com>
+Signed-off-by: Anthony Liu <anthony.liu@mediatek.com>
+Signed-off-by: Eason Lai <eason.lai@mediatek.com>
+
+Ported as is.
+
+Hardening only: mt7915 always passes a non-NULL wcid (global wcid, vif
+or station), so the new branch never runs here; it turns a latent Oops
+on &wcid->tx_pending into a WARN + drop. No witness on this target.
+
+diff --git a/tx.c b/tx.c
+index c340dcaf..f2feeaaa 100644
+--- a/tx.c
++++ b/tx.c
+@@ -386,7 +386,7 @@ mt76_tx(struct mt76_phy *phy, struct ieee80211_sta *sta,
+ 	struct ieee80211_hdr *hdr = (void *)skb->data;
+ 	struct sk_buff_head *head;
+ 
+-	if (mt76_testmode_enabled(phy)) {
++	if (WARN_ON_ONCE(!wcid) || mt76_testmode_enabled(phy)) {
+ 		ieee80211_free_txskb(phy->hw, skb);
+ 		return;
+ 	}
+@@ -394,7 +394,7 @@ mt76_tx(struct mt76_phy *phy, struct ieee80211_sta *sta,
+ 	if (WARN_ON(skb_get_queue_mapping(skb) >= MT_TXQ_PSD))
+ 		skb_set_queue_mapping(skb, MT_TXQ_BE);
+ 
+-	if (wcid && !(wcid->tx_info & MT_WCID_TX_INFO_SET))
++	if (!(wcid->tx_info & MT_WCID_TX_INFO_SET))
+ 		ieee80211_get_tx_rates(info->control.vif, sta, skb,
+ 				       info->control.rates, 1);
+ 
