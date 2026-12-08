@@ -1,0 +1,330 @@
+net/sched: sch_cake: restore a washed DSCP from conntrack
+
+ISPs clear or change the DSCP of what comes in, which is why a download's
+CAKE washes it. With dscp_restore, a packet that came in through a device's
+ingress (ifb) gets instead the DSCP its connection's other end last sent
+with (nf_conntrack's dscp_learn, previous patch), or 0 with none; diffserv
+tins, and on Wi-Fi the access category, then go by what the LAN device
+asked for. In besteffort the queue is found first and the lookup kept for
+the flow's next packets (CAKE_DSCP_KEEP), so a busy flow costs one
+conntrack lookup in 32 packets, not one a packet. cake_handle_diffserv()
+now writes the restored DSCP instead of clearing it, with the IPv4
+checksum and CHECKSUM_COMPLETE's sum adjusted.
+
+From MilkFlint patch 760-01, commits "where it washes, restore the DSCP
+from conntrack", "dscp_restore keeps a flow's DSCP for its next packets"
+and "extend dscp_restore memo to diffserv modes", plus the cake_reset
+memo clear of "clear cake_mq state and DSCP memo in cake_reset()"; needs
+patch 953 for nf_ct_get_peer_dscp(). The sparse-ahead parameter of
+the same source hunk is not carried (it belongs to the cake_mq dequeue
+rework). Adapted to the fork: the memo tests config->tin_mode, and the
+mark path keeps the fork's fwmark read.
+
+Off by default (dscp_restore=0): every added branch is gated, and the
+packet is washed to 0 exactly as before. Enabled, it only acts inside
+`if (wash)`, so the target CAKE must carry CAKE_FLAG_WASH -- on a nowash
+qdisc nothing happens. The value restored is the DSCP the connection's
+own originator last left with: for a download the peer direction is the
+LAN device's, so tcpdump on the LAN side shows the DSCP the LAN device
+sent, not one the WAN remote sent; diffserv tin counters follow it.
+
+Even with dscp_restore=1 and dscp_learn off, the lookups still run (the
+stored value stays 0, the packet is washed to 0): the packet path is
+longer, one conntrack lookup per 32 packets or 100 ms in besteffort,
+per packet in diffserv without skb->l4_hash. Notes inherited from the
+source: nf_ct_get_peer_dscp() cannot tell "peer never sent" from DSCP 0
+and caches 0; it uses skb->dev and the default conntrack zone only; the
+ICMP-error exclusion covers RELATED/RELATED_REPLY only; a kernel
+DSCP-0 control packet in a direction zeroes what that direction left;
+the select_tin memo does not re-check the flow_mode/override guards, is
+keyed by skb->hash and also serves diffserv; cake_change leaves the memo
+(tag/time gated, at most ~100 ms), cake_reset clears it; dscp_memo adds
+12 KB per cake instance.
+
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -74,6 +74,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/atomic.h>
+ #include <linux/seq_file.h>
++#include <linux/netfilter.h>
+ 
+ #if IS_ENABLED(CONFIG_NF_CONNTRACK)
+ #include <net/netfilter/nf_conntrack_core.h>
+@@ -246,6 +247,17 @@
+ 	u16 t:3, b:10;
+ };
+ 
++/* What a queue's packets took from conntrack for dscp_restore, kept for its
++ * next CAKE_DSCP_KEEP - 1 packets while it's under CAKE_DSCP_KEEP_TICKS old:
++ * cake_restore_memo()
++ */
++struct cake_dscp_memo {
++	u32	tag;	/* the queue's flow when it was looked up */
++	u32	at;	/* when, in units of 2^CAKE_DSCP_KEEP_SHIFT ns */
++	u8	dscp;
++	u8	left;	/* packets that may still take it */
++};
++
+ struct cake_tin_data {
+ 	struct cake_flow flows[CAKE_QUEUES];
+ 	u32	backlogs[CAKE_QUEUES];
+@@ -326,6 +338,8 @@
+ 	struct cake_sched_config initial_config;
+ 
+ 	struct cake_heap_entry overflow_heap[CAKE_QUEUES * CAKE_MAX_TINS];
++	/* dscp_restore: each queue's last lookup */
++	struct cake_dscp_memo dscp_memo[CAKE_QUEUES];
+ 
+ 	/* time_next = time_this + ((len * rate_ns) >> rate_shft) */
+ 	ktime_t		time_next_packet;
+@@ -2416,7 +2430,10 @@
+ 	return idx + (tin << 16);
+ }
+ 
+-static u8 cake_handle_diffserv(struct sk_buff *skb, bool wash)
++/* @to: what wash writes to the DSCP, ECN bits kept. Returns the DSCP the packet
++ * came with.
++ */
++static u8 cake_handle_diffserv(struct sk_buff *skb, bool wash, u8 to)
+ {
+ 	const int offset = skb_network_offset(skb);
+ 	u16 *buf, buf_;
+@@ -2431,14 +2448,17 @@
+ 		/* ToS is in the second byte of iphdr */
+ 		dscp = ipv4_get_dsfield((struct iphdr *)buf) >> 2;
+ 
+-		if (wash && dscp) {
++		if (wash && dscp != to) {
+ 			const int wlen = offset + sizeof(struct iphdr);
+ 
+ 			if (!pskb_may_pull(skb, wlen) ||
+ 			    skb_try_make_writable(skb, wlen))
+ 				return 0;
+ 
+-			ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK, 0);
++			/* the header checksum goes with it, so what
++			 * CHECKSUM_COMPLETE covers adds up the same
++			 */
++			ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK, to << 2);
+ 		}
+ 
+ 		return dscp;
+@@ -2451,14 +2471,21 @@
+ 		/* Traffic class is in the first and second bytes of ipv6hdr */
+ 		dscp = ipv6_get_dsfield((struct ipv6hdr *)buf) >> 2;
+ 
+-		if (wash && dscp) {
++		if (wash && dscp != to) {
+ 			const int wlen = offset + sizeof(struct ipv6hdr);
++			struct ipv6hdr *ip6h;
++			__be32 from;
+ 
+ 			if (!pskb_may_pull(skb, wlen) ||
+ 			    skb_try_make_writable(skb, wlen))
+ 				return 0;
+ 
+-			ipv6_change_dsfield(ipv6_hdr(skb), INET_ECN_MASK, 0);
++			ip6h = ipv6_hdr(skb);
++			from = *(__be32 *)ip6h;
++			ipv6_change_dsfield(ip6h, INET_ECN_MASK, to << 2);
++			if (skb->ip_summed == CHECKSUM_COMPLETE)
++				skb->csum = csum_add(csum_sub(skb->csum, (__force __wsum)from),
++						     (__force __wsum)*(__be32 *)ip6h);
+ 		}
+ 
+ 		return dscp;
+@@ -2472,8 +2499,114 @@
+ 	}
+ }
+ 
++/* ISPs clear or change the DSCP of what comes in, which is why a download's
++ * CAKE washes it. With dscp_restore, a packet that came in through a device's
++ * ingress (ifb) gets instead the DSCP its connection's other end last sent
++ * with (nf_conntrack's dscp_learn), or 0 with none. Diffserv tins, and on
++ * Wi-Fi the access category, then go by what the LAN device asked for.
++ */
++static bool dscp_restore __read_mostly;
++module_param(dscp_restore, bool, 0644);
++MODULE_PARM_DESC(dscp_restore, "Where CAKE washes what came in through a device's ingress, give packets the DSCP their connection's other end sent with");
++
++/* Not skb->from_ingress alone: nothing clears it once ifb has handed the
++ * packet back, and it may reach another CAKE on its way out.
++ */
++static bool cake_redirected_from_ingress(const struct sk_buff *skb)
++{
++#ifdef CONFIG_NET_REDIRECT
++	return skb->redirected && skb->from_ingress;
++#else
++	return false;
++#endif
++}
++
++/* The DSCP to choose the tin by, for a CAKE that washes */
++static u8 cake_wash_diffserv(struct sk_buff *skb)
++{
++	__be16 proto;
++	u8 to = 0;
++
++	if (!READ_ONCE(dscp_restore) || !cake_redirected_from_ingress(skb))
++		return cake_handle_diffserv(skb, true, 0);
++
++	proto = skb_protocol(skb, true);
++	if (proto != htons(ETH_P_IP) && proto != htons(ETH_P_IPV6))
++		return cake_handle_diffserv(skb, true, 0);
++
++	if (!nf_ct_get_peer_dscp(skb, &to))
++		to = 0;
++	cake_handle_diffserv(skb, true, to);
++
++	return to;
++}
++
++/* In besteffort the tin doesn't depend on the DSCP, so the queue can be
++ * found first, and when it's a flow's own (a per-flow mode, no filter
++ * chose it) what its connection gave is kept for the flow's next packets:
++ * one conntrack lookup in CAKE_DSCP_KEEP packets, or one each
++ * CAKE_DSCP_KEEP_TICKS (about 100 ms) for a slower flow, instead of one a
++ * packet. A DSCP the other end changes reaches the flow's packets that
++ * much later; a lookup that finds no connection isn't kept.
++ */
++#define CAKE_DSCP_KEEP		32
++#define CAKE_DSCP_KEEP_SHIFT	20
++#define CAKE_DSCP_KEEP_TICKS	96
++
++static bool cake_dscp_memo_on(const struct cake_sched_data *qd,
++			      const struct sk_buff *skb, int flow_mode,
++			      u16 flow_override)
++{
++	__be16 proto;
++
++	if (qd->config->tin_mode != CAKE_DIFFSERV_BESTEFFORT ||
++	    !(READ_ONCE(qd->config->rate_flags) & CAKE_FLAG_WASH) ||
++	    flow_override || !(flow_mode & CAKE_FLOW_FLOWS) ||
++	    !READ_ONCE(dscp_restore) || !cake_redirected_from_ingress(skb))
++		return false;
++
++	proto = skb_protocol(skb, true);
++	return proto == htons(ETH_P_IP) || proto == htons(ETH_P_IPV6);
++}
++
++/* cake_wash_diffserv() through the memo at @idx, tagged by @tag */
++static u8 cake_restore_memo_tag(struct cake_sched_data *q, u32 idx, u32 tag,
++				struct sk_buff *skb, ktime_t now)
++{
++	struct cake_dscp_memo *m = &q->dscp_memo[idx];
++	u32 at = (u64)now >> CAKE_DSCP_KEEP_SHIFT;
++	u8 to = 0;
++
++	if (m->left && m->tag == tag &&
++	    at - m->at < CAKE_DSCP_KEEP_TICKS) {
++		m->left--;
++		cake_handle_diffserv(skb, true, m->dscp);
++		return m->dscp;
++	}
++
++	m->left = 0;
++	if (nf_ct_get_peer_dscp(skb, &to)) {
++		m->tag = tag;
++		m->at = at;
++		m->dscp = to;
++		m->left = CAKE_DSCP_KEEP - 1;
++	} else {
++		to = 0;
++	}
++	cake_handle_diffserv(skb, true, to);
++	return to;
++}
++
++/* cake_wash_diffserv() for queue @idx of tin @b, through its memo */
++static void cake_restore_memo(struct cake_sched_data *q, struct cake_tin_data *b,
++			      u32 idx, struct sk_buff *skb, ktime_t now)
++{
++	cake_restore_memo_tag(q, idx, b->tags[idx], skb, now);
++}
++
+ static struct cake_tin_data *cake_select_tin(struct Qdisc *sch,
+-					     struct sk_buff *skb)
++					     struct sk_buff *skb,
++					     ktime_t now)
+ {
+ 	struct cake_sched_data *qd = qdisc_priv(sch);
+ 	struct cake_sched_config *q = qd->config;
+@@ -2487,8 +2620,21 @@
+ 	 */
+ 	mark = (skb->mark & q->fwmark_mask) >> q->fwmark_shft;
+ 	wash = !!(q->rate_flags & CAKE_FLAG_WASH);
+-	if (wash)
+-		dscp = cake_handle_diffserv(skb, wash);
++	if (wash) {
++		if (skb->l4_hash && READ_ONCE(dscp_restore) &&
++		    cake_redirected_from_ingress(skb)) {
++			__be16 proto = skb_protocol(skb, true);
++
++			if (proto == htons(ETH_P_IP) || proto == htons(ETH_P_IPV6))
++				dscp = cake_restore_memo_tag(qd,
++							     skb->hash & (CAKE_QUEUES - 1),
++							     skb->hash, skb, now);
++			else
++				dscp = cake_handle_diffserv(skb, true, 0);
++		} else {
++			dscp = cake_wash_diffserv(skb);
++		}
++	}
+ 
+ 	if (q->tin_mode == CAKE_DIFFSERV_BESTEFFORT)
+ 		tin = 0;
+@@ -2503,7 +2649,7 @@
+ 
+ 	else {
+ 		if (!wash)
+-			dscp = cake_handle_diffserv(skb, wash);
++			dscp = cake_handle_diffserv(skb, wash, 0);
+ 		tin = qd->tin_index[dscp];
+ 
+ 		if (unlikely(tin >= qd->tin_cnt))
+@@ -2514,7 +2660,8 @@
+ }
+ 
+ static u32 cake_classify(struct Qdisc *sch, struct cake_tin_data **t,
+-			 struct sk_buff *skb, int flow_mode, int *qerr)
++			 struct sk_buff *skb, int flow_mode, int *qerr,
++			 ktime_t now)
+ {
+ 	struct cake_sched_data *q = qdisc_priv(sch);
+ 	struct tcf_proto *filter;
+@@ -2547,7 +2694,15 @@
+ 			host = TC_H_MAJ(res.classid) >> 16;
+ 	}
+ hash:
+-	*t = cake_select_tin(sch, skb);
++	if (cake_dscp_memo_on(q, skb, flow_mode, flow)) {
++		u32 idx;
++
++		*t = &q->tins[0];
++		idx = cake_hash(*t, skb, flow_mode, flow, host);
++		cake_restore_memo(q, *t, idx, skb, now);
++		return idx + 1;
++	}
++	*t = cake_select_tin(sch, skb, now);
+ 	return cake_hash(*t, skb, flow_mode, flow, host) + 1;
+ }
+ 
+@@ -2605,7 +2760,7 @@
+ #endif
+ 
+ 	/* choose flow to insert into */
+-	idx = cake_classify(sch, &b, skb, q->config->flow_mode, &ret);
++	idx = cake_classify(sch, &b, skb, q->config->flow_mode, &ret, now);
+ 	if (idx == 0) {
+ 		if (ret & __NET_XMIT_BYPASS)
+ 			qdisc_qstats_drop(sch);
+@@ -3535,6 +3690,7 @@
+ 
+ 	for (c = 0; c < CAKE_MAX_TINS; c++)
+ 		cake_clear_tin(sch, c);
++	memset(q->dscp_memo, 0, sizeof(q->dscp_memo));
+ }
+ 
+ static const struct nla_policy cake_policy[TCA_CAKE_MAX + 1] = {

@@ -1,0 +1,339 @@
+netfilter: conntrack: keep the DSCP each direction left with
+
+ISPs clear the DSCP of what comes in or set their own, so nothing that
+looks at it on the way to a LAN device can go by what the connection
+asked for. The device's own marks are on what it sends, and a connection
+has room to keep them: two bytes in a hole of struct nf_conn, without
+touching ct->mark, which policy routing and the firewall use.
+
+nf_conntrack's parameter dscp_learn keeps, for each direction, the DSCP
+its packets last left the router with: in nf_confirm() on the way out,
+after every mangle rule, and in the flowtable's fast path, which an
+established connection takes past that. It is a static key: off, no
+packet's path has more than a nop. An ICMP error about a connection
+doesn't count. nf_ct_get_peer_dscp() gives a packet what the other
+direction left with, from the entry attached or looked up from its tuple,
+IPv4 and IPv6, through nf_ct_hook so that its user doesn't need conntrack
+loaded.
+
+From MilkFlint (OddBlueDog/openwrt, milkflint-25.12) pending-6.12 patch
+"717-netfilter-conntrack-keep-the-DSCP-each-direction-left-with". Ported
+onto 6.18.56 after the fork's generic patches: all 18 hunks apply at 0
+offset and 0 fuzz, insertion points checked (after nf_flow_nat_ip*(),
+before ip_decrease_ttl()/hop_limit--; nf_confirm after the mangle rules;
+FLOW_OFFLOAD_DIR_* and IP_CT_DIR_* have the same values). Their KUnit hunk
+is dropped: net/netfilter/nf_flow_table_ip_test.c does not exist in 6.18
+and KUnit is not built here.
+
+Limits, by construction: nf_ct_get_peer_dscp() uses skb->dev and the
+default conntrack zone (non-default zones are not learned); "two bytes in
+a hole" holds with NF_CONNTRACK_SECMARK=n (if it is ever enabled with
+MARK=y, struct nf_conn grows instead); the lookup cannot tell "peer never
+sent" from DSCP 0. The flowtable fast-path learning only runs where
+that path does -- under this fork's HFO the PPE carries established flows
+and nf_confirm only sees the first packets, so a mid-connection DSCP
+change is not refreshed (the original direction is still learned when the
+connection starts); and bridge-typed flowtable flows reach the `goto
+clear_tstamp` of the bridge branch before nf_flow_nat_ip*(), so they skip
+the learn. Learning happens before the egress qdisc: through a CAKE that
+washes, the stored value is the one before that wash.
+
+Off by default: without `echo Y > /sys/module/nf_conntrack/parameters/
+dscp_learn` the static key is disabled and no packet path changes. Its
+consumer is the next patch (sch_cake dscp_restore), which also defaults
+off.
+
+---
+--- a/include/linux/netfilter.h
++++ b/include/linux/netfilter.h
+@@ -459,6 +459,7 @@
+ struct nf_conntrack_tuple;
+ bool nf_ct_get_tuple_skb(struct nf_conntrack_tuple *dst_tuple,
+ 			 const struct sk_buff *skb);
++bool nf_ct_get_peer_dscp(const struct sk_buff *skb, u8 *dscp);
+ #else
+ static inline void nf_ct_attach(struct sk_buff *new, struct sk_buff *skb) {}
+ static inline void nf_ct_set_closing(struct nf_conntrack *nfct) {}
+@@ -468,6 +469,10 @@
+ {
+ 	return false;
+ }
++static inline bool nf_ct_get_peer_dscp(const struct sk_buff *skb, u8 *dscp)
++{
++	return false;
++}
+ #endif
+ 
+ struct nf_conn;
+@@ -478,6 +483,7 @@
+ 	void (*destroy)(struct nf_conntrack *);
+ 	bool (*get_tuple_skb)(struct nf_conntrack_tuple *,
+ 			      const struct sk_buff *);
++	bool (*get_peer_dscp)(const struct sk_buff *, u8 *);
+ 	void (*attach)(struct sk_buff *nskb, const struct sk_buff *skb);
+ 	void (*set_closing)(struct nf_conntrack *nfct);
+ 	int (*confirm)(struct sk_buff *skb);
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -15,6 +15,7 @@
+ 
+ #include <linux/bitops.h>
+ #include <linux/compiler.h>
++#include <linux/jump_label.h>
+ 
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_conntrack_tcp.h>
+@@ -112,6 +113,11 @@
+ 	u_int32_t mark;
+ #endif
+ 
++	/* The DSCP each direction's packets last left the router with, while
++	 * nf_conntrack.dscp_learn is on (nf_ct_get_peer_dscp()).
++	 */
++	u8 dscp[IP_CT_DIR_MAX];
++
+ #ifdef CONFIG_NF_CONNTRACK_SECMARK
+ 	u_int32_t secmark;
+ #endif
+@@ -123,6 +129,18 @@
+ 	union nf_conntrack_proto proto;
+ };
+ 
++DECLARE_STATIC_KEY_FALSE(nf_ct_dscp_learn_key);
++
++/* @dsfield: the packet's DS field, ECN bits and all */
++static inline void nf_ct_dscp_learn(struct nf_conn *ct,
++				    enum ip_conntrack_dir dir, u8 dsfield)
++{
++	u8 dscp = dsfield >> 2;
++
++	if (READ_ONCE(ct->dscp[dir]) != dscp)
++		WRITE_ONCE(ct->dscp[dir], dscp);
++}
++
+ static inline struct nf_conn *
+ nf_ct_to_nf_conn(const struct nf_conntrack *nfct)
+ {
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -751,6 +751,24 @@
+ }
+ EXPORT_SYMBOL(nf_ct_get_tuple_skb);
+ 
++/* The DSCP the other end of this packet's connection last sent with, as it
++ * left the router (nf_conntrack.dscp_learn): false if the packet has no
++ * connection, or conntrack isn't loaded.
++ */
++bool nf_ct_get_peer_dscp(const struct sk_buff *skb, u8 *dscp)
++{
++	const struct nf_ct_hook *ct_hook;
++	bool ret = false;
++
++	rcu_read_lock();
++	ct_hook = rcu_dereference(nf_ct_hook);
++	if (ct_hook)
++		ret = ct_hook->get_peer_dscp(skb, dscp);
++	rcu_read_unlock();
++	return ret;
++}
++EXPORT_SYMBOL(nf_ct_get_peer_dscp);
++
+ /* Built-in default zone used e.g. by modules. */
+ const struct nf_conntrack_zone nf_ct_zone_dflt = {
+ 	.id	= NF_CT_DEFAULT_ZONE_ID,
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -25,6 +25,7 @@
+ #include <linux/err.h>
+ #include <linux/percpu.h>
+ #include <linux/moduleparam.h>
++#include <linux/if_vlan.h>
+ #include <linux/notifier.h>
+ #include <linux/kernel.h>
+ #include <linux/netdevice.h>
+@@ -60,6 +61,40 @@
+ __cacheline_aligned_in_smp DEFINE_SPINLOCK(nf_conntrack_expect_lock);
+ EXPORT_SYMBOL_GPL(nf_conntrack_expect_lock);
+ 
++/* Each connection keeps the DSCP each direction last left the router with,
++ * for what a shaper on the way in can give the other direction: an ISP may
++ * have cleared or changed it. Off: nothing on any packet's path.
++ */
++DEFINE_STATIC_KEY_FALSE(nf_ct_dscp_learn_key);
++EXPORT_SYMBOL_GPL(nf_ct_dscp_learn_key);
++
++static int nf_ct_dscp_learn_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	int ret = kstrtobool(val, &on);
++
++	if (ret)
++		return ret;
++	if (on)
++		static_branch_enable(&nf_ct_dscp_learn_key);
++	else
++		static_branch_disable(&nf_ct_dscp_learn_key);
++	return 0;
++}
++
++static int nf_ct_dscp_learn_get(char *buffer, const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%c\n",
++			  static_key_enabled(&nf_ct_dscp_learn_key) ? 'Y' : 'N');
++}
++
++static const struct kernel_param_ops nf_ct_dscp_learn_ops = {
++	.set = nf_ct_dscp_learn_set,
++	.get = nf_ct_dscp_learn_get,
++};
++module_param_cb(dscp_learn, &nf_ct_dscp_learn_ops, NULL, 0644);
++MODULE_PARM_DESC(dscp_learn, "Keep the DSCP each direction of a connection last left the router with");
++
+ struct hlist_nulls_head *nf_conntrack_hash __read_mostly;
+ EXPORT_SYMBOL_GPL(nf_conntrack_hash);
+ 
+@@ -2268,6 +2303,46 @@
+ 	return true;
+ }
+ 
++static bool nf_conntrack_get_peer_dscp(const struct sk_buff *skb, u8 *dscp)
++{
++	const struct nf_conntrack_tuple_hash *hash;
++	struct nf_conntrack_tuple tuple;
++	enum ip_conntrack_info ctinfo;
++	struct nf_conn *ct;
++	u16 l3num;
++
++	ct = nf_ct_get(skb, &ctinfo);
++	if (ct) {
++		*dscp = READ_ONCE(ct->dscp[!CTINFO2DIR(ctinfo)]);
++		return true;
++	}
++
++	switch (skb_protocol(skb, true)) {
++	case htons(ETH_P_IP):
++		l3num = NFPROTO_IPV4;
++		break;
++	case htons(ETH_P_IPV6):
++		l3num = NFPROTO_IPV6;
++		break;
++	default:
++		return false;
++	}
++
++	if (!nf_ct_get_tuplepr(skb, skb_network_offset(skb), l3num,
++			       dev_net(skb->dev), &tuple))
++		return false;
++
++	hash = nf_conntrack_find_get(dev_net(skb->dev), &nf_ct_zone_dflt, &tuple);
++	if (!hash)
++		return false;
++
++	ct = nf_ct_tuplehash_to_ctrack(hash);
++	*dscp = READ_ONCE(ct->dscp[!NF_CT_DIRECTION(hash)]);
++	nf_ct_put(ct);
++
++	return true;
++}
++
+ /* Bring out ya dead! */
+ static struct nf_conn *
+ get_next_corpse(int (*iter)(struct nf_conn *i, void *data),
+@@ -2684,6 +2759,7 @@
+ 	.update		= nf_conntrack_update,
+ 	.destroy	= nf_ct_destroy,
+ 	.get_tuple_skb  = nf_conntrack_get_tuple_skb,
++	.get_peer_dscp	= nf_conntrack_get_peer_dscp,
+ 	.attach		= nf_conntrack_attach,
+ 	.set_closing	= nf_conntrack_set_closing,
+ 	.confirm	= __nf_conntrack_confirm,
+--- a/net/netfilter/nf_conntrack_proto.c
++++ b/net/netfilter/nf_conntrack_proto.c
+@@ -24,6 +24,7 @@
+ #include <linux/sysctl.h>
+ #include <net/route.h>
+ #include <net/ip.h>
++#include <net/dsfield.h>
+ 
+ #include <linux/netfilter_ipv4.h>
+ #include <linux/netfilter_ipv6.h>
+@@ -134,6 +135,28 @@
+ 	return false;
+ }
+ 
++/* What a packet of the connection leaves with: not an ICMP error about it. */
++static void nf_confirm_dscp_learn(struct nf_conn *ct,
++				  enum ip_conntrack_info ctinfo,
++				  const struct sk_buff *skb,
++				  const struct nf_hook_state *state)
++{
++	if (state->hook != NF_INET_POST_ROUTING ||
++	    ctinfo == IP_CT_RELATED || ctinfo == IP_CT_RELATED_REPLY)
++		return;
++
++	switch (state->pf) {
++	case NFPROTO_IPV4:
++		nf_ct_dscp_learn(ct, CTINFO2DIR(ctinfo),
++				 ipv4_get_dsfield(ip_hdr(skb)));
++		break;
++	case NFPROTO_IPV6:
++		nf_ct_dscp_learn(ct, CTINFO2DIR(ctinfo),
++				 ipv6_get_dsfield(ipv6_hdr(skb)));
++		break;
++	}
++}
++
+ unsigned int nf_confirm(void *priv,
+ 			struct sk_buff *skb,
+ 			const struct nf_hook_state *state)
+@@ -151,6 +174,9 @@
+ 	if (!ct || in_vrf_postrouting(state))
+ 		return NF_ACCEPT;
+ 
++	if (static_branch_unlikely(&nf_ct_dscp_learn_key))
++		nf_confirm_dscp_learn(ct, ctinfo, skb, state);
++
+ 	help = nfct_help(ct);
+ 
+ 	seqadj_needed = test_bit(IPS_SEQ_ADJUST_BIT, &ct->status) && !nf_is_loopback_packet(skb);
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -10,6 +10,7 @@
+ #include <linux/if_ether.h>
+ #include <linux/etherdevice.h>
+ #include <net/gso.h>
++#include <net/dsfield.h>
+ #include <net/ip.h>
+ #include <net/ipv6.h>
+ #include <net/ip6_route.h>
+@@ -453,6 +454,14 @@
+ 	return true;
+ }
+ 
++/* An established connection goes on leaving through here, past nf_confirm(). */
++static void nf_flow_dscp_learn(struct flow_offload *flow,
++			       enum flow_offload_tuple_dir dir, u8 dsfield)
++{
++	if (static_branch_unlikely(&nf_ct_dscp_learn_key))
++		nf_ct_dscp_learn(flow->ct, (enum ip_conntrack_dir)dir, dsfield);
++}
++
+ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 				   struct nf_flowtable *flow_table,
+ 				   struct flow_offload_tuple_rhash *tuplehash,
+@@ -507,6 +516,7 @@
+ 	iph = ip_hdr(skb);
+ 	nf_flow_nat_ip(flow, skb, thoff, dir, iph);
+ 
++	nf_flow_dscp_learn(flow, dir, ipv4_get_dsfield(iph));
+ 	ip_decrease_ttl(iph);
+ clear_tstamp:
+ 	skb_clear_tstamp(skb);
+@@ -827,6 +837,7 @@
+ 	ip6h = ipv6_hdr(skb);
+ 	nf_flow_nat_ipv6(flow, skb, dir, ip6h);
+ 
++	nf_flow_dscp_learn(flow, dir, ipv6_get_dsfield(ip6h));
+ 	ip6h->hop_limit--;
+ clear_tstamp:
+ 	skb_clear_tstamp(skb);
