@@ -1,0 +1,42 @@
+#!/bin/sh
+# qdma-autorate-wan: keep the WAN (GMAC1) QDMA queue 1 cap asserted.
+#
+# qdma_rl restores the saved registers when no rate write arrives within
+# watchdog_ms, and the LAN controller does not write the WAN knob. This small
+# keeper rewrites wan_rate_mbps once per second, exactly like the controller
+# does for rate_mbps. It never touches the LAN queues: wan_rate_mbps is a
+# separate knob (queue 1 only, opt-in through wan=1).
+#
+# SIGTERM lifts the queue 1 cap and leaves the LAN cap alone.
+
+PARAM=${QDMA_WAN_PARAM:-/sys/module/qdma_rl/parameters}
+RATE=$1
+
+case "$RATE" in
+'' | *[!0-9]*)
+	echo "usage: $0 <rate_mbps>" >&2
+	exit 1
+	;;
+esac
+[ "$RATE" -le 10000 ] || exit 1
+
+lift() {
+	printf '0' > "$PARAM/wan_rate_mbps" 2>/dev/null
+	exit 0
+}
+trap lift TERM INT
+
+[ "$RATE" -gt 0 ] || exit 1
+[ -d "$PARAM" ] || exit 1
+printf '1' > "$PARAM/wan" 2>/dev/null || exit 1
+
+# Keep the write rate well under watchdog_ms (the init enforces >= 2 s when the
+# WAN cap is on). Fractional sleep falls back to one second when busybox was
+# built without fancy sleep (the probe returns immediately in that case).
+NAP=1
+sleep 0.5 2>/dev/null && NAP=0.5
+
+while :; do
+	printf '%s' "$RATE" > "$PARAM/wan_rate_mbps" || exit 1
+	sleep "$NAP"
+done

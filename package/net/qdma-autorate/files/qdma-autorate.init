@@ -13,6 +13,7 @@ LOCK=/var/lock/qdma-autorate.lock
 PARAM=/sys/module/qdma_rl/parameters
 # match the controller by command line: pidof would also match this script (same process name)
 CTL_PATTERN='^/usr/sbin/qdma-autorate '
+WAN_PATTERN='^/usr/sbin/qdma-autorate-wan '
 
 log() { logger -t qdma-autorate -p "daemon.$1" "$2"; }
 
@@ -41,6 +42,7 @@ load_cfg() {
 	config_get WD main watchdog_ms 2000
 	config_get QMODE main mode scheduler
 	config_get QWEIGHT main weight ""
+	config_get WANR main wan_rate 0
 	config_get ARGS main args ""
 	config_get TARGET main target wired
 	config_get WPHY main wifi_phy phy1
@@ -69,6 +71,21 @@ start_service() {
 	local i dev sec cur
 	load_cfg
 	[ "$ENABLED" = 1 ] || return 0
+
+	# wan_rate is validated here, outside the insmod block: a bad WAN option must
+	# neither disable the LAN shaping nor be skipped when the module is loaded.
+	case "$WANR" in
+	"" | *[!0-9]*)
+		log warn "wan_rate invalide : '$WANR' (0..10000), traite comme 0"
+		WANR=0
+		;;
+	*)
+		[ "$WANR" -le 10000 ] || {
+			log warn "wan_rate invalide : '$WANR' (0..10000), traite comme 0"
+			WANR=0
+		}
+		;;
+	esac
 
 	# target is a list: wired, wifi, or both. The two halves are independent
 	# (kmod-qdma-rl drives the switch QTX_SCH, the AQL loop drives mt76), so
@@ -163,12 +180,43 @@ start_service() {
 		return 1
 	}
 
+	# WAN queue 1 is opt-in: open the knob only when a rate is configured, and
+	# lift any leftover cap otherwise (a reload must not leave q1 throttled).
+	if [ -f "$PARAM/wan" ]; then
+		if [ "$WANR" -gt 0 ]; then
+			printf '1' > "$PARAM/wan"
+			# the keeper writes once a second; keep the watchdog at >= 2 s so a
+			# busybox sleep jitter cannot trip it (affects the LAN side too)
+			cur_wd=$(cat "$PARAM/watchdog_ms" 2>/dev/null)
+			case "$cur_wd" in
+			"" | *[!0-9]*) cur_wd=0 ;;
+			esac
+			[ "$cur_wd" -ge 2000 ] || printf '2000' > "$PARAM/watchdog_ms"
+		else
+			printf '0' > "$PARAM/wan"
+		fi
+	fi
+
 	procd_open_instance wired
 	# shellcheck disable=SC2086
 	procd_set_param command "$PROG" -i "$dev" -o "$BPF" --lan-dev "$LAN" $ARGS
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1
 	procd_close_instance
+
+	# The controller writes the LAN rate; qdma_rl's watchdog covers the WAN cap
+	# separately, so a small keeper re-asserts queue 1 once per second.
+	if [ "$WANR" -gt 0 ]; then
+		if [ -f "$PARAM/wan_rate_mbps" ]; then
+			procd_open_instance wan
+			procd_set_param command /usr/sbin/qdma-autorate-wan "$WANR"
+			procd_set_param respawn 3600 5 5
+			procd_set_param stderr 1
+			procd_close_instance
+		else
+			log err "wan_rate=$WANR mais $PARAM/wan_rate_mbps absent (kmod-qdma-rl trop ancien) : cap WAN desactive"
+		fi
+	fi
 }
 
 # Runs after procd has stopped the controller (which writes rate_mbps=0 on SIGTERM).
@@ -195,7 +243,16 @@ service_stopped() {
 	done
 	# shellcheck disable=SC2046 # one or more PIDs; busybox here has no pkill
 	pgrep -f "$CTL_PATTERN" >/dev/null && kill -9 $(pgrep -f "$CTL_PATTERN") 2>/dev/null
+	# the keeper lifts q1 on SIGTERM; wait for it (or kill it) before rmmod
+	i=0
+	while pgrep -f "$WAN_PATTERN" >/dev/null && [ $i -lt 5 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	# shellcheck disable=SC2046
+	pgrep -f "$WAN_PATTERN" >/dev/null && kill -9 $(pgrep -f "$WAN_PATTERN") 2>/dev/null
 	if [ -d "$PARAM" ]; then
+		printf '0' > "$PARAM/wan_rate_mbps" 2>/dev/null
 		echo 0 >"$PARAM/rate_mbps" 2>/dev/null
 		rmmod qdma_rl || log err "rmmod qdma_rl failed"
 	fi

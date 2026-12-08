@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * qdma_rl v3: runtime knob for the MT7986 QDMA TX rate (Linux 6.18.56, ImmortalWrt fork):
+ * qdma_rl v4: runtime knob for the MT7986 QDMA TX rate (Linux 6.18.56, ImmortalWrt fork):
  * per-queue max rate (mode=queue) or one hardware scheduler shared by the LAN queues (mode=scheduler).
  *
  * Ported from mindwolf80/mt7986-qdma-autorate @ 47fd09adc5 (written against OpenWrt
@@ -33,6 +33,15 @@
  *
  * Every queue in `queues` gets the same max rate. Nothing is written on load. rate_mbps=0, the
  * watchdog (no rate write for watchdog_ms while capped) and rmmod restore every saved register.
+ *
+ * WAN queue (opt-in, wan=1): queue 1 is the GMAC1 (WAN) egress queue; the PPE writes the same QID
+ * in IB2 for offloaded flows (measured 22/11: a cap on a LAN queue throttles the offloaded flow),
+ * so capping q1 is the only hardware pacing of the forwarded upload. `queues` still refuses it;
+ * a second knob, wan_rate_mbps, caps q1 on its own so the LAN rate is left untouched. It is
+ * independent of `mode`. wan=0 (default) keeps q1 untouched, as before. Each side has its own
+ * watchdog deadline: a dead keeper restores only q1, a dead controller restores only the LAN
+ * queues, and rate_mbps=0 / rmmod restore both. `weight` applies to the LAN queues only; q1
+ * keeps the driver's weight untouched.
  */
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -74,12 +83,17 @@ static u32 orig_sch[QDMA_NUM_QUEUES], last_sch[QDMA_NUM_QUEUES];
 static u32 orig_tx_sch_rate[QDMA_TX_SCH_WORDS];
 static bool saved, capped;
 static int rate_mbps;
+/* WAN queue 1: opt-in, capped independently of the LAN queues (see header). */
+static int wan;			/* 0 = queue 1 untouched */
+static int wan_rate_mbps;
+static u32 orig_wan_sch, last_wan_sch;
+static bool wan_capped;
 static int watchdog_ms = 2000;
 static char mode_str[16] = "queue";
 static unsigned int weight;		/* 0 = keep the driver's QTX_SCH weight */
 static unsigned long watchdog_trips, writes, corrections;
 static u32 last_w0;	/* last value written to tx_sch_rate word 0 */
-static struct delayed_work wd_work;
+static struct delayed_work wd_lan_work, wd_wan_work;
 
 static u32 sch_ofs(int q) { return QDMA_QTX_SCH + QTX_OFFSET * q; }
 static u32 rd(u32 ofs) { return __raw_readl(base + ofs); }
@@ -122,19 +136,27 @@ static void save_all(void)
 	for (i = 0; i < QDMA_TX_SCH_WORDS; i++)
 		orig_tx_sch_rate[i] = rd(QDMA_TX_SCH_RATE + 4 * i);
 	last_w0 = orig_tx_sch_rate[0];
+	orig_wan_sch = last_wan_sch = rd(sch_ofs(1));
+	if (orig_wan_sch & MAX_RATE_EN)
+		pr_warn("qdma_rl: q1 was already rate-capped at load (0x%08x); restore puts it back\n",
+			orig_wan_sch);
 	saved = true;
 	for (i = 0; i < nq; i++)
 		pr_info("qdma_rl: saved q%d QTX_SCH 0x%08x\n", qlist[i], orig_sch[i]);
+	pr_info("qdma_rl: saved q1 (WAN) QTX_SCH 0x%08x\n", orig_wan_sch);
 	pr_info("qdma_rl: saved tx_sch_rate 0x%08x 0x%08x\n", orig_tx_sch_rate[0], orig_tx_sch_rate[1]);
 }
 
-/* RTNL held. */
-static void restore_all(const char *why)
+/* RTNL held. Restore only what THIS module capped: the two sides have their own
+ * watchdog, so a dead keeper must not leave the LAN queues capped and a dead
+ * controller must not lift the WAN cap.
+ */
+static void restore_lan(const char *why)
 {
 	int i;
 	u32 cur;
 
-	if (!saved || page_ok())
+	if (!saved || page_ok() || !capped)
 		return;
 	for (i = 0; i < nq; i++) {
 		cur = rd(sch_ofs(qlist[i]));
@@ -150,7 +172,26 @@ static void restore_all(const char *why)
 	last_w0 = orig_tx_sch_rate[0];
 	capped = false;
 	rate_mbps = 0;
-	pr_info("qdma_rl: restored %d queues (%s)\n", nq, why);
+	pr_info("qdma_rl: restored %d LAN queues (%s)\n", nq, why);
+}
+
+/* RTNL held. */
+static void restore_wan(const char *why)
+{
+	if (!saved || page_ok() || !wan_capped)
+		return;
+	__raw_writel(orig_wan_sch, base + sch_ofs(1));
+	last_wan_sch = orig_wan_sch;
+	wan_capped = false;
+	wan_rate_mbps = 0;
+	pr_info("qdma_rl: restored WAN q1 (%s)\n", why);
+}
+
+/* RTNL held. */
+static void restore_all(const char *why)
+{
+	restore_lan(why);
+	restore_wan(why);
 }
 
 /* largest MAN*10^EXP kbit/s <= requested, MAN <= 127 (7 bits); same in QTX_SCH and tx_sch_rate */
@@ -176,7 +217,7 @@ static void assert_reg(u32 ofs, u32 val, u32 *last)
 
 	if (cur == val)
 		return;
-	if (capped && cur != *last) {
+	if ((capped || wan_capped) && cur != *last) {
 		corrections++;
 		pr_info_ratelimited("qdma_rl: re-assert 0x%x: 0x%08x -> 0x%08x\n", ofs, cur, val);
 	}
@@ -256,17 +297,65 @@ static int apply_rate(int mbps)
 	return 0;
 }
 
-static void wd_fn(struct work_struct *w)
+static void wd_lan_fn(struct work_struct *w)
 {
 	if (watchdog_ms <= 0)	/* disabled after this work was queued */
 		return;
 	rtnl_lock();
 	if (capped) {
 		watchdog_trips++;
-		pr_warn("qdma_rl: watchdog: no rate write for %d ms, restoring originals\n", watchdog_ms);
-		restore_all("watchdog");
+		pr_warn("qdma_rl: watchdog: no LAN rate write for %d ms, restoring LAN originals\n",
+			watchdog_ms);
+		restore_lan("watchdog");
 	}
 	rtnl_unlock();
+}
+
+static void wd_wan_fn(struct work_struct *w)
+{
+	if (watchdog_ms <= 0)
+		return;
+	rtnl_lock();
+	if (wan_capped) {
+		watchdog_trips++;
+		pr_warn("qdma_rl: watchdog: no WAN rate write for %d ms, restoring q1 original\n",
+			watchdog_ms);
+		restore_wan("watchdog");
+	}
+	rtnl_unlock();
+}
+
+/* RTNL held. Cap or lift queue 1 (WAN) on its own; the LAN queues are not touched.
+ * mbps == 0 restores the value q1 had when the module was loaded.
+ */
+static int apply_wan_rate(int mbps)
+{
+	u32 val, man, exp;
+
+	if (!wan)
+		return -EPERM;	/* opt-in: queue 1 is never capped by accident */
+	if (!saved)
+		return -ENODEV;
+	if (mbps == 0) {
+		if (wan_capped) {
+			__raw_writel(orig_wan_sch, base + sch_ofs(1));
+			last_wan_sch = orig_wan_sch;
+			wan_capped = false;
+			wan_rate_mbps = 0;
+			pr_info("qdma_rl: WAN q1 cap lifted\n");
+		}
+		return 0;
+	}
+	encode(mbps, &man, &exp);
+	val = orig_wan_sch & ~MAX_RATE_FIELDS;	/* keeps TX_SEL_V2, min rate, weight AS IS */
+	val |= MAX_RATE_EN | FIELD_PREP(MAX_RATE_MAN, man) | FIELD_PREP(MAX_RATE_EXP, exp);
+	assert_reg(sch_ofs(1), val, &last_wan_sch);	/* re-asserted on every write */
+	if (!wan_capped)
+		pr_info("qdma_rl: WAN q1 cap, %d Mbit/s (%llu kbit/s encoded)\n",
+			mbps, val_rate_kbps(val));
+	wan_capped = true;
+	writes++;
+	return 0;
 }
 
 static int parse_queues(const char *s, int *out, int *n)
@@ -302,9 +391,9 @@ static int queues_set(const char *s, const struct kernel_param *kp)
 		return err;
 	if (base) {
 		rtnl_lock();
-		if (capped) {
+		if (capped || wan_capped) {
 			rtnl_unlock();
-			return -EBUSY;	/* set rate_mbps=0 first */
+			return -EBUSY;	/* set rate_mbps=0 and wan_rate_mbps=0 first */
 		}
 	}
 	if (!strcmp(mode_str, "scheduler")) {
@@ -372,11 +461,58 @@ static int rate_set(const char *s, const struct kernel_param *kp)
 		return -ENODEV;	/* rates are only accepted at runtime */
 	rtnl_lock();
 	err = apply_rate(r);
-	if (!err)
+	if (!err) {
 		rate_mbps = r;
+		if (r && watchdog_ms > 0)
+			mod_delayed_work(system_wq, &wd_lan_work, msecs_to_jiffies(watchdog_ms));
+	}
 	rtnl_unlock();
-	if (!err && r && watchdog_ms > 0)
-		mod_delayed_work(system_wq, &wd_work, msecs_to_jiffies(watchdog_ms));
+	return err;
+}
+
+static int wan_set(const char *s, const struct kernel_param *kp)
+{
+	unsigned int v;
+	int err = kstrtouint(s, 0, &v);
+
+	if (err)
+		return err;
+	if (v > 1)
+		return -EINVAL;
+	if (base)
+		rtnl_lock();
+	if (base && !v && wan_capped) {	/* lift q1 before closing the door */
+		__raw_writel(orig_wan_sch, base + sch_ofs(1));
+		last_wan_sch = orig_wan_sch;
+		wan_capped = false;
+		wan_rate_mbps = 0;
+	}
+	wan = v;
+	if (base)
+		rtnl_unlock();
+	return 0;
+}
+
+static int wan_rate_set(const char *s, const struct kernel_param *kp)
+{
+	int r, err = kstrtoint(s, 0, &r);
+
+	if (err)
+		return err;
+	if (r < 0 || r > 10000)
+		return -EINVAL;
+	if (!wan)
+		return -EPERM;	/* set wan=1 first */
+	if (!base)
+		return -ENODEV;
+	rtnl_lock();
+	err = apply_wan_rate(r);
+	if (!err) {
+		wan_rate_mbps = r;
+		if (r && watchdog_ms > 0)
+			mod_delayed_work(system_wq, &wd_wan_work, msecs_to_jiffies(watchdog_ms));
+	}
+	rtnl_unlock();
 	return err;
 }
 
@@ -387,8 +523,8 @@ static int reg_get(char *buf, const struct kernel_param *kp)
 
 	if (!base)
 		return sysfs_emit(buf, "unmapped\n");
-	len += sysfs_emit_at(buf, len, "mode=%s capped=%d rate_mbps=%d writes=%lu corrections=%lu watchdog_ms=%d trips=%lu page=%u\n",
-			     mode_str, capped, rate_mbps, writes, corrections, watchdog_ms, watchdog_trips, rd(QDMA_PAGE));
+	len += sysfs_emit_at(buf, len, "mode=%s capped=%d rate_mbps=%d wan=%d wan_capped=%d wan_rate_mbps=%d writes=%lu corrections=%lu watchdog_ms=%d trips=%lu page=%u\n",
+			     mode_str, capped, rate_mbps, wan, wan_capped, wan_rate_mbps, writes, corrections, watchdog_ms, watchdog_trips, rd(QDMA_PAGE));
 	for (i = 0; i < nq; i++) {
 		v = rd(sch_ofs(qlist[i]));
 		len += sysfs_emit_at(buf, len,
@@ -396,6 +532,14 @@ static int reg_get(char *buf, const struct kernel_param *kp)
 			qlist[i], sch_ofs(qlist[i]), v, orig_sch[i], FIELD_GET(TX_SEL_V2, v),
 			FIELD_GET(MAX_RATE_EN, v), FIELD_GET(MAX_RATE_MAN, v), FIELD_GET(MAX_RATE_EXP, v),
 			FIELD_GET(MAX_RATE_WEIGHT, v), val_rate_kbps(v));
+	}
+	if (saved) {
+		v = rd(sch_ofs(1));
+		len += sysfs_emit_at(buf, len,
+			"q1 WAN off=0x%x val=0x%08x orig=0x%08x sel=%lu max_en=%lu man=%lu exp=%lu max_kbps=%llu\n",
+			sch_ofs(1), v, orig_wan_sch, FIELD_GET(TX_SEL_V2, v),
+			FIELD_GET(MAX_RATE_EN, v), FIELD_GET(MAX_RATE_MAN, v), FIELD_GET(MAX_RATE_EXP, v),
+			val_rate_kbps(v));
 	}
 	for (i = 0; i < QDMA_TX_SCH_WORDS; i++) {
 		int h;
@@ -437,6 +581,8 @@ static int allq_get(char *buf, const struct kernel_param *kp)
 static const struct kernel_param_ops queues_ops = { .set = queues_set, .get = queues_get };
 static const struct kernel_param_ops mode_ops = { .set = mode_set, .get = mode_get };
 static const struct kernel_param_ops rate_ops = { .set = rate_set, .get = param_get_int };
+static const struct kernel_param_ops wan_ops = { .set = wan_set, .get = param_get_int };
+static const struct kernel_param_ops wan_rate_ops = { .set = wan_rate_set, .get = param_get_int };
 static const struct kernel_param_ops reg_ops = { .get = reg_get };
 static const struct kernel_param_ops allq_ops = { .get = allq_get };
 
@@ -467,6 +613,10 @@ MODULE_PARM_DESC(weight, "WFQ weight for the listed queues, 0..15 (0 = keep the 
 MODULE_PARM_DESC(mode, "queue (per-queue max rate) | scheduler (LAN queues -> scheduler 1, scheduler 1 rate-limited)");
 module_param_cb(rate_mbps, &rate_ops, &rate_mbps, 0644);
 MODULE_PARM_DESC(rate_mbps, "max rate in Mbit/s for every listed queue, 0 = restore all saved registers");
+module_param_cb(wan, &wan_ops, &wan, 0644);
+MODULE_PARM_DESC(wan, "1 = allow capping queue 1 (WAN/GMAC1) via wan_rate_mbps (default 0: never touched)");
+module_param_cb(wan_rate_mbps, &wan_rate_ops, &wan_rate_mbps, 0644);
+MODULE_PARM_DESC(wan_rate_mbps, "max rate in Mbit/s for the WAN queue 1, independent of rate_mbps; 0 = lift q1 only (runtime only, like rate_mbps)");
 module_param(watchdog_ms, int, 0644);
 MODULE_PARM_DESC(watchdog_ms, "restore originals if no rate write for this long while capped (0 = off)");
 module_param_cb(reg, &reg_ops, NULL, 0444);
@@ -487,7 +637,8 @@ static int __init qdma_rl_init(void)
 	of_node_put(np);
 	if (!base)
 		return -ENOMEM;
-	INIT_DELAYED_WORK(&wd_work, wd_fn);
+	INIT_DELAYED_WORK(&wd_lan_work, wd_lan_fn);
+	INIT_DELAYED_WORK(&wd_wan_work, wd_wan_fn);
 	rtnl_lock();
 	save_all();
 	rtnl_unlock();
@@ -496,9 +647,10 @@ static int __init qdma_rl_init(void)
 
 static void __exit qdma_rl_exit(void)
 {
-	cancel_delayed_work_sync(&wd_work);
+	cancel_delayed_work_sync(&wd_lan_work);
+	cancel_delayed_work_sync(&wd_wan_work);
 	rtnl_lock();
-	if (capped)
+	if (capped || wan_capped)
 		restore_all("rmmod");
 	rtnl_unlock();
 	iounmap(base);
@@ -507,5 +659,5 @@ static void __exit qdma_rl_exit(void)
 module_init(qdma_rl_init);
 module_exit(qdma_rl_exit);
 MODULE_LICENSE("GPL");
-MODULE_VERSION("3");
+MODULE_VERSION("4");
 MODULE_DESCRIPTION("MT7986 QDMA per-queue max-rate knob with save/restore and watchdog");
