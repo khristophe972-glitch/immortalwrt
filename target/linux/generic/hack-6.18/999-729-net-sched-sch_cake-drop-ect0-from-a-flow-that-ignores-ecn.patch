@@ -1,0 +1,244 @@
+net/sched: sch_cake: drop ECT(0) from a flow that ignores CE marks
+
+COBALT marks ECN-capable packets instead of dropping them. Some senders
+answer the marks with CWR and keep their rate; their queue then sits far
+above target while the flow's count climbs into the thousands. A flow
+whose packets are ECT(0), whose count has reached ecn_fail_count and that
+is still over twice the target at COBALT_ECN_STRIKES signals in a row,
+has its ECT(0) packets dropped from then on, from the drop rate a count of
+ecn_fail_count gives, until its count decays to 0. A GSO packet is dropped
+whole. ecn_fail_count=0 keeps upstream's always-mark behaviour.
+
+From MilkFlint patch 760-01, commits "drop ECT(0) from a flow that ignores
+CE marks", "drop sooner from a flow that ignores CE marks", "a flow that
+ignores CE marks loses its GSO packets too" and "drop already-CE packets
+on ecn_ignored flows", plus the ECN/L4S groundwork of "an L4S ramp for
+ECT(1) packets" and "the L4S ramp and COBALT judge ECT(1) at one rate"
+(ecn_fail_count, COBALT_ECN_STRIKES, l4s_ramp, cake_l4s_start, cobalt_ecn,
+cobalt_ecn_reset). Depends on 999-728 for cobalt_set_count().
+
+Adapted to the fork's cobalt_should_drop (enum skb_drop_reason, not bool):
+the branches set reason = SKB_DROP_REASON_QDISC_CONGESTED instead of a
+local drop flag, and the call site passes all_bulk_flows.
+
+Observable: a BBR-like sender that answers CE marks without slowing down
+now gets drops (tc -s qdisc: its flow's ecn_mark stops rising, drops rise).
+No such sender on this line today: no witness expected here, the default
+(8) leaves every well-behaved ECN flow on marking, as upstream.
+
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -176,6 +176,8 @@
+  * @interval:	codel initial drop rate
+  * @target:     maximum persistent sojourn time & blue update rate
+  * @mtu_time:   serialisation delay of maximum-size packet
++ * @share_mtu_time: the same at the tin's rate as it is now: on cake_mq at
++ *		the sub-cake's share, where the others stay at the whole rate's
+  * @p_inc:      increment of blue drop probability (0.32 fxp)
+  * @p_dec:      decrement of blue drop probability (0.32 fxp)
+  */
+@@ -183,6 +185,7 @@
+ 	u64	interval;
+ 	u64	target;
+ 	u64	mtu_time;
++	u64	share_mtu_time;
+ 	u32	p_inc;
+ 	u32	p_dec;
+ };
+@@ -195,6 +198,8 @@
+  * @p_drop:		BLUE drop probability (0.32 fxp)
+  * @dropping:		set if in dropping state
+  * @ecn_marked:		set if marked
++ * @ecn_strikes:	signals in a row that found the flow's marks ignored
++ * @ecn_ignored:	set when the flow's ECT(0) packets are dropped, not marked
+  */
+ struct cobalt_vars {
+ 	u32	count;
+@@ -204,6 +209,8 @@
+ 	u32     p_drop;
+ 	bool	dropping;
+ 	bool    ecn_marked;
++	u8	ecn_strikes;
++	bool	ecn_ignored;
+ };
+ 
+ enum {
+@@ -538,6 +545,88 @@
+ 	memset(vars, 0, sizeof(*vars));
+ }
+ 
++/* COBALT marks ECN-capable packets instead of dropping them. Some senders
++ * (BBR-like ones) answer the marks with CWR yet keep their rate, and their
++ * queue then sits far above target while the flow's count climbs into the
++ * thousands; dropped instead, they slow down. A flow whose packets are
++ * ECT(0), whose count has reached ecn_fail_count and that is still over
++ * twice the target at COBALT_ECN_STRIKES signals in a row, has its ECT(0)
++ * packets dropped from then on, from the drop rate a count of
++ * ecn_fail_count gives, until its count decays to 0 and it is marked again.
++ * Signalled without a break, a flow reaches a count of n in about
++ * 2 * interval * sqrt(n): 8 takes about 0.6 s at the default rtt, plus the
++ * strikes, and a flow that slows down for its marks has had over a dozen by
++ * then and left the queue, ECN or not. A sender that ignores them grows its
++ * queue all that while, and again on each new connection: at a count of 256,
++ * for three seconds. ECT(1) (L4S) is dropped this way only under the L4S
++ * ramp below, and from a longer queue. A GSO packet is dropped whole,
++ * whatever its size, as one from a flow without ECN is: the fastest flows
++ * arrive in the largest GRO packets. 0: always mark, as upstream.
++ */
++#define CAKE_ECN_FAIL_COUNT	8
++static unsigned int ecn_fail_count __read_mostly = CAKE_ECN_FAIL_COUNT;
++module_param(ecn_fail_count, uint, 0644);
++MODULE_PARM_DESC(ecn_fail_count, "COBALT count at which a flow that ignores ECN marks is dropped instead (0: always mark)");
++
++#define COBALT_ECN_STRIKES	8
++
++/* L4S senders (ECT(1)) cut their rate a little for each CE mark, in proportion
++ * to the share of their packets marked. COBALT's marks come only after a whole
++ * interval over target, and then at 1/sqrt(count): far too few for such a
++ * sender, which holds a queue of several targets. CAKE gives each flow its own
++ * queue, so its ECT(1) packets can be marked by their own wait at once, with no
++ * effect on any other flow: never up to l4s_ramp percent of the target, always
++ * from twice that, by a linear ramp between them. It leaves COBALT's state alone.
++ *
++ * It starts at the target and not at the millisecond or so usual for L4S, as
++ * packets reach a router in bursts (a Wi-Fi client's aggregates, a sender's
++ * window) and the end of a burst waits some milliseconds however empty the
++ * queue was: a shallower ramp marks those, and the sender slows down with no
++ * queue to show for it.
++ *
++ * Part of a packet's wait isn't a queue its sender can do anything about: the
++ * ramp starts no lower than twice the time the packet itself takes at its
++ * flow's fair share of the rate (its size at the rate, times the bulk flows),
++ * and a flow's last packet isn't marked. Otherwise a slow link, a GSO batch or
++ * many flows would mark every packet, however little the flow sent.
++ *
++ * A sender that ignores even this is dropped by COBALT once its queue is
++ * twice the ramp's end for a full-size packet (see ecn_fail_count). 0: no ramp
++ * and no such drops: COBALT only marks ECT(1), as upstream.
++ */
++#define CAKE_L4S_RAMP	100
++static unsigned int l4s_ramp __read_mostly = CAKE_L4S_RAMP;
++module_param(l4s_ramp, uint, 0644);
++MODULE_PARM_DESC(l4s_ramp, "Where marking ECT(1) packets CE starts, in percent of CAKE's target (0: no L4S ramp)");
++
++/* where the ramp starts for a packet that takes @own at its flow's share */
++static u64 cake_l4s_start(u64 target, u32 ramp, u64 own)
++{
++	return max_t(u64, div_u64(target * ramp, 100), 2 * own);
++}
++
++static u8 cobalt_ecn(struct sk_buff *skb)
++{
++	switch (skb_protocol(skb, true)) {
++	case cpu_to_be16(ETH_P_IP):
++		if (skb_network_header(skb) + sizeof(struct iphdr) <= skb_tail_pointer(skb))
++			return ipv4_get_dsfield(ip_hdr(skb)) & INET_ECN_MASK;
++		break;
++	case cpu_to_be16(ETH_P_IPV6):
++		if (skb_network_header(skb) + sizeof(struct ipv6hdr) <= skb_tail_pointer(skb))
++			return ipv6_get_dsfield(ipv6_hdr(skb)) & INET_ECN_MASK;
++		break;
++	}
++	return INET_ECN_NOT_ECT;
++}
++
++/* the flow is marked again once its count has decayed to 0 */
++static void cobalt_ecn_reset(struct cobalt_vars *vars)
++{
++	vars->ecn_strikes = 0;
++	vars->ecn_ignored = false;
++}
++
+ /* CoDel control_law is t + interval/sqrt(count)
+  * We maintain in rec_inv_sqrt the reciprocal value of sqrt(count) to avoid
+  * both sqrt() and divide operation.
+@@ -676,6 +765,8 @@
+ 						 p->interval,
+ 						 vars->rec_inv_sqrt);
+ 	}
++	if (!vars->count)
++		cobalt_ecn_reset(vars);
+ 
+ 	return down;
+ }
+@@ -687,7 +778,8 @@
+ 					       struct cobalt_params *p,
+ 					       ktime_t now,
+ 					       struct sk_buff *skb,
+-					       u32 bulk_flows)
++					       u32 bulk_flows,
++					       u32 all_bulk_flows)
+ {
+ 	enum skb_drop_reason reason = SKB_NOT_DROPPED_YET;
+ 	bool next_due, over_target;
+@@ -732,9 +824,40 @@
+ 	}
+ 
+ 	if (next_due && vars->dropping) {
+-		/* Use ECN mark if possible, otherwise drop */
+-		if (!(vars->ecn_marked = INET_ECN_set_ce(skb)))
++		u32 fail = READ_ONCE(ecn_fail_count);
++		u32 ramp = READ_ONCE(l4s_ramp);
++		u8 ecn = fail ? cobalt_ecn(skb) : INET_ECN_NOT_ECT;
++		u64 ignored = 2 * p->target;
++		bool ect = ecn == INET_ECN_ECT_0;
++
++		/* at the rate the ramp works from (cake_l4s_mark()): on
++		 * cake_mq, the share's
++		 */
++		if (ecn == INET_ECN_ECT_1 && ramp) {
++			ect = true;
++			ignored = 4 * cake_l4s_start(p->target, ramp, p->share_mtu_time *
++						     max_t(u32, all_bulk_flows, 1));
++		}
++
++		if (ect && !vars->ecn_ignored) {
++			if (vars->count >= fail && sojourn > ignored) {
++				if (++vars->ecn_strikes >= COBALT_ECN_STRIKES) {
++					vars->ecn_ignored = true;
++					cobalt_set_count(vars, fail);
++				}
++			} else {
++				vars->ecn_strikes = 0;
++			}
++		}
++
++		if (vars->ecn_ignored && (ect || ecn == INET_ECN_CE)) {
++			/* the flow ignores marks: drop, as without ECN */
++			vars->ecn_marked = false;
+ 			reason = SKB_DROP_REASON_QDISC_CONGESTED;
++		} else if (!(vars->ecn_marked = INET_ECN_set_ce(skb))) {
++			/* Use ECN mark if possible, otherwise drop */
++			reason = SKB_DROP_REASON_QDISC_CONGESTED;
++		}
+ 
+ 		vars->count++;
+ 		if (!vars->count)
+@@ -761,6 +884,8 @@
+ 			schedule = ktime_sub(now, vars->drop_next);
+ 			next_due = vars->count && ktime_to_ns(schedule) >= 0;
+ 		}
++		if (!vars->count)
++			cobalt_ecn_reset(vars);
+ 	}
+ 
+ 	/* Simple BLUE implementation.  Lack of ECN is deliberate. */
+@@ -3222,7 +3347,8 @@
+ 		reason = cobalt_should_drop(&flow->cvars, &b->cparams, now, skb,
+ 					    (b->bulk_flow_count *
+ 					     !!(q->config->rate_flags &
+-						CAKE_FLAG_INGRESS)));
++						CAKE_FLAG_INGRESS)),
++					    b->bulk_flow_count);
+ 		/* Last packet in queue may be marked, shouldn't be dropped */
+ 		if (reason == SKB_NOT_DROPPED_YET || !flow->head)
+ 			break;
+@@ -3373,6 +3499,7 @@
+ 		   max(rtt_est_ns + b->cparams.target - target_ns,
+ 		       b->cparams.target * 2));
+ 	b->cparams.mtu_time = byte_target_ns;
++	b->cparams.share_mtu_time = byte_target_ns;
+ 	b->cparams.p_inc = 1 << 24; /* 1/256 */
+ 	b->cparams.p_dec = 1 << 20; /* 1/4096 */
+ }

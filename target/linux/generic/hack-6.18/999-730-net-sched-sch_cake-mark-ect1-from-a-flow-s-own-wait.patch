@@ -1,0 +1,116 @@
+net/sched: sch_cake: mark ECT(1) from a flow's own wait
+
+L4S senders cut their rate a little for each CE mark, in proportion to the
+share of their packets marked. COBALT's marks come only after a whole
+interval over target, and then at 1/sqrt(count): far too few for such a
+sender. CAKE gives each flow its own queue, so its ECT(1) packets can be
+marked by their own wait at once: a linear ramp from l4s_ramp percent of
+the target, always marked from twice that, starting no lower than twice
+the time the packet takes at its flow's fair share, and never on a flow's
+last packet. l4s_ramp=0 disables it.
+
+From MilkFlint patch 760-01, commits "an L4S ramp for ECT(1) packets",
+"the L4S ramp and COBALT judge ECT(1) at one rate" and "use signed sojourn
+in cake_l4s_mark() and skip already-marked packets". The per-tin share the
+ramp needs (share_mtu_time) is set from the tin's rate when the cake_mq
+share moves, and refreshed after the fork's tin_share/tin_cap recap calls
+cake_set_rate(mtu=0), so both judges use the same rate. Depends on 999-729
+for cobalt_ecn(), l4s_ramp and cake_l4s_start().
+
+Observable: cake_l4s_mark() runs after every dequeue once a packet's
+sojourn exceeds the ramp's start, so it is a small per-packet cost on a
+congested path, not an inert branch; behaviour changes only for ECT(1)
+packets. On the fork's ingress cake the mark is set before the wnd_clamp
+block, which then sees it (declared, not a regression). On cake_mq the
+bulk flow count is the sub-cake's, not a host's across instances (the mq
+host tables of 760-01 stay out): the threshold is reached sooner there.
+
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -2771,6 +2771,42 @@
+ 	return NET_XMIT_SUCCESS;
+ }
+ 
++/* The L4S ramp (l4s_ramp) for @skb, leaving its flow. @last: no packet of the
++ * flow is left behind it.
++ */
++static bool cake_l4s_mark(const struct cake_tin_data *b, struct sk_buff *skb,
++			  ktime_t now, bool last)
++{
++	u32 ramp = READ_ONCE(l4s_ramp);
++	u64 start, own, over;
++	s64 sojourn;
++	u32 shift;
++
++	if (!ramp || last)
++		return false;
++	sojourn = ktime_to_ns(ktime_sub(now, cobalt_get_enqueue_time(skb)));
++	start = div_u64(b->cparams.target * ramp, 100);
++	if (sojourn <= (s64)start || cobalt_ecn(skb) != INET_ECN_ECT_1)
++		return false;
++
++	own = (get_cobalt_cb(skb)->adjusted_len * b->tin_rate_ns) >> b->tin_rate_shft;
++	own *= max_t(u32, b->bulk_flow_count, 1);
++	start = cake_l4s_start(b->cparams.target, ramp, own);
++	if ((u64)sojourn <= start)
++		return false;
++	/* always marked at twice the start: from here, it's as long again. A
++	 * start past U32_MAX ns (4.3 s: a slow link, many flows) is scaled
++	 * down to the random number's range, and what's over it with it.
++	 */
++	over = (u64)sojourn - start;
++	if (over < start) {
++		shift = fls64(start >> 32);
++		if (reciprocal_scale(get_random_u32(), start >> shift) >= over >> shift)
++			return false;
++	}
++	return INET_ECN_set_ce(skb);
++}
++
+ static struct sk_buff *cake_dequeue_one(struct Qdisc *sch)
+ {
+ 	struct cake_sched_data *q = qdisc_priv(sch);
+@@ -3138,8 +3174,15 @@
+ 					/* rate 0 = tin non shappe : ne pas y tomber */
+ 					if (!thr)
+ 						continue;
+-					if (thr != b->tin_rate_bps)
++					if (thr != b->tin_rate_bps) {
+ 						cake_set_rate(b, thr, 0, 0, 0);
++						/* the L4S ramp judges at the tin's
++						 * new rate (cake_l4s_mark())
++						 */
++						b->cparams.share_mtu_time =
++							((u64)psched_mtu(qdisc_dev(sch)) *
++							 b->tin_rate_ns) >> b->tin_rate_shft;
++					}
+ 				}
+ 				cake_mq_set_shaper_rate(q, new_rate);
+ 
+@@ -3375,6 +3418,8 @@
+ 			goto retry;
+ 	}
+ 
++	if (!flow->cvars.ecn_marked && cake_l4s_mark(b, skb, now, !flow->head))
++		flow->cvars.ecn_marked = true;
+ 	WRITE_ONCE(b->tin_ecn_mark, b->tin_ecn_mark + !!flow->cvars.ecn_marked);
+ #if IS_ENABLED(CONFIG_NF_CONNTRACK)
+ 	if (READ_ONCE(wnd_clamp) &&
+@@ -3743,6 +3788,16 @@
+ 		break;
+ 	}
+ 
++	if (rate_adjust) {
++		for (c = 0; c < qd->tin_cnt; c++) {
++			struct cake_tin_data *b = &qd->tins[c];
++
++			/* the share's: cake_set_rate() leaves cparams at the whole rate */
++			b->cparams.share_mtu_time = ((u64)psched_mtu(qdisc_dev(sch)) *
++						     b->tin_rate_ns) >> b->tin_rate_shft;
++		}
++	}
++
+ 	if (!rate_adjust) {
+ 		/* the set of tins may change: rebuild the overflow heap */
+ 		qd->overflow_timeout = 0;

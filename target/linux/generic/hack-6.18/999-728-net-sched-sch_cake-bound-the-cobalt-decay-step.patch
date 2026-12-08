@@ -1,0 +1,126 @@
+net/sched: sch_cake: bound the COBALT decay step
+
+COBALT's count steps down once for each interval / sqrt(count) a flow was
+away. A flow that comes back after a long pause with a large count took as
+many steps in one dequeue as it had counts to lose, however many that is.
+
+Jump the count instead to where the steps would take it in the elapsed
+time, by the time they take (cobalt_decay_time()), two steps short and a
+quarter of a step to spare so as never to go further; the steps go on from
+there: at most about 66 of them. The lowest count that fits is found by
+halving from 64, so at most 32 halvings however large the count.
+
+From MilkFlint (OddBlueDog/openwrt, milkflint-25.12) patch 760-01, commits
+"COBALT's count decays in a bounded number of steps", "COBALT's count jump
+finds its target by halving" and "prevent u32 wraparound of to in
+cobalt_decay_jump"; reduced to the two helpers and the jump itself, the
+rest of 760-01 stays out.
+
+Ported by replaying the fork's cake_mq series (backports 700/701, hack 710,
+999-711..727) over 6.18.56 and taking the subset: the fork's skb_drop_reason
+flavoured cobalt_should_drop only changes the branch the hunk lands in.
+
+Observable: the jump starts at a count of 65 (about 1.6 s of over-target
+marking, not a pathological corner), so a flow back from a pause no longer
+walks the count down step by step in one dequeue: bounded CPU, and the
+count it lands on is a couple higher than the stepping would give.
+
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -550,6 +550,81 @@
+ 						rec_inv_sqrt));
+ }
+ 
++/* count and its 1/sqrt, set outright rather than stepped to */
++static void cobalt_set_count(struct cobalt_vars *vars, u32 count)
++{
++	vars->count = count;
++	if (count < REC_INV_SQRT_CACHE) {
++		vars->rec_inv_sqrt = inv_sqrt_cache[count];
++		return;
++	}
++	vars->rec_inv_sqrt = div64_u64(1ULL << 32, int_sqrt(count) + 1);
++	cobalt_newton_step(vars);
++	cobalt_newton_step(vars);
++}
++
++/* The time COBALT's count takes to step down from @from to @to (0 < @to <
++ * @from) as cobalt_should_drop() steps it, interval / sqrt(c) for each c
++ * from @from - 1 down to @to: 2 * interval * (sqrt(from) - sqrt(to)), plus
++ * half a step at @to's end and less half a step at @from's. The Newton
++ * step's rounding makes a step at c longer by about c / 2^34 of itself,
++ * reciprocal_scale()'s rounding about half a nanosecond shorter. @r_from
++ * and @r_to are the square roots * 65536.
++ */
++static u64 cobalt_decay_time(u64 interval, u32 from, u32 to, u64 r_from, u64 r_to)
++{
++	u64 t = mul_u64_u64_div_u64(interval, 2 * (r_from - r_to), 1 << 16);
++
++	t += div64_u64(interval << 15, r_to) - div64_u64(interval << 15, r_from);
++	t += mul_u64_u64_div_u64(interval, (u64)from * r_from - (u64)to * r_to,
++				 3ULL << 49);
++	return t - min_t(u64, t, (from - to) / 2);
++}
++
++/* COBALT's count steps down once for each interval / sqrt(count) a flow
++ * was away (cobalt_should_drop()): one back after a long pause with a large
++ * count would take as many steps in one dequeue as it has counts to lose,
++ * however many that is. Past a few dozen, the count jumps instead to where
++ * the steps would take it in @elapsed (now - drop_next), by the time they
++ * take (cobalt_decay_time()), two steps short and with a quarter of a step
++ * to spare so as never to go further, and the steps go on from there: at
++ * most about 66 of them. A pause longer than the whole decay jumps to 66.
++ *
++ * Where the steps get to is found by halving: the lowest count from 64 up
++ * whose steps down from @count fit in @elapsed. However large the count, it
++ * takes at most 32 halvings, and the count it finds always fits. Worked out
++ * with Newton's method from 2 * interval * (sqrt(count) - sqrt(to)), as it
++ * was, it stopped short of its target from a count of about 15 million on,
++ * past which the steps' rounding takes longer than that leaves out: it
++ * either went on short of it, millions of steps on, or never jumped and left
++ * them all. @interval as cobalt_control() takes it.
++ */
++static void cobalt_decay_jump(struct cobalt_vars *vars, u32 interval, u64 elapsed)
++{
++	u64 count = vars->count, lo = 64, hi = count, mid, to, r_from, r_to;
++
++	if (!interval || count <= 66)
++		return;
++	r_from = int_sqrt64(count << 32);
++	/* the lowest in [64, count) that fits; @count if none does */
++	while (lo < hi) {
++		mid = lo + (hi - lo) / 2;
++		if (cobalt_decay_time(interval, count, mid, r_from,
++				      int_sqrt64(mid << 32)) <= elapsed)
++			hi = mid;
++		else
++			lo = mid + 1;
++	}
++	to = lo + 2;
++	if (to >= count)
++		return;
++	r_to = int_sqrt64(to << 32);
++	vars->drop_next = ktime_add_ns(vars->drop_next,
++				       cobalt_decay_time(interval, count, to, r_from, r_to) +
++				       div64_u64((u64)interval << 14, r_to));
++	cobalt_set_count(vars, to);
++}
++
+ /* Call this when a packet had to be dropped due to queue overflow.  Returns
+  * true if the BLUE state was quiescent before but active after this call.
+  */
+@@ -670,6 +745,13 @@
+ 						 vars->rec_inv_sqrt);
+ 		schedule = ktime_sub(now, vars->drop_next);
+ 	} else {
++		if (next_due && vars->count > 64 &&
++		    ktime_to_ns(schedule) > 32ULL * reciprocal_scale(p->interval,
++								     vars->rec_inv_sqrt)) {
++			cobalt_decay_jump(vars, p->interval, ktime_to_ns(schedule));
++			schedule = ktime_sub(now, vars->drop_next);
++			next_due = vars->count && ktime_to_ns(schedule) >= 0;
++		}
+ 		while (next_due) {
+ 			vars->count--;
+ 			cobalt_invsqrt(vars);

@@ -1,0 +1,177 @@
+net/sched: sch_cake: hash the hosts only when a queue is allocated
+
+With per-flow queues the queue is found by the flow hash alone. The two
+extra SipHash runs that give the host hashes are only needed when a queue
+is allocated to the flow, or when the mode builds the flow hash from them
+(host-only modes); otherwise they waited for nothing on every packet.
+
+Split the host-hash block into cake_keys_host_hashes() and recompute the
+host hashes from the packet in cake_host_hashes() when a queue is
+allocated. Nat mode keeps its conntrack lookup where the flow hash needs
+it; the deferred computation repeats it only on allocation, as upstream
+does for the dissection.
+
+From MilkFlint patch 760-01, commit "hash the hosts only when a flow queue
+is allocated", reduced: the cake_mq host-count mirror of the same patch's
+host tables is not carried.
+
+Observable: same hashes and flow assignment; the deferral is active by
+default, since the qdisc's default flow mode is CAKE_FLOW_TRIPLE (flows
+and hosts): every packet saves the two host SipHash runs except the one
+that allocates a queue, which dissects the packet again (and redoes the
+NAT conntrack lookup) once. Not inert: fewer siphash runs per packet.
+
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -1301,6 +1301,61 @@
+ 		get_random_u16()) >> 16;
+ }
+ 
++/* The host hashes of the addresses in @keys: flow_hash_from_keys() sorts
++ * the addresses by value, so this preserves their order to treat src and dst
++ * host addresses as independently selectable.
++ */
++static void cake_keys_host_hashes(const struct flow_keys *keys,
++				  u32 *srchost_hash, u32 *dsthost_hash)
++{
++	struct flow_keys host_keys = *keys;
++
++	host_keys.ports.ports     = 0;
++	host_keys.basic.ip_proto  = 0;
++	host_keys.keyid.keyid     = 0;
++	host_keys.tags.flow_label = 0;
++
++	switch (host_keys.control.addr_type) {
++	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
++		host_keys.addrs.v4addrs.src = 0;
++		*dsthost_hash = flow_hash_from_keys(&host_keys);
++		host_keys.addrs.v4addrs.src = keys->addrs.v4addrs.src;
++		host_keys.addrs.v4addrs.dst = 0;
++		*srchost_hash = flow_hash_from_keys(&host_keys);
++		break;
++
++	case FLOW_DISSECTOR_KEY_IPV6_ADDRS:
++		memset(&host_keys.addrs.v6addrs.src, 0,
++		       sizeof(host_keys.addrs.v6addrs.src));
++		*dsthost_hash = flow_hash_from_keys(&host_keys);
++		host_keys.addrs.v6addrs.src = keys->addrs.v6addrs.src;
++		memset(&host_keys.addrs.v6addrs.dst, 0,
++		       sizeof(host_keys.addrs.v6addrs.dst));
++		*srchost_hash = flow_hash_from_keys(&host_keys);
++		break;
++
++	default:
++		*dsthost_hash = 0;
++		*srchost_hash = 0;
++	}
++}
++
++/* The host hashes from the packet itself, for a flow queue being allocated:
++ * the same keys cake_hash() would have dissected (and looked up in conntrack).
++ */
++static void cake_host_hashes(const struct sk_buff *skb, int flow_mode,
++			     u32 *srchost_hash, u32 *dsthost_hash)
++{
++	struct flow_keys keys;
++
++	skb_flow_dissect_flow_keys(skb, &keys,
++				   FLOW_DISSECTOR_F_STOP_AT_FLOW_LABEL);
++	if (flow_mode & CAKE_FLOW_NAT_FLAG)
++		cake_update_flowkeys(&keys, skb);
++
++	cake_keys_host_hashes(&keys, srchost_hash, dsthost_hash);
++}
++
+ static u32 cake_hash(struct cake_tin_data *q, const struct sk_buff *skb,
+ 		     int flow_mode, u16 flow_override, u16 host_override)
+ {
+@@ -1309,8 +1364,15 @@
+ 	bool nat_enabled = !!(flow_mode & CAKE_FLOW_NAT_FLAG);
+ 	u32 flow_hash = 0, srchost_hash = 0, dsthost_hash = 0;
+ 	u16 reduced_hash, srchost_idx, dsthost_idx;
+-	struct flow_keys keys, host_keys;
++	struct flow_keys keys;
+ 	bool use_skbhash = skb->l4_hash;
++	/* With per-flow queues the queue is found by the flow hash alone: the
++	 * host hashes (two more SipHash runs) are only needed when a queue is
++	 * allocated to a flow, so they wait until then. Host-only modes build
++	 * the flow hash from them, so need them now.
++	 */
++	bool hosts_now = hash_hosts && !(flow_mode & CAKE_FLOW_FLOWS);
++	bool hosts_later = hash_hosts && (flow_mode & CAKE_FLOW_FLOWS);
+ 
+ 	if (unlikely(flow_mode == CAKE_FLOW_NONE))
+ 		return 0;
+@@ -1319,7 +1381,7 @@
+ 	 * disabled, we can skip packet dissection entirely. If nat mode is
+ 	 * enabled there's another check below after doing the conntrack lookup.
+ 	 */
+-	if ((!hash_flows || (use_skbhash && !nat_enabled)) && !hash_hosts)
++	if ((!hash_flows || (use_skbhash && !nat_enabled)) && !hosts_now)
+ 		goto skip_hash;
+ 
+ 	skb_flow_dissect_flow_keys(skb, &keys,
+@@ -1332,45 +1394,15 @@
+ 	/* If we can still use the SKB hash and don't need the host hash, we can
+ 	 * skip the rest of the hashing procedure
+ 	 */
+-	if (use_skbhash && !hash_hosts)
++	if (use_skbhash && !hosts_now)
+ 		goto skip_hash;
+ 
+-	/* flow_hash_from_keys() sorts the addresses by value, so we have
+-	 * to preserve their order in a separate data structure to treat
+-	 * src and dst host addresses as independently selectable.
+-	 */
+-	host_keys = keys;
+-	host_keys.ports.ports     = 0;
+-	host_keys.basic.ip_proto  = 0;
+-	host_keys.keyid.keyid     = 0;
+-	host_keys.tags.flow_label = 0;
++	if (hosts_now)
++		cake_keys_host_hashes(&keys, &srchost_hash, &dsthost_hash);
+ 
+-	switch (host_keys.control.addr_type) {
+-	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
+-		host_keys.addrs.v4addrs.src = 0;
+-		dsthost_hash = flow_hash_from_keys(&host_keys);
+-		host_keys.addrs.v4addrs.src = keys.addrs.v4addrs.src;
+-		host_keys.addrs.v4addrs.dst = 0;
+-		srchost_hash = flow_hash_from_keys(&host_keys);
+-		break;
+-
+-	case FLOW_DISSECTOR_KEY_IPV6_ADDRS:
+-		memset(&host_keys.addrs.v6addrs.src, 0,
+-		       sizeof(host_keys.addrs.v6addrs.src));
+-		dsthost_hash = flow_hash_from_keys(&host_keys);
+-		host_keys.addrs.v6addrs.src = keys.addrs.v6addrs.src;
+-		memset(&host_keys.addrs.v6addrs.dst, 0,
+-		       sizeof(host_keys.addrs.v6addrs.dst));
+-		srchost_hash = flow_hash_from_keys(&host_keys);
+-		break;
+-
+-	default:
+-		dsthost_hash = 0;
+-		srchost_hash = 0;
+-	}
+-
+-	/* This *must* be after the above switch, since as a
+-	 * side-effect it sorts the src and dst addresses.
++	/* This *must* be after cake_keys_host_hashes(), since as a
++	 * side-effect it sorts the src and dst addresses. Only per-flow
++	 * modes hash flows, so hosts_now is false here.
+ 	 */
+ 	if (hash_flows && !use_skbhash)
+ 		flow_hash = flow_hash_from_keys(&keys);
+@@ -1455,6 +1487,10 @@
+ 		reduced_hash = outer_hash + k;
+ 		q->tags[reduced_hash] = flow_hash;
+ 
++		if (hosts_later && (allocate_src || allocate_dst))
++			cake_host_hashes(skb, flow_mode, &srchost_hash,
++					 &dsthost_hash);
++
+ 		if (allocate_src) {
+ 			srchost_idx = srchost_hash % CAKE_QUEUES;
+ 			inner_hash = srchost_idx % CAKE_SET_WAYS;
