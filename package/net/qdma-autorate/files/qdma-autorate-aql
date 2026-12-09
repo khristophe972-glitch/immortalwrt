@@ -14,8 +14,13 @@
 # stays below half of it, never below the floors, never above the ceiling read
 # at startup (the values rc.local set, so a reboot always restores them).
 #
-# usage: qdma-autorate-aql <phy> <target_us> <tick_s>
+# usage: qdma-autorate-aql <phy> <target_us> <tick_s> <ac_scale> <ac_limits>
 #        qdma-autorate-aql --restore <phy>
+#
+# <ac_limits> is an explicit per-AC vector, "low/high" per class in the kernel's
+# order VO,VI,BE,BK (e.g. 1500/3000,2500/5000,3000/6000,1500/3500). It replaces
+# the base x scale computation: the loop then holds these exact values and does
+# no adaptation. An invalid vector is logged and ignored (base x scale stays).
 
 MODE=$1
 case "$MODE" in
@@ -32,6 +37,8 @@ case "$MODE" in
 	# class can be kept short (less queued ahead of it, lower latency) while
 	# another keeps room for bursts. 100 for every class changes nothing.
 	SCALE=${4:-100,100,100,100}
+	# Explicit per-AC limits (see header). Empty = base x scale as before.
+	ACLIMITS=${5:-}
 	;;
 esac
 
@@ -44,6 +51,37 @@ LO_MIN=400
 HI_MIN=1500
 
 log() { logger -t qdma-autorate -p "daemon.$1" "$2"; }
+
+# Explicit per-AC vector: four "low/high" pairs, comma-separated, in the AC
+# order VO,VI,BE,BK. Prints the normalized "lo/hi lo/hi lo/hi lo/hi " line the
+# node comparison uses (same shape as node_limits), or returns 1 on bad input.
+parse_ac_limits() {
+	local pair lo hi out=""
+
+	[ -n "$ACLIMITS" ] || return 1
+	[ "$(printf "%s\n" "$ACLIMITS" | awk -F, '{ print NF }')" = 4 ] || return 1
+	for pair in $(printf "%s\n" "$ACLIMITS" | tr ',' ' '); do
+		lo=${pair%/*}
+		hi=${pair#*/}
+		case "$lo$hi" in
+		'' | *[!0-9]*) return 1 ;;
+		esac
+		[ "$hi" -ge "$lo" ] || return 1
+		out="$out$lo/$hi "
+	done
+	printf "%s" "$out"
+}
+
+# Static mode writer: one line per write (the node rejects several at once and
+# returns EINVAL after storing the value, so the rc is meaningless).
+set_limits_static() {
+	local ac=0 pair
+
+	for pair in $EXPECTED_STATIC; do
+		printf "%s %s %s\n" "$ac" "${pair%/*}" "${pair#*/}" > "$LIM" 2>/dev/null
+		ac=$((ac + 1))
+	done
+}
 
 scale_for() {
 	local s
@@ -141,6 +179,23 @@ LO=$CEIL_LO
 HI=$CEIL_HI
 
 trap 'restore "signal"; exit 0' INT TERM
+
+EXPECTED_STATIC=""
+if [ -n "$ACLIMITS" ]; then
+	EXPECTED_STATIC=$(parse_ac_limits) || EXPECTED_STATIC=""
+	if [ -n "$EXPECTED_STATIC" ]; then
+		log notice "wifi mode: phy=$PHY static limits $EXPECTED_STATIC"
+		while :; do
+			if [ "$(node_limits)" != "$EXPECTED_STATIC" ]; then
+				set_limits_static
+				log info "limits re-posed to $EXPECTED_STATIC"
+			fi
+			sleep "$TICK"
+		done
+	fi
+	log err "wifi_ac_limits invalide: '$ACLIMITS' (4 paires low/high attendues), base x scale applique"
+fi
+
 log notice "wifi mode: phy=$PHY target=${TGT}us tick=${TICK}s ceiling=$CEIL_LO/$CEIL_HI"
 
 while :; do
