@@ -36,8 +36,8 @@ either marking both directions or using the conntrack mark mask.
 +		if (dscp0) {
 +			for (let fam in fams) {
 +				if (bulk) {
-+					push(rules, `${fam} dscp cs0 meta l4proto { tcp, udp } ct original bytes gt ${minb} ct original avgpkt gt ${mina}${mark} flow add @ft`);
-+					push(rules, `${fam} dscp cs0 meta l4proto { tcp, udp } ct reply bytes gt ${minb} ct reply avgpkt gt ${mina}${mark} flow add @ft`);
++					push(rules, `${fam} dscp cs0 meta l4proto { tcp, udp } ct direction original ct original bytes gt ${minb} ct original avgpkt gt ${mina}${mark} flow add @ft`);
++					push(rules, `${fam} dscp cs0 meta l4proto { tcp, udp } ct direction reply ct reply bytes gt ${minb} ct reply avgpkt gt ${mina}${mark} flow add @ft`);
 +				}
 +				else
 +					push(rules, `${fam} dscp cs0 meta l4proto { tcp, udp }${mark} flow add @ft`);
