@@ -1,11 +1,12 @@
 --- a/drivers/regulator/fixed.c
 +++ b/drivers/regulator/fixed.c
-@@ -29,6 +29,8 @@
+@@ -28,8 +28,9 @@
+ #include <linux/of.h>
  #include <linux/regulator/of_regulator.h>
  #include <linux/regulator/machine.h>
  #include <linux/clk.h>
-+#include <linux/gpio/consumer.h>
 +#include <linux/sysfs.h>
+ #include <linux/string.h>
  
  /* Default time in millisecond to wait for emergency shutdown */
  #define FV_DEF_EMERG_SHUTDWN_TMO	10

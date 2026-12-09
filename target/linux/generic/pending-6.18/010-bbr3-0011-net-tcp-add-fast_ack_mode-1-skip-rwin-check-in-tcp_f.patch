@@ -33,14 +33,14 @@ Signed-off-by: Alexandre Frade <kernel@xanmod.org>
  		accecn_opt_demand:2,/* Demand AccECN option for n next ACKs */
 --- a/net/ipv4/tcp.c
 +++ b/net/ipv4/tcp.c
-@@ -3466,6 +3466,7 @@
+@@ -3477,6 +3477,7 @@
  	tp->rx_opt.dsack = 0;
  	tp->rx_opt.num_sacks = 0;
  	tp->rcv_ooopack = 0;
 +	tp->fast_ack_mode = 0;
+ 	tp->rcv_collapse_credit = 0;
  
  
- 	/* Clean up fastopen related fields */
 --- a/net/ipv4/tcp_cong.c
 +++ b/net/ipv4/tcp_cong.c
 @@ -238,6 +238,7 @@

@@ -111,15 +111,18 @@ Link: https://github.com/openwrt/openwrt/pull/24038#issuecomment-5790185621
  	mtu = flow->tuplehash[dir].tuple.mtu + ctx->offset;
  	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
  		return 0;
-@@ -411,10 +433,16 @@
+@@ -410,12 +410,19 @@
+ 
  	nf_flow_encap_pop(skb, tuplehash);
  	thoff -= ctx->offset;
- 
++
 +	if (ctx->bridge) {
 +		nf_flow_bridge_encap_push(skb, flow, dir);
 +		goto clear_tstamp;
 +	}
 +
+ 	skb_set_transport_header(skb, thoff);
+ 
  	iph = ip_hdr(skb);
  	nf_flow_nat_ip(flow, skb, thoff, dir, iph);
  
@@ -160,9 +163,9 @@ Link: https://github.com/openwrt/openwrt/pull/24038#issuecomment-5790185621
  	mtu = flow->tuplehash[dir].tuple.mtu + ctx->offset;
  	if (unlikely(nf_flow_exceeds_mtu(skb, mtu)))
  		return 0;
-@@ -699,10 +736,16 @@
- 
+@@ -701,10 +708,16 @@
  	nf_flow_encap_pop(skb, tuplehash);
+ 	skb_set_transport_header(skb, sizeof(*ip6h));
  
 +	if (ctx->bridge) {
 +		nf_flow_bridge_encap_push(skb, flow, dir);
