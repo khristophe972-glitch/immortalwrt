@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Tue, 8 Dec 2026 11:21:38 +0100
+Subject: [PATCH] wifi: mt76: set up the RX PN state of a pairwise key under
+ rx_lock
+
+mt76_wcid_key_setup() writes the RX PN counters of a new pairwise key
+without dev->rx_lock. mt76_rx_complete() checks and advances the same
+counters under that lock, on another CPU. A frame checked during the
+setup can thus see a counter that is half old and half new.
+
+Write the RX PN counters of the key under dev->rx_lock. Every caller
+runs in the .set_key path, which can sleep and holds no spinlock.
+
+Fixes: 30ce7f4456ae ("mt76: validate rx CCMP PN")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+[adapted to the fork's PN check, which checks a TID with an RX BA session
+under the session's lock alone on its reorder path: the counter of such a
+TID is also written under that lock, taken inside rx_lock as
+mt76_rx_check_pn() does; the copy goes through mt76_wcid_key_pn_set(), a
+KUnit seam]
+(cherry picked from commit cdb5300c26e023a5eed20bc0c83cf7e9348440f9)
+---
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mac80211.c /home/khris972/dl-kernel/mt76-lot-20261210/next/mac80211.c
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -2,6 +2,7 @@
+ /*
+  * Copyright (C) 2016 Felix Fietkau <nbd@nbd.name>
+  */
++#include <kunit/static_stub.h>
+ #include <linux/sched.h>
+ #include <linux/of.h>
+ #include "mt76.h"
+@@ -1336,6 +1337,13 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_get_survey);
+ 
++/* a key's PN counter, set where the rx path checks it: the tests' seam */
++static void mt76_wcid_key_pn_set(u8 *rx_pn, const u8 *pn)
++{
++	KUNIT_STATIC_STUB_REDIRECT(mt76_wcid_key_pn_set, rx_pn, pn);
++	memcpy(rx_pn, pn, IEEE80211_CCMP_PN_LEN);
++}
++
+ void mt76_wcid_key_setup(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			 struct ieee80211_key_conf *key)
+ {
+@@ -1353,16 +1361,34 @@
+ 	else
+ 		pn = seq.ccmp.pn;
+ 
++	/*
++	 * The counters are checked under rx_lock (mt76_rx_complete()), and a
++	 * TID's with a BA session also under the session's lock alone (its
++	 * reorder path and timeout work): both are held for each write, in
++	 * mt76_rx_check_pn()'s order.
++	 */
++	spin_lock_bh(&dev->rx_lock);
++	rcu_read_lock();
++
+ 	/* data frame */
+ 	for (i = 0; i < IEEE80211_NUM_TIDS; i++) {
++		struct mt76_wcid *aggr_wcid = wcid->def_wcid ?: wcid;
++		struct mt76_rx_tid *tid = rcu_dereference(aggr_wcid->aggr[i]);
++
+ 		ieee80211_get_key_rx_seq(key, i, &seq);
+-		memcpy(wcid->rx_key_pn[i], pn, sizeof(wcid->rx_key_pn[i]));
++		if (tid)
++			spin_lock(&tid->lock);
++		mt76_wcid_key_pn_set(wcid->rx_key_pn[i], pn);
++		if (tid)
++			spin_unlock(&tid->lock);
+ 	}
+ 
+ 	/* robust management frame */
+ 	ieee80211_get_key_rx_seq(key, -1, &seq);
+-	memcpy(wcid->rx_key_pn[i], pn, sizeof(wcid->rx_key_pn[i]));
++	mt76_wcid_key_pn_set(wcid->rx_key_pn[i], pn);
+ 
++	rcu_read_unlock();
++	spin_unlock_bh(&dev->rx_lock);
+ }
+ EXPORT_SYMBOL(mt76_wcid_key_setup);
+ 

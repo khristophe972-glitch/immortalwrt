@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 13:38:06 +0000
+Subject: [PATCH] wifi: mt76: dma: a buffer dropped from a frame takes the
+ whole frame along
+
+A frame over several rx buffers is assembled buffer by buffer. A buffer
+flagged for dropping, or with a length its buffer can't hold, was put
+back on its own while the frame went on without it.
+
+Drop the whole frame instead: what was assembled of it, and the rest of
+its buffers up to its last, so that none of it is delivered apart from
+the rest or with the next frame. Found by the rx ring property fuzzer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/dma.c /home/khris972/dl-kernel/mt76-lot-20261210/next/dma.c
+--- a/dma.c
++++ b/dma.c
+@@ -1026,6 +1026,7 @@
+ 		dev_kfree_skb(q->rx_head);
+ 		q->rx_head = NULL;
+ 	}
++	q->rx_drop_rest = false;
+ 
+ 	spin_unlock_bh(&q->lock);
+ 
+@@ -1151,8 +1152,14 @@
+ 			continue;
+ 		}
+ 
+-		if (drop)
++		/* the rest of a frame already dropped, up to its last buffer */
++		if (q->rx_drop_rest) {
++			q->rx_drop_rest = more;
+ 			goto free_frag;
++		}
++
++		if (drop)
++			goto free_frame;
+ 
+ 		/* an empty frame: the buffer holds nothing for the driver */
+ 		if (!len && !more && !q->rx_head)
+@@ -1163,11 +1170,8 @@
+ 		else
+ 			data_len = SKB_WITH_OVERHEAD(q->buf_size);
+ 
+-		if (data_len < len + q->buf_offset) {
+-			dev_kfree_skb(q->rx_head);
+-			q->rx_head = NULL;
+-			goto free_frag;
+-		}
++		if (data_len < len + q->buf_offset)
++			goto free_frame;
+ 
+ 		if (q->rx_head) {
+ 			mt76_add_fragment(dev, q, data, len, more, info,
+@@ -1206,6 +1210,14 @@
+ 		dev->drv->rx_skb(dev, q - dev->q_rx, skb, &info);
+ 		continue;
+ 
++free_frame:
++		/* A buffer the frame can't be delivered with takes the whole
++		 * frame along: its buffers so far, and the rest up to its last,
++		 * none of which may be taken for the start of a frame.
++		 */
++		dev_kfree_skb(q->rx_head);
++		q->rx_head = NULL;
++		q->rx_drop_rest = more;
+ free_frag:
+ 		mt76_put_page_pool_buf(data, allow_direct);
+ 	}
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mt76.h /home/khris972/dl-kernel/mt76-lot-20261210/next/mt76.h
+--- a/mt76.h
++++ b/mt76.h
+@@ -266,6 +266,7 @@
+ 	int buf_size;
+ 	bool stopped;
+ 	bool blocked;
++	bool rx_drop_rest;	/* the rest of a dropped frame is still coming */
+ 
+ 	u8 buf_offset;
+ 	u16 flags;

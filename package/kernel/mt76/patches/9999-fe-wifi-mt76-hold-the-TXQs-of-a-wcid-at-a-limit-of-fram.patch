@@ -1,0 +1,223 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sun, 22 Nov 2026 18:30:21 +0100
+Subject: [PATCH] wifi: mt76: hold the TXQs of a wcid at a limit of frames in
+ flight
+
+The WA firmware of some devices drops the frames of a station in TWT
+operation above a limit of frames in flight. mt76 has no count of the
+frames in flight of a wcid that a driver could hold at such a limit.
+
+Let a driver count the frames in flight of a station on its primary
+wcid, and hold the TXQs of the station while the count is at a limit
+that the driver sets. A completion below the limit, and a raised or
+removed limit, schedule the TXQs again.
+
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+[adapted to the fork's tx.c: the fork's own PS re-arm and non-AQL
+re-scheduling stay as they are; mt76_wcid_init() clears the count and
+the limit for a station re-added after a full reset; the flag is BIT(9)
+here]
+(cherry picked from commit 60de65304389203eaf68fa300b6666296a62fc1f)
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mac80211.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mac80211.c
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -2179,6 +2179,8 @@
+ 	 * stays associated.
+ 	 */
+ 	atomic_set(&wcid->non_aql_packets, 0);
++	atomic_set(&wcid->tx_inflight, 0);
++	wcid->tx_inflight_limit = 0;
+ 	/* it has just been heard from: it is being added */
+ 	wcid->heard = mt76_tx_silent_now();
+ 	clear_bit(MT_WCID_FLAG_SILENT, &wcid->flags);
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt76.h /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt76.h
+--- a/mt76.h
++++ b/mt76.h
+@@ -427,6 +427,7 @@
+ 	struct mt76_rx_tid __rcu *aggr[IEEE80211_NUM_TIDS];
+ 
+ 	atomic_t non_aql_packets;
++	atomic_t tx_inflight;
+ 	unsigned long flags;
+ 
+ 	struct ewma_signal rssi;
+@@ -451,6 +452,7 @@
+ 	u8 rx_key_pn[IEEE80211_NUM_TIDS + 1][6];
+ 	struct mt76_rx_mgmt_pn rx_mgmt_pn;
+ 	u16 cipher;
++	u16 tx_inflight_limit;
+ 
+ 	u32 tx_info;
+ 	bool sw_iv;
+@@ -623,6 +625,7 @@
+ #define MT_DRV_IGNORE_TXS_FAILED	BIT(6)
+ #define MT_DRV_HW_PS_BUFFERING		BIT(7)
+ #define MT_DRV_RX_MGMT_PN_GAPS		BIT(8)
++#define MT_DRV_TX_INFLIGHT_LIMIT	BIT(9)
+ 
+ struct mt76_driver_ops {
+ 	u32 drv_flags;
+@@ -1695,6 +1698,8 @@
+ 				  bool more_data);
+ void mt76_sta_ps_transition(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			    bool ps);
++void mt76_wcid_tx_limit_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    u16 limit);
+ bool mt76_has_tx_pending(struct mt76_phy *phy);
+ int mt76_update_channel(struct mt76_phy *phy);
+ void mt76_update_survey(struct mt76_phy *phy);
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/tx.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/tx.c
+--- a/tx.c
++++ b/tx.c
+@@ -275,6 +275,43 @@
+ EXPORT_SYMBOL_GPL(mt76_tx_status_check);
+ 
+ static void
++mt76_sta_txq_schedule(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	struct ieee80211_sta *sta = wcid_to_sta(wcid);
++	struct ieee80211_hw *hw;
++	int i;
++
++	if (!sta)
++		return;
++
++	hw = mt76_phy_hw(dev, wcid->phy_idx);
++	for (i = 0; i < ARRAY_SIZE(sta->txq); i++)
++		if (sta->txq[i])
++			ieee80211_schedule_txq(hw, sta->txq[i]);
++	mt76_worker_schedule(&dev->tx_worker);
++}
++
++static void
++mt76_tx_check_inflight(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	int pending;
++	u16 limit;
++
++	if (!wcid || !(dev->drv->drv_flags & MT_DRV_TX_INFLIGHT_LIMIT))
++		return;
++
++	wcid = mt76_wcid_primary(wcid);
++
++	pending = atomic_dec_return(&wcid->tx_inflight);
++	if (pending < 0)
++		atomic_cmpxchg(&wcid->tx_inflight, pending, 0);
++
++	limit = READ_ONCE(wcid->tx_inflight_limit);
++	if (limit && pending == limit - 1)
++		mt76_sta_txq_schedule(dev, wcid);
++}
++
++static void
+ mt76_tx_check_non_aql(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 		      struct sk_buff *skb)
+ {
+@@ -321,6 +358,7 @@
+ 
+ 	wcid = __mt76_wcid_ptr(dev, wcid_idx);
+ 	mt76_tx_check_non_aql(dev, wcid, skb);
++	mt76_tx_check_inflight(dev, wcid);
+ 
+ #ifdef CONFIG_NL80211_TESTMODE
+ 	if (mt76_is_testmode_skb(dev, skb, &hw)) {
+@@ -372,8 +410,10 @@
+ 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+ 	struct mt76_queue *q = phy->q_tx[qid];
+ 	struct mt76_dev *dev = phy->dev;
++	struct mt76_wcid *primary;
+ 	bool non_aql;
+ 	int pending;
++	u16 limit;
+ 	int idx;
+ 
+ 	non_aql = !info->tx_time_est;
+@@ -384,11 +424,20 @@
+ 	if (!mt76_queue_is_tx_no_entry(q))
+ 		q->entry[idx].wcid = wcid->idx;
+ 
++	/* the hardware can report the completion on a different link */
++	primary = mt76_wcid_primary(wcid);
++
++	if (dev->drv->drv_flags & MT_DRV_TX_INFLIGHT_LIMIT) {
++		pending = atomic_inc_return(&primary->tx_inflight);
++		limit = READ_ONCE(primary->tx_inflight_limit);
++		if (stop && limit && pending >= limit)
++			*stop = true;
++	}
++
+ 	if (!non_aql)
+ 		return idx;
+ 
+-	/* the hardware can report the completion on a different link */
+-	pending = atomic_inc_return(&mt76_wcid_primary(wcid)->non_aql_packets);
++	pending = atomic_inc_return(&primary->non_aql_packets);
+ 	if (stop && pending >= MT_MAX_NON_AQL_PKT)
+ 		*stop = true;
+ 
+@@ -1115,6 +1164,22 @@
+ 	       q->queued + MT_TXQ_FREE_THR >= q->ndesc;
+ }
+ 
++/* at its limit of frames without an airtime estimate, or of frames in
++ * flight where the driver sets one
++ */
++static bool
++mt76_wcid_tx_held(struct mt76_wcid *wcid)
++{
++	u16 limit;
++
++	wcid = mt76_wcid_primary(wcid);
++	if (atomic_read(&wcid->non_aql_packets) >= MT_MAX_NON_AQL_PKT)
++		return true;
++
++	limit = READ_ONCE(wcid->tx_inflight_limit);
++	return limit && atomic_read(&wcid->tx_inflight) >= limit;
++}
++
+ /*
+  * A station the driver holds (dozing, PS buffering in the hardware) gets one
+  * frame per AC at a time, enough for the firmware to set its TIM bit. The
+@@ -1176,8 +1241,7 @@
+ 		now = mt76_tx_pace_now();
+ 	}
+ 
+-	if (atomic_read(&mt76_wcid_primary(wcid)->non_aql_packets) >=
+-	    MT_MAX_NON_AQL_PKT)
++	if (mt76_wcid_tx_held(wcid))
+ 		return 0;
+ 
+ 	skb = mt76_txq_dequeue(phy, mtxq);
+@@ -1348,8 +1412,7 @@
+ 			continue;
+ 		}
+ 
+-		if (atomic_read(&mt76_wcid_primary(wcid)->non_aql_packets) >=
+-		    MT_MAX_NON_AQL_PKT)
++		if (mt76_wcid_tx_held(wcid))
+ 			continue;
+ 
+ 		/* not returned: mt76_tx_pace_timer() puts it back. (pace_since:
+@@ -1644,6 +1707,20 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_sta_ps_transition);
+ 
++void mt76_wcid_tx_limit_set(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    u16 limit)
++{
++	u16 prev;
++
++	wcid = mt76_wcid_primary(wcid);
++	prev = READ_ONCE(wcid->tx_inflight_limit);
++	WRITE_ONCE(wcid->tx_inflight_limit, limit);
++
++	if (prev && (!limit || limit > prev))
++		mt76_sta_txq_schedule(dev, wcid);
++}
++EXPORT_SYMBOL_GPL(mt76_wcid_tx_limit_set);
++
+ void mt76_wake_tx_queue(struct ieee80211_hw *hw, struct ieee80211_txq *txq)
+ {
+ 	struct mt76_phy *phy = hw->priv;

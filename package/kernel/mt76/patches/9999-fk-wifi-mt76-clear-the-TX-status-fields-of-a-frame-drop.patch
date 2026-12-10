@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 16:03:03 +0000
+Subject: [PATCH] wifi: mt76: clear the TX status fields of a frame dropped
+ before it was sent
+
+"clear the TX status fields left over from the control data" clears them
+on the paths that report a frame's TX status, but not where
+mt76_dma_tx_queue_skb() drops a frame the hardware never got (a reset,
+no txwi, a full ring, a failed mapping or tx_prepare_skb) and reports it
+through ieee80211_tx_status_ext(). mac80211 then reads the control data
+as status flags, ACK signal and airtime, and can charge a station
+airtime it never used.
+
+Clear them there too; the helper moves to mt76.h for dma.c.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/dma.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/dma.c
+--- a/dma.c
++++ b/dma.c
+@@ -865,6 +865,8 @@
+ 	mt76_put_txwi(dev, t);
+ 
+ free_skb:
++	/* reported without having been sent: no status of the control data */
++	mt76_tx_status_clear(tx_info.skb);
+ 	status.skb = tx_info.skb;
+ 	hw = mt76_tx_status_get_hw(dev, tx_info.skb);
+ 	spin_lock_bh(&dev->rx_lock);
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt76.h /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt76.h
+--- a/mt76.h
++++ b/mt76.h
+@@ -1757,6 +1757,21 @@
+ void mt76_wcid_key_setup(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			 struct ieee80211_key_conf *key);
+ 
++/* The status part of a frame's tx info shares its union with the control
++ * part: clear what mac80211 reads as status flags, ACK signal and airtime
++ * before a frame is reported. Keep status.rates, which overlays the
++ * control.rates that TX status handlers read, and status_driver_data,
++ * which holds struct mt76_tx_cb.
++ */
++static inline void mt76_tx_status_clear(struct sk_buff *skb)
++{
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++	size_t start = offsetofend(typeof(info->status), rates);
++	size_t end = offsetof(typeof(info->status), status_driver_data);
++
++	memset((u8 *)&info->status + start, 0, end - start);
++}
++
+ void mt76_tx_status_lock(struct mt76_dev *dev, struct sk_buff_head *list)
+ 			 __acquires(&dev->status_lock);
+ void mt76_tx_status_unlock(struct mt76_dev *dev, struct sk_buff_head *list)
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/tx.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/tx.c
+--- a/tx.c
++++ b/tx.c
+@@ -116,19 +116,6 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_tx_status_unlock);
+ 
+-/* Keep status.rates, which overlays the control.rates that TX status
+- * handlers read, and status_driver_data, which holds struct mt76_tx_cb.
+- */
+-static void
+-mt76_tx_status_clear(struct sk_buff *skb)
+-{
+-	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+-	size_t start = offsetofend(typeof(info->status), rates);
+-	size_t end = offsetof(typeof(info->status), status_driver_data);
+-
+-	memset((u8 *)&info->status + start, 0, end - start);
+-}
+-
+ static void
+ __mt76_tx_status_skb_done(struct mt76_dev *dev, struct sk_buff *skb, u8 flags,
+ 			  struct sk_buff_head *list)

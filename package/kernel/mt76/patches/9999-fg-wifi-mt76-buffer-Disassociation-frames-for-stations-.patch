@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Wed, 11 Nov 2026 22:39:03 +0100
+Subject: [PATCH] wifi: mt76: buffer Disassociation frames for stations in
+ power save
+
+Since commit 3999d15cfcc7 ("wifi: mt76: fix queue assignment for
+disassoc packets"), mt76_txq_schedule_pending_wcid() sends a
+Disassociation frame to an associated station on the ALTX queue. The
+hardware sends ALTX frames at once, also to a station in power save, so
+a sleeping station misses the frame and stays associated until it
+detects the disconnection by itself.
+
+Send Disassociation frames on the AC queue like other bufferable
+MMPDUs, so that the hardware holds them until the station wakes. If the
+station does not wake, hostapd removes it when the wait for the TX
+status ends. Keep Deauthentication frames on the ALTX queue, so that
+hostapd removes a deauthenticated station at once and its buffered
+frames do not hold space in the hardware queues.
+
+Fixes: 3999d15cfcc7 ("wifi: mt76: fix queue assignment for disassoc packets")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+(cherry picked from commit a28d4a39324f265220be5a1f58ee4365d3224dfa)
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/tx.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/tx.c
+--- a/tx.c
++++ b/tx.c
+@@ -1531,7 +1531,6 @@
+ 		    (!(wcid->tx_info & MT_WCID_TX_INFO_SET) ||
+ 		     !mt76_tx_ps_bufferable(dev, wcid, skb) ||
+ 		     ieee80211_is_deauth(hdr->frame_control) ||
+-		     ieee80211_is_disassoc(hdr->frame_control) ||
+ 		     head == &wcid->tx_offchannel))
+ 			qid = MT_TXQ_PSD;
+ 

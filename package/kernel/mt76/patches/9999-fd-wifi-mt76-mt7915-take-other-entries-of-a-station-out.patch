@@ -1,0 +1,217 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Mon, 7 Dec 2026 23:13:38 +0100
+Subject: [PATCH] wifi: mt76: mt7915: take other entries of a station out of
+ the RX search
+
+When a client moves to another AP interface of the same device, the
+WTBL holds two entries with its address until mt7915_drop_other_sta()
+removes the old one at authorization. The RX search of the hardware
+returns the entry with the lower wlan index, so frames for the new
+interface can carry the wcid of the old station. mac80211 then passes
+EAPOL message 2/4 to the old interface, which drops it, and the 4-way
+handshake stalls until hostapd removes the old station.
+
+At association, clear the RX valid bit of each other AP entry with the
+same address, so that only the new entry matches. If the new station
+leaves the associated state before it is authorized, set the bit again
+on the entries it took out, since the old stations then stay in place.
+
+The firmware writes the RX bits with a read-modify-write of the entry,
+which can lose a power save change that the hardware makes to the old
+entry at the same time. This has no effect, since no frame matches the
+old entry afterwards, and the authorization of the new entry or hostapd
+removes it shortly after.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+[adapted to the fork's station events, which run under the device mutex
+and have no conn_state: the entries are given back at every
+disassociation and, should one be left, at the removal; an entry not
+re-added since a full reset is neither taken out nor given back by a
+command, as its WTBL slot may be someone else's]
+(cherry picked from commit 412d8c22e79db99a87d888ad99dc179b59f626ef)
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/main.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/main.c
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -953,6 +953,7 @@
+ 	INIT_LIST_HEAD(&msta->rc_list);
+ 	INIT_LIST_HEAD(&msta->wcid.poll_list);
+ 	msta->vif = mvif;
++	msta->rx_off_owner = NULL;
+ 	msta->wcid.sta_disabled = 1;
+ 	msta->wcid.idx = idx;
+ 	msta->wcid.phy_idx = ext_phy;
+@@ -1030,6 +1031,7 @@
+ 		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 		msta->wcid.sta_disabled = 1;
+ 		msta->wcid.sta = 0;
++		msta->rx_off_owner = NULL;
+ 	}
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+@@ -1058,6 +1060,81 @@
+ 	ieee80211_iterate_active_interfaces(data.hw, 0, __mt7915_drop_sta, &data);
+ }
+ 
++static struct ieee80211_sta *
++mt7915_rx_sta_get(struct mt7915_dev *dev, int idx)
++{
++	struct mt76_wcid *wcid;
++
++	wcid = rcu_dereference_protected(dev->mt76.wcid[idx],
++					 lockdep_is_held(&dev->mt76.mutex));
++	return wcid_to_sta(wcid);
++}
++
++/* The RX search of the hardware takes the lower wlan index of two entries
++ * with one address, so a new entry gets its frames only after the others
++ * left the search. An entry not re-added since a full reset is left
++ * alone: its WTBL slot may be someone else's now.
++ */
++static void
++mt7915_rx_off_other_sta(struct mt7915_dev *dev, struct ieee80211_vif *vif,
++			struct ieee80211_sta *sta)
++{
++	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++	int i;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	if (vif->type != NL80211_IFTYPE_AP)
++		return;
++
++	msta->rx_off_owner = NULL;
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct ieee80211_sta *other = mt7915_rx_sta_get(dev, i);
++		struct ieee80211_vif *other_vif;
++		struct mt7915_sta *other_msta;
++
++		if (!other || other == sta ||
++		    !ether_addr_equal(other->addr, sta->addr))
++			continue;
++
++		other_msta = (struct mt7915_sta *)other->drv_priv;
++		if (test_bit(MT_WCID_FLAG_RESET, &other_msta->wcid.flags))
++			continue;
++
++		other_vif = container_of((void *)other_msta->vif,
++					 struct ieee80211_vif, drv_priv);
++		if (other_vif->type != NL80211_IFTYPE_AP)
++			continue;
++
++		if (!mt7915_mcu_set_wtbl_rx(dev, &other_msta->wcid, false))
++			other_msta->rx_off_owner = msta;
++	}
++}
++
++static void
++mt7915_rx_restore_other_sta(struct mt7915_dev *dev, struct mt7915_sta *msta)
++{
++	int i;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
++		struct ieee80211_sta *other = mt7915_rx_sta_get(dev, i);
++		struct mt7915_sta *other_msta;
++
++		if (!other)
++			continue;
++
++		other_msta = (struct mt7915_sta *)other->drv_priv;
++		if (other_msta->rx_off_owner != msta)
++			continue;
++
++		other_msta->rx_off_owner = NULL;
++		if (!test_bit(MT_WCID_FLAG_RESET, &other_msta->wcid.flags))
++			mt7915_mcu_set_wtbl_rx(dev, &other_msta->wcid, true);
++	}
++}
++
+ static int
+ __mt7915_mac_sta_event(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 		       struct ieee80211_sta *sta, enum mt76_sta_event ev)
+@@ -1084,6 +1161,7 @@
+ 		msta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
+ 		msta->wcid.sta = 1;
+ 		msta->wcid.sta_disabled = 0;
++		mt7915_rx_off_other_sta(dev, vif, sta);
+ 
+ 		return 0;
+ 
+@@ -1102,6 +1180,8 @@
+ 			mt7915_mcu_add_sta(dev, vif, sta,
+ 					   CONN_STATE_DISCONNECT, false);
+ 		}
++		/* left before it was authorized: the others stay in place */
++		mt7915_rx_restore_other_sta(dev, msta);
+ 		msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
+ 		msta->wcid.sta_disabled = 1;
+ 		msta->wcid.sta = 0;
+@@ -1145,6 +1225,9 @@
+ 		mt7915_mac_wtbl_update(dev, msta->wcid.idx,
+ 				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+ 
++	/* none left pointing at it (the disassociation gave them back) */
++	mt7915_rx_restore_other_sta(dev, msta);
++
+ 	spin_lock_bh(&mdev->sta_poll_lock);
+ 	if (!list_empty(&msta->wcid.poll_list))
+ 		list_del_init(&msta->wcid.poll_list);
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/mcu.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/mcu.c
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -1883,6 +1883,29 @@
+ 					      RATE_PARAM_MMPS_UPDATE);
+ }
+ 
++int mt7915_mcu_set_wtbl_rx(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++			   bool enable)
++{
++	struct wtbl_req_hdr *wtbl_hdr;
++	struct sk_buff *skb = NULL;
++	struct wtbl_rx *rx;
++	struct tlv *tlv;
++
++	wtbl_hdr = mt76_connac_mcu_alloc_wtbl_req(&dev->mt76, wcid, WTBL_SET,
++						  NULL, &skb);
++	if (IS_ERR(wtbl_hdr))
++		return PTR_ERR(wtbl_hdr);
++
++	tlv = mt76_connac_mcu_add_nested_tlv(skb, WTBL_RX, sizeof(*rx),
++					     wtbl_hdr, NULL);
++	rx = (struct wtbl_rx *)tlv;
++	rx->rca2 = 1;
++	rx->rv = enable;
++
++	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
++				     MCU_EXT_CMD(WTBL_UPDATE), true);
++}
++
+ static int
+ mt7915_mcu_set_spe_idx(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 		       struct ieee80211_sta *sta)
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/mt7915.h /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/mt7915.h
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -199,6 +199,9 @@
+ 	unsigned long changed;
+ 	unsigned long jiffies;
+ 
++	/* entry whose association took this one out of the RX search */
++	struct mt7915_sta *rx_off_owner;
++
+ 	struct {
+ 		u8 flowid_mask;
+ 		u8 lost_mask;	/* a firmware restart dropped them: tell the device */
+@@ -710,6 +713,8 @@
+ 			     u32 changed);
+ int mt7915_mcu_add_smps(struct mt7915_dev *dev, struct ieee80211_vif *vif,
+ 			struct ieee80211_sta *sta);
++int mt7915_mcu_set_wtbl_rx(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++			   bool enable);
+ int mt7915_set_channel(struct mt76_phy *mphy);
+ int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd);
+ int mt7915_mcu_set_tx(struct mt7915_dev *dev, struct ieee80211_vif *vif);

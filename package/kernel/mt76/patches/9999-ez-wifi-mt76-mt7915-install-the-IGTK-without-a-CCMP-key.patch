@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sun, 22 Nov 2026 15:04:59 +0100
+Subject: [PATCH] wifi: mt76: mt7915: install the IGTK without a CCMP key entry
+
+mt76_connac_mcu_sta_key_tlv() sends a BIP-CMAC-128 key together with a
+CCMP entry. That entry holds a copy of the last CCMP-128 key of the
+wcid. The firmware installs each entry of STA_REC_KEY_V2 on its own.
+
+With a TKIP, GCMP or CCMP-256 group key, the group key thus becomes a
+zero CCMP-128 key with key id 0, and the stations drop the group
+traffic. A mesh peer loses its pairwise key the same way. The copy is
+never cleared, so it can also hold the group key of an earlier BSS.
+
+Send the IGTK alone on mt7915, like mt7996 already does.
+
+Commit 2a0145003ae3 ("mt76: mt7915: fix MT_CIPHER_BIP_CMAC_128 setkey")
+added the copy, because the firmware was said to need both keys at
+once. The firmware of MT7915, MT7981 and MT7986 installs the BIP entry
+on its own. MT7916 takes the same path; its firmware was not checked.
+Keep the pair on mt7921, whose firmware was not checked either.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+[the fork has no mt7915_sta_wds_key_iter(): only mt7915_set_key() passes
+the copy]
+(cherry picked from commit eb722d65d60fb720ec069a69c0804a19fc8dae91)
+---
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mt76_connac_mcu.c /home/khris972/dl-kernel/mt76-lot-20261210/next/mt76_connac_mcu.c
+--- a/mt76_connac_mcu.c
++++ b/mt76_connac_mcu.c
+@@ -2781,7 +2781,7 @@
+ 		sec_key = &sec->key[0];
+ 		sec_key->cipher_len = sizeof(*sec_key);
+ 
+-		if (cipher == MCU_CIPHER_BIP_CMAC_128) {
++		if (cipher == MCU_CIPHER_BIP_CMAC_128 && sta_key_conf) {
+ 			sec_key->cipher_id = MCU_CIPHER_AES_CCMP;
+ 			sec_key->key_id = sta_key_conf->keyidx;
+ 			sec_key->key_len = 16;
+@@ -2806,7 +2806,7 @@
+ 			}
+ 
+ 			/* store key_conf for BIP batch update */
+-			if (cipher == MCU_CIPHER_AES_CCMP) {
++			if (cipher == MCU_CIPHER_AES_CCMP && sta_key_conf) {
+ 				memcpy(sta_key_conf->key, key->key, key->keylen);
+ 				sta_key_conf->keyidx = key->keyidx;
+ 			}
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mt7915/main.c /home/khris972/dl-kernel/mt76-lot-20261210/next/mt7915/main.c
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -450,7 +450,7 @@
+ 	}
+ 
+ 	mt76_wcid_key_setup(&dev->mt76, wcid, key);
+-	err = mt76_connac_mcu_add_key(&dev->mt76, vif, &msta->bip,
++	err = mt76_connac_mcu_add_key(&dev->mt76, vif, NULL,
+ 				      key, MCU_EXT_CMD(STA_REC_UPDATE),
+ 				      &msta->wcid, cmd);
+ out:
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mt7915/mt7915.h /home/khris972/dl-kernel/mt76-lot-20261210/next/mt7915/mt7915.h
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -198,7 +198,6 @@
+ 
+ 	unsigned long changed;
+ 	unsigned long jiffies;
+-	struct mt76_connac_sta_key_conf bip;
+ 
+ 	struct {
+ 		u8 flowid_mask;

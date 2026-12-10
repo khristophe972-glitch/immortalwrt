@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:58:57 +0000
+Subject: [PATCH] wifi: mt76: mt7915: hold a dip of the MT7915's TX time less
+ its backoff
+
+The port of "hold back a negative step of the firmware TX time" kept the
+fork's rule that a TX time below the last read is a restarted firmware's
+new baseline. On the MT7915 the TX time is read less the backoff, 79 us
+per TXOP start, which can outgrow it between two reads (TXOPs shorter
+than 79 us): the dip then became the baseline and the next reads counted
+it again, in the TX and the busy time. Upstream holds it.
+
+Hold a dip within 32 bits on the MT7915; a drop by more is still a new
+baseline. The MT7986 takes no backoff off and is unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/mcu.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/mcu.c
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -3895,10 +3895,18 @@
+ 	/* A step back of the TX time reaches the 64-bit sum as a 32-bit
+ 	 * wrap, far forward: kept at the last value until the sum is past it.
+ 	 * A sum below the last one is a restarted firmware's: a new baseline
+-	 * (mt7915_mib_delta()), as the other counters take it.
++	 * (mt7915_mib_delta()), as the other counters take it. Except on the
++	 * MT7915, where the backoff taken off it can dip below the last read
++	 * (TXOPs shorter than 79 us): a dip within 32 bits is held too.
+ 	 */
+-	if (!chan_switch && cc_tx >= state_ts->cc_tx)
+-		cc_tx = state_ts->cc_tx + max_t(s32, cc_tx - state_ts->cc_tx, 0);
++	if (!chan_switch) {
++		if (cc_tx >= state_ts->cc_tx)
++			cc_tx = state_ts->cc_tx +
++				max_t(s32, cc_tx - state_ts->cc_tx, 0);
++		else if (is_mt7915(&dev->mt76) &&
++			 state_ts->cc_tx - cc_tx <= S32_MAX)
++			cc_tx = state_ts->cc_tx;
++	}
+ 
+ 	cc_bss_rx = __res_u64(2);
+ 	cc_rx = cc_bss_rx + __res_u64(3);

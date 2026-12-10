@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:38:24 +0000
+Subject: [PATCH] wifi: mt76: dma: a frame whose first buffer gets no skb is
+ dropped whole
+
+"a buffer dropped from a frame takes the whole frame along" sends every
+buffer a frame can't be delivered with through the same exit, which also
+skips the rest of the frame's buffers. One case still put only its own
+buffer back: no skb for the first buffer of a frame (napi_build_skb()
+failing). The frame's next buffer was then taken for the start of a
+frame.
+
+It takes the same exit now. The skb is built in a function of its own
+that a test can have fail.
+
+Tests: the frame's other buffers aren't delivered or shown to rx_check,
+and the frames after it arrive; the rest of a frame dropped in one poll
+is still dropped in the next, and a reset of the ring forgets it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/dma.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/dma.c
+--- a/dma.c
++++ b/dma.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2016 Felix Fietkau <nbd@nbd.name>
+  */
+ 
++#include <kunit/static_stub.h>
+ #include <linux/dma-mapping.h>
+ #include "mt76.h"
+ #include "dma.h"
+@@ -1105,6 +1106,17 @@
+ 		dev_kfree_skb(skb);
+ }
+ 
++/* The skb around a frame's first rx buffer; a function of its own so that
++ * the tests can have it fail, as it does when memory is short.
++ */
++static struct sk_buff *
++mt76_dma_rx_build_skb(void *data, unsigned int size)
++{
++	KUNIT_STATIC_STUB_REDIRECT(mt76_dma_rx_build_skb, data, size);
++
++	return napi_build_skb(data, size);
++}
++
+ static int
+ mt76_dma_rx_process(struct mt76_dev *dev, struct mt76_queue *q, int budget)
+ {
+@@ -1192,9 +1204,12 @@
+ 			goto free_frag;
+ 		}
+ 
+-		skb = napi_build_skb(data, q->buf_size);
++		/* no skb for the first buffer: the frame's other buffers go
++		 * with it, as for any buffer a frame can't be delivered with
++		 */
++		skb = mt76_dma_rx_build_skb(data, q->buf_size);
+ 		if (!skb)
+-			goto free_frag;
++			goto free_frame;
+ 
+ 		skb_reserve(skb, q->buf_offset);
+ 		skb_mark_for_recycle(skb);

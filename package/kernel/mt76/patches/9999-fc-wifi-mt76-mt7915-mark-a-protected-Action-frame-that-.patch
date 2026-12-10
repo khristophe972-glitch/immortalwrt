@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Mon, 23 Nov 2026 17:35:09 +0100
+Subject: [PATCH] wifi: mt76: mt7915: mark a protected Action frame that WM
+ forwards
+
+The hardware reads the first two body bytes of an Action frame as
+category and action. It does not skip the CCMP header, so a PN that
+starts with 0x15 0x00 or 0x1e 0x00 matches a VHT or HE beamforming
+report. WM forwards such a frame to the host on the MCU ring, which is
+not ordered with the band ring. The PN check then drops it, or a frame
+that it overtook, as a replay.
+
+Every pairwise key passes such PNs early after the association, when
+Action frames are common. Mark a decrypted MCU ring frame with the
+beamforming report bit, and let the core accept its PN. Real
+beamforming reports are not protected, and WM keeps them.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+(cherry picked from commit 25fd26532e8c685a90f7966de531d795549c93ac)
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/mac.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/mac.c
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -374,6 +374,10 @@
+ 		status->flag |= RX_FLAG_MMIC_STRIPPED | RX_FLAG_MIC_STRIPPED;
+ 	}
+ 
++	status->misrouted = q == MT_RXQ_MCU &&
++			    (rxd2 & MT_RXD2_NORMAL_BF_REPORT) &&
++			    (status->flag & RX_FLAG_DECRYPTED);
++
+ 	remove_pad = FIELD_GET(MT_RXD2_NORMAL_HDR_OFFSET, rxd2);
+ 
+ 	if (rxd2 & MT_RXD2_NORMAL_MAX_LEN_ERROR)
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/mmio.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/mmio.c
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -985,7 +985,8 @@
+ 		.txwi_size = MT_TXD_SIZE + sizeof(struct mt76_connac_fw_txp),
+ 		.drv_flags = MT_DRV_TXWI_NO_FREE | MT_DRV_HW_MGMT_TXQ |
+ 			     MT_DRV_AMSDU_OFFLOAD |
+-			     MT_DRV_HW_PS_BUFFERING,
++			     MT_DRV_HW_PS_BUFFERING |
++			     MT_DRV_RX_MGMT_PN_GAPS,
+ 		.survey_flags = SURVEY_INFO_TIME_TX |
+ 				SURVEY_INFO_TIME_RX |
+ 				SURVEY_INFO_TIME_BSS_RX,

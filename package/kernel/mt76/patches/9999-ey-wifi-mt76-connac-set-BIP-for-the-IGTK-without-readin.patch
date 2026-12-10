@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sun, 6 Dec 2026 17:15:47 +0100
+Subject: [PATCH] wifi: mt76: connac: set BIP for the IGTK without reading the
+ key
+
+mt76_connac2_mac_write_txwi_80211() reads info->control.hw_key->cipher
+of a group addressed robust Management frame. Such a frame can wait on
+wcid->tx_pending or on the runtime PM queue until after mac80211
+removed its key and freed the key_conf, for example while the phy is
+off channel. The read is then a use after free.
+
+Decide on BIP without the key: set it for a group addressed robust
+Management frame with a key that is not queued for a station, except a
+group addressed privacy Action frame, which mac80211 protects with the
+GTK of a mesh. A frame queued for a station carries its pairwise key,
+which mac80211 also takes for a group addressed frame on a 4-address AP
+VLAN. The IGTK is the only other key such a frame can carry, and
+AES-CMAC is the only IGTK cipher that mt7915 and mt7921 offload, so the
+TXD stays the same.
+
+Fixes: 0335c034e726 ("wifi: mt76: fix race condition related to checking tx queue fill status")
+Fixes: 1d8efc741df8 ("mt76: mt7921: introduce Runtime PM support")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+(cherry picked from commit 58141714b956eaf36184fe87ee21f0de4cf717ad)
+---
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mt76_connac_mac.c /home/khris972/dl-kernel/mt76-lot-20261210/next/mt76_connac_mac.c
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -412,7 +412,7 @@
+ 
+ static void
+ mt76_connac2_mac_write_txwi_80211(struct mt76_dev *dev, __le32 *txwi,
+-				  struct sk_buff *skb,
++				  struct sk_buff *skb, struct mt76_wcid *wcid,
+ 				  struct ieee80211_key_conf *key)
+ {
+ 	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+@@ -454,7 +454,9 @@
+ 	      FIELD_PREP(MT_TXD2_SUB_TYPE, fc_stype) |
+ 	      FIELD_PREP(MT_TXD2_MULTICAST, multicast);
+ 
+-	if (key && multicast && ieee80211_is_robust_mgmt_frame(skb)) {
++	if (key && multicast && !wcid->sta &&
++	    ieee80211_is_robust_mgmt_frame(skb) &&
++	    !ieee80211_is_group_privacy_action(skb)) {
+ 		val |= MT_TXD2_BIP;
+ 		txwi[3] &= ~cpu_to_le32(MT_TXD3_PROTECT_FRAME);
+ 	}
+@@ -607,7 +609,7 @@
+ 	if (is_8023)
+ 		mt76_connac2_mac_write_txwi_8023(txwi, skb, wcid);
+ 	else
+-		mt76_connac2_mac_write_txwi_80211(dev, txwi, skb, key);
++		mt76_connac2_mac_write_txwi_80211(dev, txwi, skb, wcid, key);
+ 
+ 	if (txwi[2] & cpu_to_le32(MT_TXD2_FIX_RATE)) {
+ 		/* Fixed rata is available just for 802.11 txd */

@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:38:24 +0000
+Subject: [PATCH] wifi: mt76: mt7915: a wcid's first key has its rx PN counters
+ set up before the install
+
+"set up a key's rx PN counters once the firmware has it" moved the setup
+behind the install for every key. That order is for a key that replaces
+another, whose old key's frames the counters must not pick up again. A
+wcid's first key has none, and the setup also turns the PN check on: the
+counters weren't in place yet for the first frames the hardware decrypts
+with the key, which can arrive while mt7915_set_key() still waits for
+the firmware's answer.
+
+A first key is set up before the install again, as before that commit; a
+replacement after it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/main.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/main.c
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -396,6 +396,7 @@
+ 	struct mt76_wcid *wcid = &msta->wcid;
+ 	u8 *wcid_keyidx = &wcid->hw_key_idx;
+ 	int idx = key->keyidx;
++	bool replace;
+ 	int err = 0;
+ 
+ 	if (sta && !wcid->sta) {
+@@ -456,13 +457,23 @@
+ 	 * up for the new key, would take them back to the old key's PNs, and
+ 	 * every frame under the new key would then be dropped as a replay
+ 	 * (an in-place PTK rekey, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0). So
+-	 * they're set up once the firmware has the key: what arrives under it
+-	 * before that is checked against the old counters, and dropped.
++	 * for a key that replaces another they're set up once the firmware
++	 * has the key: what arrives under it before that is checked against
++	 * the old counters, and dropped.
++	 *
++	 * A wcid's first key has no old key's frames to keep out: its
++	 * counters are set up first, to be in place for the first frame the
++	 * hardware decrypts with it, which can come while this still waits
++	 * for the firmware's answer.
+ 	 */
++	replace = wcid->rx_check_pn;
++	if (!replace)
++		mt76_wcid_key_setup(&dev->mt76, wcid, key);
+ 	err = mt76_connac_mcu_add_key(&dev->mt76, vif, NULL,
+ 				      key, MCU_EXT_CMD(STA_REC_UPDATE),
+ 				      &msta->wcid, cmd);
+-	mt76_wcid_key_setup(&dev->mt76, wcid, key);
++	if (replace)
++		mt76_wcid_key_setup(&dev->mt76, wcid, key);
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 

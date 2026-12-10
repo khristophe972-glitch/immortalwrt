@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Tue, 1 Dec 2026 12:36:55 +0100
+Subject: [PATCH] wifi: mt76: mt7915: hold back a negative step of the firmware
+ TX time
+
+The firmware subtracts the spatial reuse TX time from each read of the
+TX airtime counter in 32 bits, and adds the result to its 64-bit sum as
+an unsigned value. Where the spatial reuse TX time is the larger one,
+the sum steps forward by 2^32 less the difference instead of back by
+the difference. mt7915_mcu_get_chan_mib_info() adds this step to cc_tx
+and cc_busy, so the survey of the channel reports far more TX and busy
+time than active time from then on.
+
+Take the difference of the TX time as a signed 32-bit value. Keep the
+last value while the difference is negative, so that later reads
+absorb the step back and the survey times do not go down.
+
+Fixes: 654300281196 ("mt76: mt7915: use mt7915_mcu_get_mib_info() to get survey data")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+[adapted to the fork's mt7915_mib_delta(): the held value is applied
+before cc_busy is computed from cc_tx, and only where the sum did not go
+below the last value, which the fork takes as a restarted firmware's new
+baseline for every counter; read as a signed 32-bit step, such a sum
+past 2^32 us would add up to 2^31 us]
+(cherry picked from commit c8814b591048882b361226288643dde8e6c922ed)
+---
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mt7915/mcu.c /home/khris972/dl-kernel/mt76-lot-20261210/next/mt7915/mcu.c
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -3844,6 +3844,14 @@
+ 		cc_tx = __res_u64(1);
+ 	}
+ 
++	/* A step back of the TX time reaches the 64-bit sum as a 32-bit
++	 * wrap, far forward: kept at the last value until the sum is past it.
++	 * A sum below the last one is a restarted firmware's: a new baseline
++	 * (mt7915_mib_delta()), as the other counters take it.
++	 */
++	if (!chan_switch && cc_tx >= state_ts->cc_tx)
++		cc_tx = state_ts->cc_tx + max_t(s32, cc_tx - state_ts->cc_tx, 0);
++
+ 	cc_bss_rx = __res_u64(2);
+ 	cc_rx = cc_bss_rx + __res_u64(3);
+ 	cc_busy = __res_u64(0) + cc_tx + cc_rx;

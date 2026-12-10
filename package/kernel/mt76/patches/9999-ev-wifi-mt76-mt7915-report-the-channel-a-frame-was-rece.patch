@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Fri, 27 Nov 2026 21:23:31 +0100
+Subject: [PATCH] wifi: mt76: mt7915: report the channel a frame was received
+ on
+
+mt7915_mac_fill_rx() takes the frequency and band of every frame from
+the current chandef of the phy, which mt76 sets before the firmware
+switches the channel. A frame received on the old channel is thus
+reported on the new one.
+
+Take the channel from the CH_FREQ field of the RX descriptor where it
+differs from the chandef, as mt7996 does.
+
+Fixes: e57b7901469f ("mt76: add mac80211 driver for MT7915 PCIe-based chipsets")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+[with mt76_connac_get_rx_freq_info() from 245f890abb54 ("wifi: mt76:
+mt7996: report the channel a frame was received on"), whose mt7996 part
+is left out]
+(cherry picked from commit 4fe0d09ae69cc057877f919d5429f46c5e3d4921)
+---
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mt76_connac.h /home/khris972/dl-kernel/mt76-lot-20261210/next/mt76_connac.h
+--- a/mt76_connac.h
++++ b/mt76_connac.h
+@@ -556,6 +556,8 @@
+ 					 __le32 *rxv, u32 mode);
+ int mt76_connac2_reverse_frag0_hdr_trans(struct ieee80211_vif *vif,
+ 					 struct sk_buff *skb, u16 hdr_offset);
++void mt76_connac_get_rx_freq_info(struct mt76_phy *mphy,
++				  struct mt76_rx_status *status, u8 chfreq);
+ int mt76_connac2_mac_fill_rx_rate(struct mt76_dev *dev,
+ 				  struct mt76_rx_status *status,
+ 				  struct ieee80211_supported_band *sband,
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mt76_connac_mac.c /home/khris972/dl-kernel/mt76-lot-20261210/next/mt76_connac_mac.c
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1107,6 +1107,59 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_connac2_reverse_frag0_hdr_trans);
+ 
++static u8 mt76_connac_chan_to_chfreq(struct ieee80211_channel *chan)
++{
++	int ch = ieee80211_frequency_to_channel(chan->center_freq);
++
++	if (chan->band == NL80211_BAND_6GHZ)
++		return ((ch - 1) >> 2) + 181;
++
++	return ch;
++}
++
++static bool
++mt76_connac_phy_has_freq(struct mt76_phy *mphy, u8 band, u16 freq)
++{
++	struct ieee80211_supported_band *sband;
++	int i;
++
++	switch (band) {
++	case NL80211_BAND_2GHZ:
++		sband = &mphy->sband_2g.sband;
++		break;
++	case NL80211_BAND_5GHZ:
++		sband = &mphy->sband_5g.sband;
++		break;
++	case NL80211_BAND_6GHZ:
++		sband = &mphy->sband_6g.sband;
++		break;
++	default:
++		return false;
++	}
++
++	for (i = 0; i < sband->n_channels; i++)
++		if (sband->channels[i].center_freq == freq)
++			return true;
++
++	return false;
++}
++
++void mt76_connac_get_rx_freq_info(struct mt76_phy *mphy,
++				  struct mt76_rx_status *status, u8 chfreq)
++{
++	struct ieee80211_channel *chan = mphy->chandef.chan;
++
++	if (chfreq && chfreq != mt76_connac_chan_to_chfreq(chan)) {
++		mt76_connac_get_status_freq_info(status, chfreq);
++		if (mt76_connac_phy_has_freq(mphy, status->band, status->freq))
++			return;
++	}
++
++	status->freq = chan->center_freq;
++	status->band = chan->band;
++}
++EXPORT_SYMBOL_GPL(mt76_connac_get_rx_freq_info);
++
+ int mt76_connac2_mac_fill_rx_rate(struct mt76_dev *dev,
+ 				  struct mt76_rx_status *status,
+ 				  struct ieee80211_supported_band *sband,
+diff -ruN /home/khris972/dl-kernel/mt76-lot-20261210/cur/mt7915/mac.c /home/khris972/dl-kernel/mt76-lot-20261210/next/mt7915/mac.c
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -343,8 +343,8 @@
+ 		mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
+ 	}
+ 
+-	status->freq = mphy->chandef.chan->center_freq;
+-	status->band = mphy->chandef.chan->band;
++	mt76_connac_get_rx_freq_info(mphy, status,
++				     FIELD_GET(MT_RXD3_NORMAL_CH_FREQ, rxd3));
+ 	if (status->band == NL80211_BAND_5GHZ)
+ 		sband = &mphy->sband_5g.sband;
+ 	else if (status->band == NL80211_BAND_6GHZ)

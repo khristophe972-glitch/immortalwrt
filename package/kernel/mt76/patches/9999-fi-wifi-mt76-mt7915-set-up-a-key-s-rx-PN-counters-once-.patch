@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 15:54:13 +0000
+Subject: [PATCH] wifi: mt76: mt7915: set up a key's rx PN counters once the
+ firmware has it
+
+The rx PN counters are the wcid's, not the key's. mt7915_set_key() set
+them up for the new key before sending it to the firmware, and the
+hardware decrypts with the old key until the firmware installs the new
+one. In an in-place PTK rekey (mt7915 advertises
+NL80211_EXT_FEATURE_CAN_REPLACE_PTK0) a frame decrypted with the old key
+in that time takes the counters back up to the old key's PNs, after
+which every frame under the new key, whose PNs start again from 1, is
+dropped as a replay until the station reconnects.
+
+Set the counters up after the firmware has the key. A frame under the
+new key that arrives before that is checked against the old counters
+and dropped, for that moment only. A frame of the old key decrypted
+before the install but checked after the setup can still do the same,
+in a much shorter window; the descriptor doesn't say which key decrypted
+a frame.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/main.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/main.c
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -449,10 +449,20 @@
+ 		goto out;
+ 	}
+ 
+-	mt76_wcid_key_setup(&dev->mt76, wcid, key);
++	/*
++	 * The rx PN counters are the wcid's, not the key's, and the hardware
++	 * decrypts with the old key until the firmware has the new one: a
++	 * frame it decrypted in between, checked after the counters were set
++	 * up for the new key, would take them back to the old key's PNs, and
++	 * every frame under the new key would then be dropped as a replay
++	 * (an in-place PTK rekey, NL80211_EXT_FEATURE_CAN_REPLACE_PTK0). So
++	 * they're set up once the firmware has the key: what arrives under it
++	 * before that is checked against the old counters, and dropped.
++	 */
+ 	err = mt76_connac_mcu_add_key(&dev->mt76, vif, NULL,
+ 				      key, MCU_EXT_CMD(STA_REC_UPDATE),
+ 				      &msta->wcid, cmd);
++	mt76_wcid_key_setup(&dev->mt76, wcid, key);
+ out:
+ 	mutex_unlock(&dev->mt76.mutex);
+ 

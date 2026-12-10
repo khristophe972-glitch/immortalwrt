@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:38:24 +0000
+Subject: [PATCH] wifi: mt76: frames in front of a disconnect frame don't wait
+ for a dozing station
+
+A deauth or disassoc to a dozing station goes to the hardware at once,
+on BE, past the hold of one frame per AC: waiting, it would be looked at
+again after hostapd has disassociated the station, and take the PS queue
+(ALTX), which a dozing station misses. That only held for a disconnect
+frame at the head of the wcid's pending list. Behind a held frame (a
+bufferable management frame, or hostapd's own inactivity poll, whose
+silence is why it disconnects the station) it waited with it, and went
+out on the PS queue after all.
+
+A frame with a disconnect frame behind it is no longer held: they go to
+the hardware in their order, each on its queue, and the hardware holds
+them for the station. What comes after the disconnect frame still waits.
+
+A stopped BE ring still makes it wait, for as long as the ring is
+stopped.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/tx.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/tx.c
+--- a/tx.c
++++ b/tx.c
+@@ -1529,6 +1529,58 @@
+ 	return MT_TXQ_BE;
+ }
+ 
++/*
++ * The hardware queue for a frame on one of a wcid's pending lists: its own
++ * AC's, the PS queue (ALTX) for a management frame the hardware shouldn't
++ * hold for a dozing station, or best effort for a disconnect frame
++ * (mt76_tx_disconnect_qid(), which also remaps the frame; *@disconnect).
++ */
++static int
++mt76_tx_pending_qid(struct mt76_dev *dev, struct mt76_wcid *wcid,
++		    struct sk_buff_head *head, struct sk_buff *skb,
++		    bool *disconnect)
++{
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++	*disconnect = false;
++	if (!(dev->drv->drv_flags & MT_DRV_HW_MGMT_TXQ) ||
++	    (info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) ||
++	    ieee80211_is_data_present(hdr->frame_control))
++		return skb_get_queue_mapping(skb);
++
++	if (!(wcid->tx_info & MT_WCID_TX_INFO_SET) ||
++	    !mt76_tx_ps_bufferable(dev, wcid, skb) ||
++	    head == &wcid->tx_offchannel)
++		return MT_TXQ_PSD;
++
++	if (mt76_tx_disconnect_bufferable(dev, wcid, skb)) {
++		*disconnect = true;
++		return mt76_tx_disconnect_qid(skb);
++	}
++
++	if (ieee80211_is_deauth(hdr->frame_control))
++		return MT_TXQ_PSD;
++
++	return skb_get_queue_mapping(skb);
++}
++
++/* whether a disconnect frame waits behind @skb on a wcid's pending list */
++static bool
++mt76_tx_pending_disconnect(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			   struct sk_buff_head *head, struct sk_buff *skb)
++{
++	bool disconnect;
++
++	while ((skb = skb_peek_next(skb, head)) != NULL) {
++		mt76_tx_pending_qid(dev, wcid, head, skb, &disconnect);
++		if (disconnect)
++			return true;
++	}
++
++	return false;
++}
++
+ static int
+ mt76_txq_schedule_pending_wcid(struct mt76_phy *phy, struct mt76_wcid *wcid,
+ 			       struct sk_buff_head *head)
+@@ -1541,27 +1593,10 @@
+ 
+ 	spin_lock(&head->lock);
+ 	while ((skb = skb_peek(head)) != NULL) {
+-		struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
+-		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+-		int qid = skb_get_queue_mapping(skb);
+-		bool disconnect = false;
+-
+-		if ((dev->drv->drv_flags & MT_DRV_HW_MGMT_TXQ) &&
+-		    !(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
+-		    !ieee80211_is_data_present(hdr->frame_control)) {
+-			if (!(wcid->tx_info & MT_WCID_TX_INFO_SET) ||
+-			    !mt76_tx_ps_bufferable(dev, wcid, skb) ||
+-			    head == &wcid->tx_offchannel) {
+-				qid = MT_TXQ_PSD;
+-			} else if (mt76_tx_disconnect_bufferable(dev, wcid,
+-								 skb)) {
+-				qid = mt76_tx_disconnect_qid(skb);
+-				disconnect = true;
+-			} else if (ieee80211_is_deauth(hdr->frame_control)) {
+-				qid = MT_TXQ_PSD;
+-			}
+-		}
++		bool disconnect;
++		int qid;
+ 
++		qid = mt76_tx_pending_qid(dev, wcid, head, skb, &disconnect);
+ 		q = phy->q_tx[qid];
+ 		if (mt76_txq_stopped(q) || test_bit(MT76_RESET, &phy->state)) {
+ 			ret = -1;
+@@ -1572,13 +1607,19 @@
+ 		 * Held, a frame that stays in its AC queue (a poll, a
+ 		 * bufferable management frame) waits like data: the rest of
+ 		 * this list goes once the station's frame in flight is done.
+-		 * A disconnect frame doesn't wait (mt76_tx_disconnect_qid()).
++		 * A disconnect frame doesn't wait (mt76_tx_disconnect_qid()),
++		 * and neither does what is in front of one: held there, the
++		 * disconnect frame behind it would be looked at again only
++		 * after hostapd has disassociated the station, and take the
++		 * PS queue after all. The frames go to the hardware in their
++		 * order, which holds them for the station.
+ 		 */
+ 		sta = wcid_to_sta(wcid);
+ 		if (qid < MT_TXQ_PSD && sta && !disconnect &&
+ 		    (dev->drv->drv_flags & MT_DRV_HW_PS_BUFFERING) &&
+ 		    test_bit(MT_WCID_FLAG_PS, &wcid->flags) &&
+-		    mt76_tx_ps_busy(phy, wcid, mt76_sta_ac_txq(sta, qid)))
++		    mt76_tx_ps_busy(phy, wcid, mt76_sta_ac_txq(sta, qid)) &&
++		    !mt76_tx_pending_disconnect(dev, wcid, head, skb))
+ 			break;
+ 
+ 		__skb_unlink(skb, head);

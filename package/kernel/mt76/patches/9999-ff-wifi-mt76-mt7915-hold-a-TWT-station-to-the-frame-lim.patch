@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Felix Fietkau <nbd@nbd.name>
+Date: Sun, 22 Nov 2026 18:30:33 +0100
+Subject: [PATCH] wifi: mt76: mt7915: hold a TWT station to the frame limit of
+ WA
+
+At a TWT agreement add, WM sends a PS sync event with a limit of frames
+in flight. The WA firmware of mt7986 and mt7981 then drops each host
+frame of the station above that limit. mt7915_mcu_rx_ps_sync() ignores
+the limit, so a TWT station loses frames under load.
+
+Hold the frames in flight of the station at that limit until WA clears
+its state: at the delete of the last TWT flow, a PS leave, an accepted
+STA_REC_BASIC and an L1 recovery. Frames already in the DMA ring at the
+add can still drop, and tokens that WA never reports free leak the
+count.
+
+Also name the field of the event after its use.
+
+Fixes: 99ad32a4ca3a ("mt76: mt7915: add support for MT7986")
+Signed-off-by: Felix Fietkau <nbd@nbd.name>
+[adapted to the fork's PS sync handler, which reads the v2 layout by its
+length and decides the hold of a TWT station by its agreements: the limit
+is set and cleared there, and the hold stays the fork's; the L1 recovery
+clears it in mt7915_mac_ps_release()]
+(cherry picked from commit cb8ed6b56135bbaef7997cc4f5f5becc4e78c974)
+---
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/mac.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/mac.c
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1706,6 +1706,10 @@
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.wcid); i++) {
+ 		struct mt76_wcid *wcid = rcu_dereference(dev->mt76.wcid[i]);
+ 
++		/* nor at a limit of frames in flight: WA starts over */
++		if (wcid)
++			mt76_wcid_tx_limit_set(&dev->mt76, wcid, 0);
++
+ 		if (wcid && wcid->sta)
+ 			mt7915_mcu_sta_ps_wake(dev, container_of(wcid,
+ 							struct mt7915_sta,
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/mcu.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/mcu.c
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -713,10 +713,11 @@
+ static void
+ mt7915_mcu_rx_ps_sync(struct mt7915_dev *dev, struct sk_buff *skb)
+ {
++	struct mt7915_mcu_ps_notify_v2 *p2 = (void *)skb->data;
+ 	struct mt7915_mcu_ps_notify *p = (void *)skb->data;
+ 	struct mt76_wcid *wcid;
+-	u16 wcid_idx;
+-	bool dozing;
++	u16 wcid_idx, limit;
++	bool dozing, v2;
+ 
+ 	if (!pskb_may_pull(skb, offsetofend(struct mt7915_mcu_ps_notify,
+ 					    wtbl_higher)))
+@@ -725,16 +726,32 @@
+ 	/* the 2026-05 firmware's longer layout has the flag at byte 6, where
+ 	 * byte 1 is always 0; the WTBL index bytes stay where they were
+ 	 */
+-	if (skb->len >= sizeof(struct mt7915_mcu_ps_notify_v2))
+-		dozing = ((struct mt7915_mcu_ps_notify_v2 *)p)->ps_bit;
+-	else
++	v2 = skb->len >= sizeof(*p2);
++	if (v2) {
++		dozing = p2->ps_bit;
++		limit = le16_to_cpu(p2->limit);
++	} else {
+ 		dozing = p->ps_bit;
++		limit = p->limit;
++	}
+ 
+ 	wcid_idx = p->wtbl_lower | (p->wtbl_higher << 8);
+ 	wcid = mt76_wcid_ptr(dev, wcid_idx);
+ 	if (!wcid || !wcid_to_sta(wcid))
+ 		return;
+ 
++	/* The WA firmware of mt7986 and mt7981 drops each host frame of a
++	 * TWT station above the limit that WM sends at the agreement add,
++	 * until a PS leave clears it. A dozing station keeps its limit.
++	 */
++	if (limit == MT7915_PS_LIMIT_TWT || limit == MT7915_PS_LIMIT_TWT_MANY) {
++		if (v2)
++			mt76_wcid_tx_limit_set(&dev->mt76, wcid,
++					       dozing ? limit : 0);
++	} else if (!dozing) {
++		mt76_wcid_tx_limit_set(&dev->mt76, wcid, 0);
++	}
++
+ 	mt7915_mcu_sta_ps_set(dev, container_of(wcid, struct mt7915_sta, wcid),
+ 			      dozing);
+ }
+@@ -2275,9 +2292,17 @@
+ 
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_EXT_CMD(STA_REC_UPDATE), true);
+-	if (ret || conn_state == CONN_STATE_DISCONNECT)
++	if (ret)
+ 		return ret;
+ 
++	/* an accepted STA_REC_BASIC clears the state WA holds for the station
++	 * (its own entry: @wcid can be a copy, mt7915_sta_wed_set_4addr())
++	 */
++	mt76_wcid_tx_limit_set(&dev->mt76, &msta->wcid, 0);
++
++	if (conn_state == CONN_STATE_DISCONNECT)
++		return 0;
++
+ 	mt7915_mcu_add_group(dev, vif, sta);
+ 
+ 	return 0;
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/mcu.h /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/mcu.h
+--- a/mt7915/mcu.h
++++ b/mt7915/mcu.h
+@@ -60,7 +60,7 @@
+ 	u8 wtbl_lower;
+ 	u8 ps_bit;
+ 	u8 wtbl_higher;
+-	u8 rsv;
++	u8 limit;
+ } __packed;
+ 
+ /* the same event from the 2026-05 firmware: 16-bit fields, the flag later */
+@@ -71,11 +71,17 @@
+ 	u8 rsv0;
+ 	u8 wtbl_higher;
+ 	u8 rsv1;
+-	__le16 rsv2;
++	__le16 limit;
+ 	u8 ps_bit;
+ 	u8 rsv3;
+ } __packed;
+ 
++/* the limit of frames in flight that WM sends at a TWT agreement add */
++enum {
++	MT7915_PS_LIMIT_TWT_MANY = 0x08,
++	MT7915_PS_LIMIT_TWT = 0x80,
++};
++
+ struct mt7915_mcu_rdd_report {
+ 	struct mt76_connac2_mcu_rxd_hdr rxd;
+ 
+diff -ruN -x '*.orig' -x '*.rej' /home/khris972/dl-kernel/mt76-lot-20261210/fix3/prev/mt7915/mmio.c /home/khris972/dl-kernel/mt76-lot-20261210/fix3/next/mt7915/mmio.c
+--- a/mt7915/mmio.c
++++ b/mt7915/mmio.c
+@@ -986,6 +986,7 @@
+ 		.drv_flags = MT_DRV_TXWI_NO_FREE | MT_DRV_HW_MGMT_TXQ |
+ 			     MT_DRV_AMSDU_OFFLOAD |
+ 			     MT_DRV_HW_PS_BUFFERING |
++			     MT_DRV_TX_INFLIGHT_LIMIT |
+ 			     MT_DRV_RX_MGMT_PN_GAPS,
+ 		.survey_flags = SURVEY_INFO_TIME_TX |
+ 				SURVEY_INFO_TIME_RX |
