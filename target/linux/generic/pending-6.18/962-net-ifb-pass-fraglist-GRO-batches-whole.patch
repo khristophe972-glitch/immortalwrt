@@ -1,0 +1,42 @@
+From: MilkFlint <milkflint@localhost>
+Date: Thu, 29 Oct 2026 19:00:00 +0000
+Subject: [PATCH] net: ifb: pass fraglist GRO batches whole
+
+ifb offers plain GSO (NETIF_F_GSO_SOFTWARE) but not NETIF_F_GSO_FRAGLIST,
+so validate_xmit_skb() splits every fraglist GRO batch (rx-gro-list) into
+its packets as it leaves ifb's qdisc. Everything ifb hands back (its
+netfilter ingress hook and the flowtable, forwarding, the bridge) then
+runs once per packet, where a plain GRO batch passes ifb whole and takes
+one pass.
+
+Offer NETIF_F_GSO_FRAGLIST too: a fraglist batch is split where its way
+out needs it, as a plain one is. The forwarding the batch's head gets
+then has to reach its members when it is split: 714 gives them the head's
+TTL and TOS.
+
+Signed-off-by: MilkFlint <milkflint@localhost>
+---
+Ported from OddBlueDog/openwrt milkflint-25.12 (pending-6.12/713-...);
+no upstream equivalent. KUnit hunks dropped (drivers/net/ifb_test.c,
+CONFIG_KUNIT unset here). The original text says "the next patch"; here
+the companion is 714 (already applied). Anchors rebased on 6.18.66 with
+the fork's series (18 lines of drift).
+
+--- a/drivers/net/ifb.c
++++ b/drivers/net/ifb.c
+@@ -328,8 +328,15 @@
+ 	.get_ethtool_stats	= ifb_get_ethtool_stats,
+ };
+
++/* NETIF_F_GSO_FRAGLIST: a fraglist GRO batch (rx-gro-list) passes whole,
++ * as a plain GRO batch does, rather than being split into its packets on
++ * the way out of ifb's qdisc. What ifb hands back (to the flowtable,
++ * forwarding and the bridge) then takes one pass per batch, and the
++ * batch is split where its way out needs it.
++ */
+ #define IFB_FEATURES (NETIF_F_HW_CSUM | NETIF_F_SG  | NETIF_F_FRAGLIST	| \
+-		      NETIF_F_GSO_SOFTWARE | NETIF_F_GSO_ENCAP_ALL	| \
++		      NETIF_F_GSO_SOFTWARE | NETIF_F_GSO_FRAGLIST	| \
++		      NETIF_F_GSO_ENCAP_ALL				| \
+ 		      NETIF_F_HIGHDMA | NETIF_F_HW_VLAN_CTAG_TX		| \
+ 		      NETIF_F_HW_VLAN_STAG_TX)
