@@ -1,0 +1,66 @@
+From: MilkFlint <milkflint@localhost>
+Date: Fri, 4 Dec 2026 12:00:00 +0000
+Subject: [PATCH] net: ifb: what the netfilter ingress hook forwards leaves
+ without ifb's skips
+
+ifb hands back what its qdisc sends with two skips set for the receive
+path: tc_skip_classify, so the device's tc ingress doesn't redirect it to
+ifb again, and the netfilter egress skip. 960 runs the device's netfilter
+ingress hook on it first, so a flowtable there can take shaped traffic
+onto its fast path, and the hook ran with both skips still set. What the
+flowtable forwarded then left by another device carrying them: the first
+tc filter with actions on its way out let it by without acting
+(tcf_action_exec() reads the skip as "ifb's own packet coming back"). A
+LAN port's filter that redirects a device's downloads to an ifb of its
+own, to hold them to a speed limit, let every download the WAN's shaping
+had shaped through, once software flow offloading took the connection on.
+
+The hook now runs without the skips, and they're set again when it gives
+the packet back for the receive path.
+
+Signed-off-by: MilkFlint <milkflint@localhost>
+---
+Ported from OddBlueDog/openwrt milkflint-25.12 (pending-6.12/724-...);
+no upstream equivalent, companion of 960. KUnit hunks dropped
+(drivers/net/ifb_test.c, CONFIG_KUNIT unset here). One comment adapted:
+the source says "the skips ifb_deliver() set", but ifb_deliver() comes
+from 722 (not ported); here the receive path (the tasklet) sets them.
+Anchors rebased on 6.18.66 with the fork's series.
+
+--- a/drivers/net/ifb.c
++++ b/drivers/net/ifb.c
+@@ -92,6 +92,14 @@
+  * can still take shaped traffic onto its fast path. It can't send the packet
+  * round again: netfilter's fwd and dup don't mark it redirected, and
+  * ifb_xmit() drops what isn't. Below zero: the hook took or dropped it.
++ *
++ * The skips the receive path set are for that path. What the hook
++ * forwards itself (the flowtable's fast path) leaves by another device,
++ * whose tc must see it: with tc_skip_classify still set, the first tc
++ * filter with actions on its way out (a LAN port's redirect to its own
++ * ifb, say) would let it by unseen, as if it were that ifb's own. So the
++ * hook runs without them, and they're set again for the receive path when
++ * it gives the packet back.
+  */
+ static int ifb_nf_ingress(struct sk_buff *skb)
+ {
+@@ -101,9 +109,19 @@
+ 		return 0;
+
+ 	skb_reset_network_header(skb);
++#ifdef CONFIG_NET_CLS_ACT
++	skb->tc_skip_classify = 0;
++#endif
++	nf_skip_egress(skb, false);
+ 	rcu_read_lock();
+ 	ret = nf_hook_ingress(skb);
+ 	rcu_read_unlock();
++	if (ret >= 0) {
++#ifdef CONFIG_NET_CLS_ACT
++		skb->tc_skip_classify = 1;
++#endif
++		nf_skip_egress(skb, true);
++	}
+ 	return ret;
+ }
+

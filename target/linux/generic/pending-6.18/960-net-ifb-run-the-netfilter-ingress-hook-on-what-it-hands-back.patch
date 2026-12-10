@@ -1,0 +1,65 @@
+From: MilkFlint <milkflint@localhost>
+Date: Fri, 23 Oct 2026 12:30:00 +0100
+Subject: [PATCH] net: ifb: run the netfilter ingress hook on what it hands
+ back
+
+Ingress shaping redirects a packet to ifb from its device's tc ingress,
+which runs before the device's netfilter ingress hook, and the receive
+path skips both for what ifb hands back (tc_skip_classify). A flowtable's
+fast path, which lives on that hook, so never saw shaped traffic: with
+sqm-scripts' ifb shaping, software flow offloading only ever offloaded
+uploads, and every download took the slow path.
+
+Run the device's netfilter ingress hook on the packet before handing it
+back, when the device has one. It can't send the packet round again:
+netfilter's fwd and dup don't mark it redirected, and ifb_xmit() drops
+what isn't. Without a hook nothing changes.
+
+Signed-off-by: MilkFlint <milkflint@localhost>
+---
+Ported from OddBlueDog/openwrt milkflint-25.12 (pending-6.12/708-...);
+no upstream equivalent (the author identity is fictional, as in the
+source tree). KUnit hunks dropped: CONFIG_IFB_KUNIT_TEST Kconfig entry,
+drivers/net/ifb_test.c and the trailing #include are not taken, since
+CONFIG_KUNIT is not set in this tree. Anchors rebased on 6.18.66 with the
+fork's series (2 lines of drift above the first hunk).
+
+--- a/drivers/net/ifb.c
++++ b/drivers/net/ifb.c
+@@ -86,6 +86,27 @@
+ 	u64_stats_update_end(&stats->sync);
+ }
+
++/* tc's ingress redirected the packet here before its device's netfilter
++ * ingress hook saw it, and the receive path skips both for what ifb hands
++ * back (tc_skip_classify). Run that hook now, so a flowtable on the device
++ * can still take shaped traffic onto its fast path. It can't send the packet
++ * round again: netfilter's fwd and dup don't mark it redirected, and
++ * ifb_xmit() drops what isn't. Below zero: the hook took or dropped it.
++ */
++static int ifb_nf_ingress(struct sk_buff *skb)
++{
++	int ret;
++
++	if (!nf_hook_ingress_active(skb))
++		return 0;
++
++	skb_reset_network_header(skb);
++	rcu_read_lock();
++	ret = nf_hook_ingress(skb);
++	rcu_read_unlock();
++	return ret;
++}
++
+ static void ifb_ri_tasklet(struct tasklet_struct *t)
+ {
+ 	struct ifb_q_private *txp = from_tasklet(txp, t, ifb_tasklet);
+@@ -128,6 +149,8 @@
+ 			dev_queue_xmit(skb);
+ 		} else {
+ 			skb_pull_rcsum(skb, skb->mac_len);
++			if (ifb_nf_ingress(skb) < 0)
++				continue;
+ 			netif_receive_skb(skb);
+ 		}
+ 	}
