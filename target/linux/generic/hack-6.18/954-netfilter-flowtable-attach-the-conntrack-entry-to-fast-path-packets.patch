@@ -1,0 +1,91 @@
+netfilter: flowtable: attach the conntrack entry to fast path packets
+
+A packet the slow path forwards leaves with its conntrack entry attached;
+one the flowtable's software fast path forwards leaves with none. What
+comes after the flowtable then has to look the entry up from the packet's
+own tuple, and after NAT that tuple is in neither of the entry's
+directions. sch_cake's nat mode does that lookup to tell the LAN hosts
+behind masquerade apart: with uploads offloaded, every one of them looked
+like the router's own address, and dual-srchost, srchost and
+triple-isolate lost their per-host fairness on the WAN port (two hosts
+with 1 and 4 TCP flows got 20/80 instead of 50/50).
+
+Attach the flow's entry, established in its direction, as act_ct's flow
+table does, unless the packet already has conntrack state. It costs a
+reference taken and dropped per packet, as on the slow path.
+
+From MilkFlint (OddBlueDog/openwrt, milkflint-25.12) pending-6.12 patch
+"707-netfilter-flowtable-attach-the-conntrack-entry-to-fast-path-packets".
+Ported onto 6.18.66 in generic-hack (after 953; the anchors are exact
+only there: in pending the hunks need fuzz and 953 loses its own). All
+hunks apply at 0 offset and 0 fuzz. Their KUnit hunks are dropped:
+net/netfilter/nf_flow_table_ip_test.c does not exist in 6.18 and
+CONFIG_KUNIT is not set here.
+
+Observable, under SFO with cake nat mode: two LAN addresses uploading,
+one with 1 TCP flow and one with 4, share the WAN rate per host (about
+50/50) instead of per flow (20/80, every host looking like the router).
+
+Reserves: (a) IPv4 flows the bridge fast path carries (675-15 rejects
+their NAT) also get the entry, one atomic per packet without a reader on
+that path -- cost only; (b) ctinfo is ESTABLISHED where act_ct says NEW
+until IPS_SEEN_REPLY, no effect on the one reader (sch_cake); (c) no
+upstream equivalent up to v7.4-rc6 -- re-validate at every kernel bump.
+
+Signed-off-by: MilkFlint <milkflint@localhost>
+---
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -16,6 +16,7 @@
+ #include <net/ip6_route.h>
+ #include <net/neighbour.h>
+ #include <net/netfilter/nf_flow_table.h>
++#include <net/netfilter/nf_conntrack.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
+ /* For layer 4 checksum field offset. */
+ #include <linux/tcp.h>
+@@ -462,6 +463,26 @@
+ 		nf_ct_dscp_learn(flow->ct, (enum ip_conntrack_dir)dir, dsfield);
+ }
+ 
++
++/* The slow path forwards a packet with its conntrack entry attached: give
++ * one that takes the fast path the same, as act_ct's flow table does. What
++ * comes after can't always look the entry up again: after NAT the packet's
++ * own tuple is in neither of its directions. sch_cake's nat mode, which
++ * tells the LAN hosts behind masquerade apart by the entry, would otherwise
++ * see every upload as coming from the router's own address.
++ */
++static void nf_flow_skb_set_ct(struct sk_buff *skb,
++			       const struct flow_offload *flow,
++			       enum flow_offload_tuple_dir dir)
++{
++	if (skb->_nfct)
++		return;
++
++	nf_conntrack_get(&flow->ct->ct_general);
++	nf_ct_set(skb, flow->ct, dir == FLOW_OFFLOAD_DIR_ORIGINAL ?
++		  IP_CT_ESTABLISHED : IP_CT_ESTABLISHED_REPLY);
++}
++
+ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 				   struct nf_flowtable *flow_table,
+ 				   struct flow_offload_tuple_rhash *tuplehash,
+@@ -532,6 +553,8 @@
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
+ 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
+ 
++	nf_flow_skb_set_ct(skb, flow, dir);
++
+ 	nf_flow_upper_stats_add(dev_net(ctx->in), &tuplehash->tuple, true,
+ 				skb->len);
+ 	/* A NEIGH flow transmits on the upper device, which counts itself. */
+@@ -851,6 +874,8 @@
+ 	if (flow_table->flags & NF_FLOWTABLE_COUNTER)
+ 		nf_ct_acct_update(flow->ct, tuplehash->tuple.dir, skb->len);
+ 
++	nf_flow_skb_set_ct(skb, flow, dir);
++
+ 	nf_flow_upper_stats_add(dev_net(ctx->in), &tuplehash->tuple, true,
+ 				skb->len);
+ 	/* A NEIGH flow transmits on the upper device, which counts itself. */

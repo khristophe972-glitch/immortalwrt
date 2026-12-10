@@ -1,0 +1,80 @@
+netfilter: flowtable: attach the conntrack entry only where it is read
+
+707 gives every packet the fast path forwards its conntrack entry, for
+sch_cake's nat mode. Each costs an atomic reference taken there, one more
+for every segment the packet is split into (skb_segment_list() copies the
+entry with a reference of its own) and one dropped wherever each segment
+is freed, often on another CPU. A fast download makes that hundreds of
+thousands of atomics a second, and nothing reads most of them:
+sch_cake's nat mode, the entry's one reader after the flowtable, looks at
+IPv4 only, and only needs the entry where NAT put the router's address in
+a packet's source, on its way out. A download is shaped before the
+flowtable (ifb), and nothing on the LAN side reads the entry.
+
+Attach it to IPv4 packets whose source NAT rewrote (a masqueraded upload,
+a port forward's reply) and to those of flows without NAT, where
+sch_cake's own lookup would cost more than the reference. IPv6 packets and
+IPv4 ones whose destination NAT rewrote (a masqueraded download, a port
+forward's request) go without it.
+
+From MilkFlint (OddBlueDog/openwrt, milkflint-25.12) pending-6.12 patch
+"709-netfilter-flowtable-attach-the-conntrack-entry-only-where-it-is-read".
+Ported onto 6.18.66 after 707, in generic-hack after 953: hunks at
+0 offset and 0 fuzz. Their KUnit hunks are dropped as in 707.
+
+Reserve: the predicate has no ctx->bridge, so IPv4 bridge flows (which
+675-15 keeps NAT-free) get the entry in both directions without a reader
+-- cost only, as in 707.
+
+Signed-off-by: MilkFlint <milkflint@localhost>
+---
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -464,8 +464,37 @@
+ }
+ 
+ 
++/* Whether a packet the fast path forwards gets its conntrack entry. Each one
++ * costs an atomic reference here, another for every segment the packet is
++ * split into, and one dropped wherever each is freed, often on another CPU.
++ * The entry's one reader after the flowtable is sch_cake's nat mode, which
++ * reads IPv4 only, for the address NAT put in the source of a packet on its
++ * way out. So IPv6 doesn't get it, nor does an IPv4 packet whose destination
++ * NAT rewrote (a masqueraded download, a port forward's request): it is on
++ * its way in to the host behind NAT. A flow without NAT keeps it, as
++ * sch_cake would otherwise look the entry up itself, which costs more.
++ */
++static bool nf_flow_skb_wants_ct(const struct flow_offload *flow,
++				 enum flow_offload_tuple_dir dir)
++{
++	bool snat = test_bit(NF_FLOW_SNAT, &flow->flags);
++	bool dnat = test_bit(NF_FLOW_DNAT, &flow->flags);
++	bool orig = dir == FLOW_OFFLOAD_DIR_ORIGINAL;
++
++	if (flow->tuplehash[dir].tuple.l3proto != NFPROTO_IPV4)
++		return false;
++
++	/* the source rewritten: a masqueraded upload, a port forward's reply */
++	if (orig ? snat : dnat)
++		return true;
++
++	/* the destination rewritten: on its way in to the host behind NAT */
++	return !(orig ? dnat : snat);
++}
++
+ /* The slow path forwards a packet with its conntrack entry attached: give
+- * one that takes the fast path the same, as act_ct's flow table does. What
++ * one that takes the fast path the same where something after the flowtable
++ * reads it (nf_flow_skb_wants_ct()), as act_ct's flow table does. What
+  * comes after can't always look the entry up again: after NAT the packet's
+  * own tuple is in neither of its directions. sch_cake's nat mode, which
+  * tells the LAN hosts behind masquerade apart by the entry, would otherwise
+@@ -475,7 +504,7 @@
+ 			       const struct flow_offload *flow,
+ 			       enum flow_offload_tuple_dir dir)
+ {
+-	if (skb->_nfct)
++	if (skb->_nfct || !nf_flow_skb_wants_ct(flow, dir))
+ 		return;
+ 
+ 	nf_conntrack_get(&flow->ct->ct_general);
