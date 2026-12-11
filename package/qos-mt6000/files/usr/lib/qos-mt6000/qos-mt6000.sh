@@ -142,6 +142,24 @@ is_uint() {
 	return 0
 }
 
+# Etat ECN reel d'une direction. Les filtres d'effacement sont la seule trace
+# lisible : `clear` pose DEUX filtres (prio 1 ip u32, prio 2 ipv6 matchall),
+# `keep` n'en pose aucun, `partial` n'est pas un etat applique et sera
+# rapporte comme un ecart.
+ecn_live() {
+	local out n1=0 n2=0
+	out=$("$TC" filter show dev "$DEV" "$1" 2> /dev/null)
+	printf '%s\n' "$out" | grep -q 'pref 1 ' && n1=1
+	printf '%s\n' "$out" | grep -q 'pref 2 ' && n2=1
+	if [ $n1 -eq 1 ] && [ $n2 -eq 1 ]; then
+		echo clear
+	elif [ $n1 -eq 0 ] && [ $n2 -eq 0 ]; then
+		echo keep
+	else
+		echo partial
+	fi
+}
+
 is_int() {
 	case "$1" in
 	-*) is_uint "${1#-}" ;;
@@ -662,7 +680,7 @@ problem() {
 # ecrit, aucun debugfs ecrit, aucun verrou pris (une lecture pendant un start
 # peut voir l'instant d'avant ou d'apres, jamais un etat arme).
 do_stats() {
-	local root kind sep k v f st q actual exp
+	local root kind sep k v f st q actual exp ecn_eg ecn_ig
 	local ifb_present=false ifb_up=false ifb_cake=false ifb_ingress=false ifb_clsact=false mirred=false
 	load_config
 	PROBLEMS=
@@ -739,8 +757,27 @@ do_stats() {
 		esac
 	fi
 	"$TC" filter show dev "$DEV" ingress 2> /dev/null | grep -q "mirred.*$IFB" && mirred=true
+	ecn_eg=$(ecn_live egress)
+	ecn_ig=$(ecn_live ingress)
 
-	printf ',"ifb":{"present":%s,"up":%s,"cake":%s,"cake_ingress":%s,"clsact":%s},"mirred":%s},' \
+	printf ',"ecn":{"egress":%s,"ingress":%s},"knobs_all":{' \
+		"$(json_string "$ecn_eg")" "$(json_string "$ecn_ig")"
+	sep=
+	for f in "$DEBUGFS"/*; do
+		[ -f "$f" ] && [ -r "$f" ] || continue
+		k=${f##*/}
+		[ "$k" = stats ] && continue
+		v=$(head -c 32 "$f" 2> /dev/null | tr -d '\n')
+		# Ne garder que les scalaires numeriques : le dossier cache aussi des
+		# vues (regidx, radar_trigger, ...) qui ne sont pas des knobs.
+		case "$v" in
+		'' | *[!0-9-]*) continue ;;
+		esac
+		[ ${#v} -le 20 ] || continue
+		printf '%s%s:%s' "$sep" "$(json_string "$k")" "$(json_string "$v")"
+		sep=,
+	done
+	printf '},"ifb":{"present":%s,"up":%s,"cake":%s,"cake_ingress":%s,"clsact":%s},"mirred":%s},' \
 		"$ifb_present" "$ifb_up" "$ifb_cake" "$ifb_ingress" "$ifb_clsact" "$mirred"
 
 	# --- ecarts configuration <-> etat reel ---------------------------
@@ -757,6 +794,13 @@ do_stats() {
 		case "$kind" in
 		cake | cake_mq) problem "qdisc $kind present alors que enabled=0" ;;
 		esac
+	fi
+	# L'ECN n'a pas d'etat dans la qdisc : les filtres sont la seule trace.
+	if [ "$ENABLED" = 1 ]; then
+		[ "$ecn_eg" = "$ECN_EG" ] ||
+			problem "ecn egress: config $ECN_EG, filtres $ecn_eg"
+		[ "$ecn_ig" = "$ECN_IG" ] ||
+			problem "ecn ingress: config $ECN_IG, filtres $ecn_ig"
 	fi
 	# Les knobs ne sont ecrits que pour cake_mq : comparer ailleurs serait un faux ecart.
 	if [ "$ENABLED" = 1 ] && [ "$(tc_kind "$QDISC")" = cake_mq ]; then

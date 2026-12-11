@@ -488,7 +488,8 @@ return view.extend({
 					[ _('Device'), c.device || '-', '-' ],
 					[ _('Bandwidth'), c.bandwidth || _('default'),
 					  bw ? bw : '-' ],
-					[ _('ECN'), _('out %s / in %s').format(c.ecn_egress, c.ecn_ingress), '-' ],
+					[ _('ECN'), _('out %s / in %s').format(c.ecn_egress, c.ecn_ingress),
+					  l.ecn ? _('out %s / in %s').format(l.ecn.egress, l.ecn.ingress) : '-' ],
 					[ _('QDMA TX moderation'),
 					  c.qdma_tx_dim == null ? '-' : c.qdma_tx_dim,
 					  l.qdma_tx_dim == null ? '-' : l.qdma_tx_dim ],
@@ -505,6 +506,19 @@ return view.extend({
 							var lv = k in knobsL ? knobsL[k] : '';
 							return [ k, cv === '' ? _('kernel default') : cv,
 							         lv === '' ? _('empty') : lv ];
+						})));
+				}
+
+				var knobsAll = (l.knobs_all && typeof(l.knobs_all) === 'object') ? l.knobs_all : {};
+				var extraKnobs = Object.keys(knobsAll).filter(function(k) {
+					return !(k in knobsC);
+				});
+
+				if (extraKnobs.length) {
+					out.push(E('h4', {}, _('Other cake_mq knobs (module defaults, not set by the service)')));
+					out.push(table([ _('Knob'), _('Live') ],
+						extraKnobs.map(function(k) {
+							return [ k, knobsAll[k] === '' ? _('empty') : knobsAll[k] ];
 						})));
 				}
 

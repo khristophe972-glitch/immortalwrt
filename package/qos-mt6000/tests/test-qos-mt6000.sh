@@ -36,10 +36,15 @@ fi
 if [ "$1 $2" = "filter show" ]; then
 	shift 2
 	dev=
+	dir=
 	while [ $# -gt 0 ]; do
-		[ "$1" = "dev" ] && dev=$2
+		case "$1" in
+		dev) dev=$2; shift 2; continue ;;
+		egress|ingress) dir=$1 ;;
+		esac
 		shift
 	done
+	[ -n "$dev" ] && [ -f "$QOS_T/filter.$dev.$dir" ] && { cat "$QOS_T/filter.$dev.$dir"; exit 0; }
 	[ -n "$dev" ] && [ -f "$QOS_T/filter.$dev" ] && cat "$QOS_T/filter.$dev"
 	exit 0
 fi
@@ -559,6 +564,46 @@ printf '1' > "$T/wnd"
 run stats
 expect_out '"problems":["wnd_clamp: attendu 0, reel 1"]' "un clamp arme sans cake-wnd est un ecart"
 expect_out '"wnd_clamp":1' "stats remonte la valeur du clamp"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+set_cfg ecn_ingress clear
+printf 'filter protocol ip pref 1 u32 chain 0\nfilter protocol ipv6 pref 2 matchall chain 0\n' > "$T/filter.eth1.ingress"
+run stats
+expect_out '"ecn":{"egress":"keep","ingress":"clear"}' "stats lit l ECN des filtres tc"
+expect_out '"problems":[]' "filtres presents = config clear : aucun ecart"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+set_cfg ecn_egress clear
+run stats
+expect_out 'ecn egress: config clear, filtres keep' "un ECN clear sans filtres est un ecart"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'filter protocol ip pref 1 u32 chain 0\n' > "$T/filter.eth1.egress"
+run stats
+expect_out 'ecn egress: config keep, filtres partial' "un seul filtre ne fait pas un clear : ecart nomme partial"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+run stats
+expect_out '"active_release":"' "stats expose les knobs hors configuration (knobs_all)"
+expect_out '"knobs_all":{' "stats expose le bloc knobs_all"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'not-a-number\n' > "$T/dbg/radar_trigger"
+run stats
+case "$OUT" in
+*'"radar_trigger"'*) ko "un fichier debugfs non numerique n'est pas un knob" ;;
+*) ok "un fichier debugfs non numerique n'est pas un knob" ;;
+esac
 teardown
 
 setup
