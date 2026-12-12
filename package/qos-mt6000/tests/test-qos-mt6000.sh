@@ -66,7 +66,20 @@ fi
 exit 1
 X
 	printf '#!/bin/sh\nexit 0\n' > "$T/bin/logger"
-	chmod +x "$T/bin/uci" "$T/bin/tc" "$T/bin/logger"
+	cat > "$T/bin/ip" <<'X'
+#!/bin/sh
+# -d link show dev <dev> : le cas fournit "$QOS_T/link.<dev>" s'il veut un
+# numtxqueues precis ; sinon rien (device inconnu de l'hote de test).
+while [ $# -gt 0 ]; do
+	case "$1" in
+	dev) dev=$2; shift 2; continue ;;
+	esac
+	shift
+done
+[ -n "$dev" ] && [ -f "$QOS_T/link.$dev" ] && cat "$QOS_T/link.$dev"
+exit 0
+X
+	chmod +x "$T/bin/uci" "$T/bin/tc" "$T/bin/logger" "$T/bin/ip"
 	for k in sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct flow_weight; do : > "$T/dbg/$k"; done
 	printf '0' > "$T/wnd"
 	printf '0' > "$T/dim"
@@ -81,7 +94,7 @@ X
 	echo "  action order 2: mirred (Egress Redirect to device ifb4eth1) stolen" >> "$T/filter.eth1"
 	echo "qdma_rl 24576 0 - Live 0x0000000000000000" > "$T/modules"
 	echo "mode=scheduler capped=1 rate_mbps=2300 writes=1 corrections=0" > "$T/qdma/reg"
-	export QOS_T="$T" QOS_TC="$T/bin/tc" QOS_UCI="$T/bin/uci" QOS_SYSNET="$T/sys" \
+	export QOS_T="$T" QOS_TC="$T/bin/tc" QOS_IP="$T/bin/ip" QOS_UCI="$T/bin/uci" QOS_SYSNET="$T/sys" \
 		QOS_DEBUGFS="$T/dbg" QOS_WND_PARAM="$T/wnd" QOS_MTK_DIM_PARAM="$T/dim" \
 		QOS_QDMA_PARAM="$T/qdma" QOS_PROC_MODULES="$T/modules" \
 		QOS_LOCKDIR="$T/lock" \
@@ -700,6 +713,42 @@ echo 'qos-mt6000.global.qdma_tx_dim=1' > "$T/uci.conf"
 run stats
 expect_out '"problems":[]' "qdma_tx_dim Y = 1 : aucun ecart"
 expect_out '"qdma_tx_dim":1' "le JSON live normalise le parametre bool"
+teardown
+
+echo "[files TX : cake_mq en exige au moins deux]"
+setup
+mkdir -p "$T/sys/eth1/queues/tx-0"
+run check
+expect_rc 1 "une seule file TX : refus avant tc"
+expect_out "cake_mq exige au moins 2 files TX" "le message nomme la cause"
+expect_no_tc "aucune commande tc n'est appelee"
+teardown
+
+setup
+echo "16: eth1: <BROADCAST> mtu 1500 numtxqueues 1 numrxqueues 16" > "$T/link.eth1"
+run check
+expect_rc 1 "numtxqueues 1 de ip -d link suffit a refuser"
+teardown
+
+setup
+mkdir -p "$T/sys/eth1/queues/tx-0" "$T/sys/eth1/queues/tx-1"
+run check
+expect_rc 0 "deux files TX : la pose est autorisee"
+expect_out "tc qdisc replace dev eth1 root cake_mq" "la commande de pose est affichee"
+teardown
+
+setup
+mkdir -p "$T/sys/ifb4eth1/queues/tx-0"
+echo 'qos-mt6000.global.device=ifb4eth1' > "$T/uci.conf"
+run check
+expect_rc 1 "device=ifb4eth1 a une file : refus (cas de l'ifb mono-file)"
+teardown
+
+setup
+mkdir -p "$T/sys/eth1/queues/tx-0"
+echo 'qos-mt6000.global.qdisc=cake' > "$T/uci.conf"
+run check
+expect_rc 0 "qdisc=cake simple : une file suffit, pas de refus"
 teardown
 
 echo "[usage]"

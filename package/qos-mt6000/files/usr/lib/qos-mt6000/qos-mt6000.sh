@@ -22,6 +22,7 @@
 # shellcheck disable=SC3043
 NAME=qos-mt6000
 TC=${QOS_TC:-tc}
+IP=${QOS_IP:-ip}
 UCI=${QOS_UCI:-uci}
 DEBUGFS=${QOS_DEBUGFS:-/sys/kernel/debug/cake_mq}
 # cake-wnd: module parameter of sch_cake (global, one per module, not per qdisc)
@@ -165,6 +166,39 @@ is_int() {
 	-*) is_uint "${1#-}" ;;
 	*) is_uint "$1" ;;
 	esac
+}
+
+# Files TX que le noyau expose pour $DEV : les repertoires queues/tx-N, puis
+# numtxqueues de `ip -d link` s'ils manquent (et on garde le plus petit, pour
+# ne pas promettre plus de files que le device n'en a). 0 = inconnu.
+tx_queue_count() {
+	local n=0 q d
+	for d in "$SYSNET/$DEV"/queues/tx-*; do
+		[ -d "$d" ] && n=$((n + 1))
+	done
+	q=$("$IP" -d link show dev "$DEV" 2> /dev/null |
+		sed -n 's/.*numtxqueues \([0-9][0-9]*\).*/\1/p' | head -n 1)
+	if is_uint "$q" && [ "$q" -gt 0 ]; then
+		if [ "$n" -eq 0 ] || [ "$q" -lt "$n" ]; then
+			n=$q
+		fi
+	fi
+	printf '%s\n' "$n"
+}
+
+# cake_mq decoupe son shaper par file TX (rate_bps / num_active_qs) : sur un
+# device a une seule file, sch_cake refuse la qdisc et `tc qdisc replace`
+# echoue. Le dire ici, avant tc, plutot que laisser echouer RTNETLINK.
+# Un compte inconnu (0) ne bloque pas : tc reste l'autorite.
+check_tx_queues() {
+	local n
+	[ "$(tc_kind "$QDISC")" = cake_mq ] || return 0
+	n=$(tx_queue_count)
+	if [ "$n" = 1 ]; then
+		log "cake_mq exige au moins 2 files TX : $DEV n'en expose qu'une, sch_cake refuserait la qdisc (aucune qdisc posee)"
+		return 1
+	fi
+	return 0
 }
 
 is_bool() {
@@ -478,6 +512,7 @@ do_start() {
 		log "interface $DEV absente, qdisc non modifie"
 		return 1
 	fi
+	check_tx_queues || return 1
 	# shellcheck disable=SC2086
 	if ! out=$("$TC" qdisc replace dev "$DEV" root "$(tc_kind "$QDISC")" $ARGS 2>&1); then
 		log "echec de tc qdisc replace : $out"
@@ -531,6 +566,7 @@ do_check() {
 	fi
 	validate || return 1
 	build_args
+	check_tx_queues || return 1
 	echo "tc qdisc replace dev $DEV root $(tc_kind "$QDISC") $ARGS"
 	[ -e "$WND_PARAM" ] && echo "printf '$([ "$QDISC" = cake-wnd ] && echo 1 || echo 0)' > $WND_PARAM"
 	[ -e "$MTK_DIM_PARAM" ] && echo "printf '$QDMA_DIM' > $MTK_DIM_PARAM"

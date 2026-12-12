@@ -32,6 +32,13 @@ longer under-reports -- its profiles now follow the summed counters --
 and a rejected `ethtool -X` leaves the previous table in place
 (`ethtool -x eth1` after the error) instead of half of the new one.
 
+Taken further from pesa1234/openwrt 8f4de09434 (MilkFlint 990-16): the
+ring's event is counted only after the interrupt is checked to be its
+own. The PDMA interrupts are requested shared, and the handler counted
+an event before returning IRQ_NONE for another ring's interrupt, so the
+samples were over-counted. Left out on purpose, as before: the status
+interrupt limited to ring 0 (a quiet ring 0 would delay it).
+
 No upstream equivalent: neither the counters nor the pause exists in
 upstream mtk_eth.
 
@@ -61,7 +68,7 @@ upstream mtk_eth.
  	u32				rx_events;
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
-@@ -3166,11 +3166,24 @@
+@@ -3006,11 +3006,24 @@
  		mtk_update_rx_cpu_idx(eth, ring);
  	}
  
@@ -91,7 +98,7 @@ upstream mtk_eth.
  
  	if (xdp_flush)
  		xdp_do_flush();
-@@ -4444,7 +4457,7 @@
+@@ -4284,12 +4297,17 @@
  	struct mtk_eth *eth = rx_napi->eth;
  	struct mtk_rx_ring *ring = rx_napi->rx_ring;
  
@@ -100,7 +107,17 @@ upstream mtk_eth.
  	if (unlikely(!(mtk_r32(eth, eth->soc->reg_map->pdma.irq_status) &
  		       mtk_r32(eth, eth->soc->reg_map->pdma.irq_mask) &
  		       MTK_RX_DONE_INT(ring->ring_no))))
-@@ -6163,6 +6176,7 @@
+ 		return IRQ_NONE;
+ 
++	/* Only an interrupt of this ring is an event for its DIM: the PDMA
++	 * interrupts are requested shared, and a call that returns IRQ_NONE
++	 * above is not one.
++	 */
++	WRITE_ONCE(rx_napi->rx_events, rx_napi->rx_events + 1);
+ 
+ 	if (likely(napi_schedule_prep(&rx_napi->napi))) {
+ 		mtk_rx_irq_disable(eth, MTK_RX_DONE_INT(ring->ring_no));
+@@ -6023,6 +6041,7 @@
  	struct mtk_eth *eth = mac->hw;
  	struct mtk_rss_params *rss_params = &eth->rss_params;
  	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
@@ -108,7 +125,7 @@ upstream mtk_eth.
  	int i;
  
  	if (!MTK_HAS_CAPS(eth->soc->caps, MTK_RSS) || !eth->soc->rss_num) {
-@@ -6176,6 +6190,28 @@
+@@ -6036,6 +6055,28 @@
  		return -EOPNOTSUPP;
  	}
  
@@ -137,7 +154,7 @@ upstream mtk_eth.
  	if (rxfh->key) {
  		memcpy(rss_params->hash_key, rxfh->key,
  		       sizeof(rss_params->hash_key));
-@@ -6185,19 +6221,15 @@
+@@ -6045,19 +6086,15 @@
  	}
  
  	if (rxfh->indir) {
@@ -160,7 +177,7 @@ upstream mtk_eth.
  	return 0;
  }
  
-@@ -6907,6 +6939,7 @@
+@@ -6775,6 +6812,7 @@
  	spin_lock_init(&eth->tx_irq_lock);
  	spin_lock_init(&eth->rx_irq_lock);
  	spin_lock_init(&eth->dim_lock);
