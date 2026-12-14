@@ -10,7 +10,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000` et sur `ifup` de l'interface declenchante |
 | `package/qos-mt6000/files/etc/config/qos-mt6000` | configuration UCI, valeurs par defaut = qdisc de production du 04/10/2026 |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 249 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 302 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
 ## Comportement
@@ -64,7 +64,10 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   passent AVANT le qdisc : cake ne voit plus l'ECN et ne marque plus CE sur ce sens.
   Un filtre impossible a poser est journalise et n'empeche pas le qdisc (fail-open) ; `stop`
   et le retour a `keep` les retirent. Cout : `pedit` force le chemin lent (skb modifiable).
-* `enabled '0'` : rien n'est modifie. `stop` supprime le qdisc racine (retour au qdisc par defaut).
+* `enabled '0'` : le qdisc n'est pas modifie (aucun `tc`) ; les parametres noyau DSCP
+  (`dscp_*`) sont valides et appliques comme avec `enabled '1'`. `stop` supprime le qdisc
+  racine (retour au qdisc par defaut) ; il ne remet pas les parametres DSCP a 0 (ce sont
+  des options UCI, pas un etat du qdisc).
 * Un verrou (`/tmp/qos-mt6000.lock`) evite deux applications simultanees.
 * `stats` : etat reel en JSON pour la page LuCI (`config`, `live`, `problems`). LECTURE SEULE
   et sans verrou : il lit le qdisc racine et ses compteurs (`tc -s qdisc show`), les knobs
@@ -74,9 +77,10 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   qdisc encore pose avec `enabled=0`, `enabled` hors 0/1, knob configure mais absent du
   debugfs ou different (comparaison numerique : un zero de tete n'est pas un ecart),
   `wnd_clamp` arme sans `cake-wnd` ou parametre absent quand `cake-wnd` est demande,
-  `qdma_tx_dim` divergent ou parametre noyau absent quand il vaut 1 (les parametres de
-  module booleens s'affichent `Y`/`N` dans sysfs : normalises en 0/1 avant comparaison et
-  dans le JSON). Les valeurs de config
+  `qdma_tx_dim` divergent ou parametre noyau absent quand il vaut 1, `dscp_learn` /
+  `dscp_restore` / `dscp_restore_nf` configures mais divergents ou parametre absent (les
+  parametres de module booleens s'affichent `Y`/`N` dans sysfs : normalises en 0/1 avant
+  comparaison et dans le JSON). Les valeurs de config
   sont normalisees pour rester du JSON valide (une option UCI de type liste sort une valeur
   par ligne : les lignes sont jointes par une espace). La page QoS le sonde toutes les 5 s
   dans sa section « Live ».
@@ -88,26 +92,49 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
     /etc/init.d/qos-mt6000 status    # configuration, qdisc reel, reglages debugfs
     /usr/lib/qos-mt6000/qos-mt6000.sh stats   # meme etat, en JSON (page LuCI)
     /usr/lib/qos-mt6000/qos-mt6000.sh chain   # vue de la chaine du descendant (lecture seule)
-    /usr/lib/qos-mt6000/qos-mt6000.sh dscp    # marquage qosmark + gate flowtable (lecture seule)
+    /usr/lib/qos-mt6000/qos-mt6000.sh dscp    # marquage qosmark, gate flowtable et parametres DSCP (lecture seule)
     logread -e qos-mt6000            # journal
 
 La page LuCI a un onglet « DSCP » qui affiche la sortie de `qos-mt6000.sh dscp` (table
 `inet qosmark`, options `flow_offloading_*` de fw4, regles `flow add @ft` vivantes, parametres
-`dscp_learn`/`dscp_restore`). Un formulaire « Flowtable gate (fw4) » edite les options du gate
-dans `/etc/config/firewall` (`flow_offloading`, `_hw`, `_bulk`, `_bulk_bytes`, `_bulk_avgpkt`,
-`_dscp0`, `_ctmark`) : Save & Apply commit le fichier, le trigger procd de l'init `firewall`
-recharge fw4 ; l'ACL rpcd du paquet LuCI inclut `firewall` en lecture/ecriture pour cela.
+`dscp_learn`/`dscp_restore`/`dscp_restore_nf` avec leur valeur UCI). Trois cases de ce meme
+onglet editent les options `dscp_learn`, `dscp_restore` et `dscp_restore_nf` de la section
+`global` de `/etc/config/qos-mt6000` (0/1) : Save & Apply commit l'UCI, le trigger procd de
+`qos-mt6000` relance le service, et `start` ecrit les parametres noyau correspondants
+(`nf_conntrack/parameters/dscp_learn`, `nf_conntrack/parameters/dscp_restore_nf`,
+`sch_cake/parameters/dscp_restore`) ; une option absente ne change rien, un parametre absent
+du noyau (ex. `dscp_restore_nf` avant un noyau avec 999-736) est ignore et signale, un echec
+d'ecriture (present mais non inscriptible) fait echouer `start`. Le fichier livre contient
+ces trois options (`1`/`1`/`0`) ; un `/etc/config/qos-mt6000` existant (conffile) n'est pas
+regenere au flash et doit etre complete (voir Migration). Le declencheur procd du service
+reapplique tout le formulaire : changer un parametre DSCP remplace aussi le qdisc racine
+(annonce en tete de page), sans coupure. Cote noyau, `nf_conntrack` est charge par fw4
+avant `S26qos-mt6000` ; `sch_cake` est charge par `tc qdisc replace` quand `enabled=1` (si
+`enabled=0`, `dscp_restore` est ignore tant que le module n'est pas charge). Un
+formulaire « Flowtable gate (fw4) » edite les options du gate dans `/etc/config/firewall`
+(`flow_offloading`, `_hw`, `_bulk`, `_bulk_bytes`, `_bulk_avgpkt`, `_dscp0`, `_ctmark`) :
+Save & Apply commit le fichier, le trigger procd de l'init `firewall` recharge fw4 ; l'ACL
+rpcd du paquet LuCI inclut `firewall` en lecture/ecriture pour cela.
 
 ## Migration depuis rc.local
 
 Les lignes de `/etc/rc.local` qui posent le qdisc d'eth1 et les reglages
 `/sys/kernel/debug/cake_mq/*` font double emploi avec ce paquet et doivent etre
-retirees, sinon la derniere a s'executer l'emporte :
+retirees, sinon la derniere a s'executer l'emporte. De meme, le bloc `rc.local` qui
+ecrit `dscp_learn`/`dscp_restore` (`1` en dur) ecrase les options UCI appliquees par
+`S26qos-mt6000` : le retirer (ces options les remplacent) **seulement apres** avoir pose
+les options UCI, sinon le reboot retombe sur les defauts du noyau (`dscp_learn=N`,
+`dscp_restore=N`) :
 
-    grep -n -E 'tc qdisc replace dev eth1|/sys/kernel/debug/cake_mq/' /etc/rc.local
+    grep -n -E 'tc qdisc replace dev eth1|/sys/kernel/debug/cake_mq/|parameters/dscp_' /etc/rc.local
+    uci set qos-mt6000.global.dscp_learn='1'
+    uci set qos-mt6000.global.dscp_restore='1'
+    uci set qos-mt6000.global.dscp_restore_nf='0'
+    uci commit qos-mt6000
 
-Sauvegarder `rc.local`, montrer le diff, puis commenter ces lignes (voir la procedure
-de deploiement fournie avec le paquet).
+(ou un Save & Apply de la page LuCI). Sauvegarder `rc.local`, montrer le diff, puis
+commenter ces lignes (voir la procedure de deploiement fournie avec le paquet). Tant que
+le bloc `rc.local` est en place, un choix UCI a `0` est ecrase a `1` au reboot.
 
 ## Retour arriere
 

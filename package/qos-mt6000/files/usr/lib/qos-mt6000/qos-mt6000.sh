@@ -15,7 +15,8 @@
 #   status : affiche la configuration, le qdisc reel et les reglages debugfs
 #   stats  : etat reel en JSON pour LuCI (lecture seule, aucune ecriture)
 #   chain  : vue de la chaine du descendant (lecture seule)
-#   dscp   : vue du marquage DSCP et du gate du flowtable (lecture seule)
+#   dscp   : vue du marquage DSCP, du gate du flowtable et des parametres
+#            noyau DSCP (lecture seule ; start applique les options UCI)
 #
 # Toutes les valeurs lues dans UCI sont validees avant d'etre utilisees dans
 # une commande : une valeur invalide arrete l'operation sans rien modifier.
@@ -30,11 +31,15 @@ DEBUGFS=${QOS_DEBUGFS:-/sys/kernel/debug/cake_mq}
 WND_PARAM=${QOS_WND_PARAM:-/sys/module/sch_cake/parameters/wnd_clamp}
 # mtk_eth: QDMA TX interrupt moderation layout (999-2731). Global, not per qdisc.
 MTK_DIM_PARAM=${QOS_MTK_DIM_PARAM:-/sys/module/mtk_eth/parameters/qdma_tx_dim}
-# DSCP (vue lecture seule) : table de marquage qosmark, gate du flowtable (fw4)
-# et parametres noyau qui restaurent le DSCP (953 + 999-733). Jamais ecrits ici.
+# DSCP : table de marquage qosmark et gate du flowtable (fw4) en lecture ;
+# parametres noyau qui apprennent/restaurent le DSCP (953 + 999-733 + 999-736)
+# lus par `dscp` et appliques par start depuis global.{dscp_learn,dscp_restore,
+# dscp_restore_nf}.
 NFT=${QOS_NFT:-nft}
 DSCP_LEARN_PARAM=${QOS_DSCP_LEARN_PARAM:-/sys/module/nf_conntrack/parameters/dscp_learn}
 DSCP_RESTORE_PARAM=${QOS_DSCP_RESTORE_PARAM:-/sys/module/sch_cake/parameters/dscp_restore}
+DSCP_RESTORE_NF_PARAM=${QOS_DSCP_RESTORE_NF_PARAM:-/sys/module/nf_conntrack/parameters/dscp_restore_nf}
+DSCP_PARAMS="dscp_learn dscp_restore dscp_restore_nf"
 # Chaine du descendant, posee par rc.local et qdma-autorate : qos-mt6000 en donne la
 # vue mais n'en est PAS le proprietaire (regle 10 : un seul ecrivain par objet).
 IFB=${QOS_IFB:-ifb4eth1}
@@ -234,6 +239,27 @@ is_memlimit() {
 	printf '%s\n' "$1" | grep -Eq '^[0-9]+([kKmMgG][bB]?)?$'
 }
 
+dscp_param_path() {
+	case "$1" in
+	dscp_learn) printf '%s' "$DSCP_LEARN_PARAM" ;;
+	dscp_restore) printf '%s' "$DSCP_RESTORE_PARAM" ;;
+	dscp_restore_nf) printf '%s' "$DSCP_RESTORE_NF_PARAM" ;;
+	*) return 1 ;;
+	esac
+}
+
+# Options UCI global.{dscp_learn,dscp_restore,dscp_restore_nf} : vide = ne rien
+# changer (laisse le reglage runtime en place), sinon 0 ou 1 uniquement.
+validate_dscp() {
+	local k v err=0
+	for k in $DSCP_PARAMS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		is_bool "$v" || { log "$k invalide : '$v' (0 ou 1)"; err=1; }
+	done
+	return "$err"
+}
+
 # validate : verifie toutes les valeurs, signale chacune de celles qui sont
 # invalides, et renvoie 1 s'il y en a au moins une.
 validate() {
@@ -356,6 +382,8 @@ validate() {
 		esac
 	done
 
+	validate_dscp || err=1
+
 	return "$err"
 }
 
@@ -435,6 +463,47 @@ apply_qdma_dim() {
 	return 0
 }
 
+# Applique les parametres noyau DSCP demandes par l'UCI. Un parametre absent
+# (dscp_restore_nf avant flash d'un noyau avec 999-736, module non charge) est
+# signale et ignore : la valeur UCI reste en place pour le prochain start.
+# Un echec d'ecriture reel (present mais non inscriptible) fait echouer start,
+# comme apply_wnd/apply_qdma_dim.
+apply_dscp_params() {
+	local k v p
+	for k in $DSCP_PARAMS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		p=$(dscp_param_path "$k")
+		if [ ! -e "$p" ]; then
+			log "$k=$v demande mais $p absent : ignore"
+			continue
+		fi
+		if ! { printf '%s' "$v" > "$p"; } 2> /dev/null; then
+			log "echec d'ecriture de $k=$v dans $p"
+			return 1
+		fi
+		log "$k=$v ($p)"
+	done
+	return 0
+}
+
+# Lignes du dry-run pour les parametres DSCP : ce que apply_dscp_params fera.
+dscp_check_cmds() {
+	local k v p
+	for k in $DSCP_PARAMS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		p=$(dscp_param_path "$k")
+		if [ ! -e "$p" ]; then
+			echo "# $k=$v demande mais $p absent : ignore"
+		elif [ ! -w "$p" ]; then
+			echo "# $k=$v demande mais $p non inscriptible : echec attendu"
+		else
+			echo "printf '$v' > $p"
+		fi
+	done
+}
+
 apply_knobs() {
 	local k v f
 	[ "$(tc_kind "$QDISC")" = cake_mq ] || return 0
@@ -509,6 +578,8 @@ do_start() {
 	load_config
 	is_bool "$ENABLED" || { log "enabled invalide : '$ENABLED' (0 ou 1)"; return 1; }
 	if [ "$ENABLED" = 0 ]; then
+		validate_dscp || return 1
+		apply_dscp_params || return 1
 		log "desactive (enabled=0), qdisc non modifie"
 		return 0
 	fi
@@ -536,6 +607,7 @@ do_start() {
 	apply_qdma_dim || { log "qdma_tx_dim demande mais $MTK_DIM_PARAM absent : noyau sans 999-2731"; return 1; }
 	apply_knobs
 	apply_ecn_filters
+	apply_dscp_params || return 1
 	log "actif sur $DEV : $(tc_kind "$QDISC") $ARGS"
 	return 0
 }
@@ -567,7 +639,9 @@ do_check() {
 	load_config
 	is_bool "$ENABLED" || { log "enabled invalide : '$ENABLED' (0 ou 1)"; return 1; }
 	if [ "$ENABLED" = 0 ]; then
-		echo "desactive (enabled=0) : aucune commande"
+		validate_dscp || return 1
+		echo "desactive (enabled=0) : aucune commande qdisc"
+		dscp_check_cmds
 		return 0
 	fi
 	validate || return 1
@@ -595,6 +669,7 @@ do_check() {
 		echo "tc filter add dev $DEV ingress prio 1 protocol ip u32 match u32 0 0 $ECN_IP4"
 		echo "tc filter add dev $DEV ingress prio 2 protocol ipv6 matchall $ECN_IP6"
 	fi
+	dscp_check_cmds
 	return 0
 }
 
@@ -734,11 +809,13 @@ do_stats() {
 	"qdisc "*) kind=$(printf '%s' "${root#qdisc }" | cut -d' ' -f1) ;;
 	esac
 
-	printf '{"config":{"enabled":%s,"device":%s,"qdisc":%s,"bandwidth":%s,"ecn_egress":%s,"ecn_ingress":%s,"qdma_tx_dim":%s,"knobs":{' \
+	printf '{"config":{"enabled":%s,"device":%s,"qdisc":%s,"bandwidth":%s,"ecn_egress":%s,"ecn_ingress":%s,"qdma_tx_dim":%s,"dscp":{"learn":%s,"restore":%s,"restore_nf":%s},"knobs":{' \
 		"$(json_uint_or_null "$ENABLED")" "$(json_string "$DEV")" \
 		"$(json_string "$QDISC")" "$(json_string "$BW")" \
 		"$(json_string "$ECN_EG")" "$(json_string "$ECN_IG")" \
-		"$(json_uint_or_null "$QDMA_DIM")"
+		"$(json_uint_or_null "$QDMA_DIM")" \
+		"$(dscp_cfg_json dscp_learn)" "$(dscp_cfg_json dscp_restore)" \
+		"$(dscp_cfg_json dscp_restore_nf)"
 	sep=
 	for k in $KNOBS; do
 		v=$(cfg "$k")
@@ -778,6 +855,9 @@ do_stats() {
 	else
 		printf 'null'
 	fi
+	printf ',"dscp":{"learn":%s,"restore":%s,"restore_nf":%s}' \
+		"$(dscp_live_json dscp_learn)" "$(dscp_live_json dscp_restore)" \
+		"$(dscp_live_json dscp_restore_nf)"
 
 	if [ -e "$SYSNET/$IFB" ]; then
 		ifb_present=true
@@ -879,21 +959,59 @@ do_stats() {
 		fi
 	fi
 
+	# Parametres noyau DSCP : option UCI posee = elle doit etre appliquee.
+	for k in $DSCP_PARAMS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		p=$(dscp_param_path "$k")
+		if [ ! -r "$p" ]; then
+			problem "$k: config $v, parametre absent"
+			continue
+		fi
+		actual=$(cat "$p" 2> /dev/null)
+		[ "$(json_bool_or_null "$actual")" = "$(json_bool_or_null "$v")" ] ||
+			problem "$k: config $v, reel $actual"
+	done
+
 	printf '"problems":[%s]}\n' "$PROBLEMS"
 	return 0
 }
 
 # do_dscp : vue LECTURE SEULE du marquage DSCP et du gate du flowtable. Ne lit
 # que `nft` (table inet qosmark, chaine inet fw4 forward), UCI (options
-# flow_offloading* de firewall) et deux parametres sysfs ; n'ecrit rien.
+# flow_offloading* de firewall, options dscp_* de qos-mt6000) et trois
+# parametres sysfs ; n'ecrit rien.
 fw_get() {
 	local v
 	v=$("$UCI" -q get "$1" 2> /dev/null) || v=
 	[ -n "$v" ] && printf '%s' "$v" || printf '-'
 }
 
+dscp_cfg() {
+	local v
+	v=$(cfg "$1" | tr '\n' ' ')
+	v=${v% }
+	[ -n "$v" ] && printf '%s' "$v" || printf '-'
+}
+
+dscp_cfg_json() {
+	local v
+	v=$(cfg "$1")
+	[ -n "$v" ] && json_string "$v" || printf 'null'
+}
+
+dscp_live_json() {
+	local p
+	p=$(dscp_param_path "$1")
+	if [ -r "$p" ]; then
+		json_bool_or_null "$(cat "$p" 2> /dev/null)"
+	else
+		printf 'null'
+	fi
+}
+
 do_dscp() {
-	local out rc learn restore
+	local out rc learn restore restore_nf
 
 	echo "== Marquage qosmark (table inet qosmark) =="
 	out=$("$NFT" list table inet qosmark 2> /dev/null)
@@ -933,11 +1051,13 @@ do_dscp() {
 	fi
 
 	echo
-	echo "== Parametres noyau DSCP =="
+	echo "== Parametres noyau DSCP (live = valeur sysfs Y/N ou 1/0 ; UCI = 0/1 ou -) =="
 	learn=$(cat "$DSCP_LEARN_PARAM" 2> /dev/null) || learn=
 	restore=$(cat "$DSCP_RESTORE_PARAM" 2> /dev/null) || restore=
-	printf 'dscp_learn=%s (nf_conntrack)\n' "${learn:-absent}"
-	printf 'dscp_restore=%s (sch_cake)\n' "${restore:-absent}"
+	restore_nf=$(cat "$DSCP_RESTORE_NF_PARAM" 2> /dev/null) || restore_nf=
+	printf 'dscp_learn=%s (nf_conntrack, UCI=%s)\n' "${learn:-absent}" "$(dscp_cfg dscp_learn)"
+	printf 'dscp_restore=%s (sch_cake, UCI=%s)\n' "${restore:-absent}" "$(dscp_cfg dscp_restore)"
+	printf 'dscp_restore_nf=%s (nf_conntrack, UCI=%s)\n' "${restore_nf:-absent}" "$(dscp_cfg dscp_restore_nf)"
 }
 
 usage() {

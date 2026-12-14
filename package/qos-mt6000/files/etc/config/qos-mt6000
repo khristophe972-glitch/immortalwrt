@@ -47,3 +47,9 @@ config global 'global'
 	# 0 = part egale entre instances saturees (defaut amont), 1 = pondere
 	# par les flux bulk de chaque instance. Sans effet si rebalance = 0.
 	option flow_weight '0'
+	# Parametres noyau DSCP (953 + 999-733 + 999-736), ecrits par start.
+	# 0/1 ; option absente ou vide = reglage laisse tel quel. dscp_restore_nf
+	# n'existe qu'avec un noyau portant 999-736 (absent = ignore et journalise).
+	option dscp_learn '1'
+	option dscp_restore '1'
+	option dscp_restore_nf '0'

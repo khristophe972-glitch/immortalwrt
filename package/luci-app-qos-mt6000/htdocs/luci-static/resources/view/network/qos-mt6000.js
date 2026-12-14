@@ -296,10 +296,34 @@ return view.extend({
 				(chain && chain.trim() ? escHtml(chain) : _('No chain available.')) + '</pre>';
 		};
 
+		o = s.taboption('dscp', form.Flag, 'dscp_learn', _('Learn the DSCP per direction (953)'),
+			_('Kernel parameter nf_conntrack dscp_learn: keep, for each direction of a ' +
+			  'connection, the DSCP its packets last left the router with. Required for the ' +
+			  'two restores below. Applied when saved.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.taboption('dscp', form.Flag, 'dscp_restore', _('Restore the DSCP in sch_cake (999-733)'),
+			_('Kernel parameter sch_cake dscp_restore: a packet redirected from an ingress ' +
+			  'device and washed by CAKE gets the DSCP the connection\'s other direction left ' +
+			  'with (0 if never learned). Only acts on a CAKE with wash on. Applied when saved.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.taboption('dscp', form.Flag, 'dscp_restore_nf', _('Restore the reply DSCP in netfilter (999-736)'),
+			_('Kernel parameter nf_conntrack dscp_restore_nf: on reply packets, put back the ' +
+			  'DSCP the LAN original direction left with (slow path and software flowtable ' +
+			  'fast path; replies of port-forward/hairpin flows and hardware-offloaded or ' +
+			  'bridged flows are left alone). Needs dscp_learn. Absent if the kernel does ' +
+			  'not carry 999-736; a missing parameter is ignored. Applied when saved.'));
+		o.default = '0';
+		o.rmempty = false;
+
 		o = s.taboption('dscp', form.DummyValue, '_dscp', _('DSCP marking and flowtable gate'),
 			_('Read-only view: the qosmark rules (DSCP EF and ct mark bit), the fw4 flowtable gate ' +
-			  'options, the live flow add @ft rules and the DSCP kernel parameters. Snapshot taken ' +
-			  'when the page was loaded.'));
+			  'options, the live flow add @ft rules and the DSCP kernel parameters with their ' +
+			  'UCI value (live is what sysfs shows, Y/N or 1/0; UCI is 0/1 or -). Snapshot ' +
+			  'taken when the page was loaded.'));
 		o.rawhtml = true;
 		o.cfgvalue = function() {
 			return '<pre style="overflow:auto">' +

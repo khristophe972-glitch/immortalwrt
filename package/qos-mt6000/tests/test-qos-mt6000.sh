@@ -119,6 +119,7 @@ X
 		QOS_QDMA_PARAM="$T/qdma" QOS_PROC_MODULES="$T/modules" \
 		QOS_NFT="$T/bin/nft" QOS_DSCP_LEARN_PARAM="$T/dscp_learn" \
 		QOS_DSCP_RESTORE_PARAM="$T/dscp_restore" \
+		QOS_DSCP_RESTORE_NF_PARAM="$T/dscp_restore_nf" \
 		QOS_LOCKDIR="$T/lock" \
 		QOS_LOCK_TRIES=2 PATH="$T/bin:$PATH"
 	unset TC_FAIL
@@ -292,7 +293,7 @@ echo "[enabled=0, interface absente, echec de tc]"
 setup
 set_cfg enabled 0
 run start
-expect_rc 0 "enabled=0 : succes sans rien faire"
+expect_rc 0 "enabled=0 sans option DSCP : succes, qdisc intact"
 expect_no_tc "enabled=0 : tc non appele"
 teardown
 
@@ -787,24 +788,28 @@ printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offl
 printf 'firewall.@defaults[0].flow_offloading_bulk=1\nfirewall.@defaults[0].flow_offloading_bulk_bytes=262144\n' >> "$T/uci.conf"
 printf 'firewall.@defaults[0].flow_offloading_bulk_avgpkt=700\nfirewall.@defaults[0].flow_offloading_dscp0=1\n' >> "$T/uci.conf"
 printf 'firewall.@defaults[0].flow_offloading_ctmark=128\n' >> "$T/uci.conf"
+printf 'qos-mt6000.global.dscp_learn=1\nqos-mt6000.global.dscp_restore_nf=0\n' >> "$T/uci.conf"
 printf 'N' > "$T/dscp_learn"
 printf 'Y' > "$T/dscp_restore"
-set -- "$(md5sum < "$T/uci.conf")" "$(md5sum < "$T/nft.qosmark")" "$(md5sum < "$T/nft.forward")" "$(cat "$T/dscp_learn")" "$(cat "$T/dscp_restore")"
+printf 'N' > "$T/dscp_restore_nf"
+set -- "$(md5sum < "$T/uci.conf")" "$(md5sum < "$T/nft.qosmark")" "$(md5sum < "$T/nft.forward")" "$(cat "$T/dscp_learn")" "$(cat "$T/dscp_restore")" "$(cat "$T/dscp_restore_nf")"
 run dscp
 expect_rc 0 "dscp reussit"
 expect_out "table inet qosmark" "la table qosmark est affichee"
 expect_out "ct mark set ct mark | 0x00000080" "les regles de marquage sont affichees"
 expect_out "flow_offloading=1 hardware=0 bulk=1 bulk_bytes=262144 bulk_avgpkt=700 dscp0=1 ctmark=128" "le gate fw4 est affiche"
 expect_out "flow add @ft" "la regle flow add @ft live est affichee"
-expect_out "dscp_learn=N (nf_conntrack)" "le parametre dscp_learn est lu"
-expect_out "dscp_restore=Y (sch_cake)" "le parametre dscp_restore est lu"
+expect_out "dscp_learn=N (nf_conntrack, UCI=1)" "le parametre dscp_learn et sa valeur UCI sont lus"
+expect_out "dscp_restore=Y (sch_cake, UCI=-)" "le parametre dscp_restore et UCI absent sont lus"
+expect_out "dscp_restore_nf=N (nf_conntrack, UCI=0)" "le parametre dscp_restore_nf et sa valeur UCI sont lus"
 expect_no_tc "dscp n'appelle jamais tc"
 [ ! -s "$T/uci.log" ] && ok "dscp n'ecrit jamais dans UCI" || ko "uci modifie : $(cat "$T/uci.log")"
 [ "$(sort -u "$T/nft.log" | wc -l)" -eq 2 ] && ! grep -qv '^list \(table inet qosmark\|chain inet fw4 forward\)$' "$T/nft.log" && \
 	ok "nft uniquement en list (2 lectures)" || ko "nft appele autrement : $(cat "$T/nft.log")"
 [ "$(md5sum < "$T/uci.conf")" = "$1" ] && [ "$(md5sum < "$T/nft.qosmark")" = "$2" ] && \
 	[ "$(md5sum < "$T/nft.forward")" = "$3" ] && [ "$(cat "$T/dscp_learn")" = "$4" ] && \
-	[ "$(cat "$T/dscp_restore")" = "$5" ] && ok "aucun fichier lu n'a ete modifie" || ko "un fichier lu a change"
+	[ "$(cat "$T/dscp_restore")" = "$5" ] && [ "$(cat "$T/dscp_restore_nf")" = "$6" ] && \
+	ok "aucun fichier lu n'a ete modifie" || ko "un fichier lu a change"
 teardown
 
 setup
@@ -813,8 +818,9 @@ expect_rc 0 "dscp avec nft en echec et sysfs absents reussit (rc 0)"
 expect_out "(table absente)" "table qosmark absente : signalee"
 expect_out "flow_offloading=- hardware=- bulk=- bulk_bytes=- bulk_avgpkt=- dscp0=- ctmark=-" "options fw4 absentes : tirets"
 expect_out "(aucune)" "aucune regle flow add : signale"
-expect_out "dscp_learn=absent (nf_conntrack)" "parametre dscp_learn absent : signale"
-expect_out "dscp_restore=absent (sch_cake)" "parametre dscp_restore absent : signale"
+expect_out "dscp_learn=absent (nf_conntrack, UCI=-)" "parametre dscp_learn absent : signale"
+expect_out "dscp_restore=absent (sch_cake, UCI=-)" "parametre dscp_restore absent : signale"
+expect_out "dscp_restore_nf=absent (nf_conntrack, UCI=-)" "parametre dscp_restore_nf absent : signale"
 teardown
 
 setup
@@ -826,6 +832,187 @@ export QOS_NFT
 expect_rc 0 "dscp sans nft du tout reussit (rc 0)"
 expect_out "(nft indisponible)" "nft introuvable : signale"
 case "$OUT" in *"(table absente)"*|*"(aucune)"*) ko "nft introuvable confondu avec table absente" ;; *) ok "nft introuvable n'est pas confondu avec une table absente" ;; esac
+teardown
+
+echo "[dscp : application des parametres noyau depuis UCI]"
+setup
+set_cfg dscp_learn 1
+set_cfg dscp_restore 0
+printf 'N' > "$T/dscp_learn"
+printf 'Y' > "$T/dscp_restore"
+run start
+expect_rc 0 "start avec parametres DSCP reussit"
+[ "$(cat "$T/dscp_learn")" = 1 ] && ok "dscp_learn=1 ecrit dans sysfs" || ko "dscp_learn non ecrit : $(cat "$T/dscp_learn")"
+[ "$(cat "$T/dscp_restore")" = 0 ] && ok "dscp_restore=0 ecrit dans sysfs" || ko "dscp_restore non ecrit : $(cat "$T/dscp_restore")"
+[ ! -e "$T/dscp_restore_nf" ] && ok "option dscp_restore_nf non demandee : fichier non cree" || ko "dscp_restore_nf cree sans demande"
+teardown
+
+setup
+set_cfg dscp_learn 1
+set_cfg dscp_restore_nf 1
+printf 'N' > "$T/dscp_learn"
+run start
+expect_rc 0 "start avec dscp_restore_nf demande mais parametre absent reussit"
+[ "$(cat "$T/dscp_learn")" = 1 ] && ok "dscp_learn applique malgre dscp_restore_nf absent" || ko "dscp_learn non applique"
+[ ! -e "$T/dscp_restore_nf" ] && ok "parametre absent ignore, aucun fichier cree" || ko "fichier dscp_restore_nf cree"
+run dscp
+expect_out "dscp_learn=1 (nf_conntrack, UCI=1)" "lecture apres application : live=1 UCI=1"
+expect_out "dscp_restore_nf=absent (nf_conntrack, UCI=1)" "lecture apres application : restore_nf absent, UCI=1"
+teardown
+
+setup
+set_cfg dscp_learn 2
+printf 'N' > "$T/dscp_learn"
+run start
+expect_rc 1 "dscp_learn=2 refuse"
+[ "$(cat "$T/dscp_learn")" = N ] && ok "valeur invalide : sysfs non modifie" || ko "sysfs modifie malgre valeur invalide"
+expect_no_tc "valeur invalide : tc non appele"
+teardown
+
+setup
+set_cfg dscp_restore_nf 1
+printf 'N' > "$T/dscp_restore_nf"
+run start
+expect_rc 0 "start avec dscp_restore_nf=1 et parametre present reussit"
+[ "$(cat "$T/dscp_restore_nf")" = 1 ] && ok "dscp_restore_nf=1 ecrit dans sysfs" || ko "dscp_restore_nf non ecrit : $(cat "$T/dscp_restore_nf")"
+teardown
+
+setup
+printf 'N' > "$T/dscp_learn"
+run start
+expect_rc 0 "start sans option DSCP UCI reussit"
+[ "$(cat "$T/dscp_learn")" = N ] && ok "option absente : reglage runtime laisse intact" || ko "reglage runtime modifie sans option"
+teardown
+
+setup
+set_cfg dscp_learn 1
+set_cfg dscp_restore 0
+printf 'N' > "$T/dscp_learn"
+printf 'Y' > "$T/dscp_restore"
+run check
+expect_rc 0 "check avec parametres DSCP reussit"
+expect_out "printf '1' > $T/dscp_learn" "check montre l'ecriture dscp_learn"
+expect_out "printf '0' > $T/dscp_restore" "check montre l'ecriture dscp_restore"
+expect_no_tc "check n'appelle pas tc"
+[ "$(cat "$T/dscp_learn")" = N ] && ok "check n'ecrit rien dans sysfs" || ko "check a ecrit dans sysfs"
+teardown
+
+setup
+set_cfg enabled 0
+set_cfg dscp_learn 1
+printf 'N' > "$T/dscp_learn"
+run start
+expect_rc 0 "start enabled=0 avec dscp_learn=1 reussit"
+[ "$(cat "$T/dscp_learn")" = 1 ] && ok "parametre DSCP applique meme qdisc desactive" || ko "dscp_learn non applique quand enabled=0"
+expect_no_tc "enabled=0 : aucun tc"
+teardown
+
+setup
+set_cfg enabled 0
+set_cfg dscp_learn 2
+printf 'N' > "$T/dscp_learn"
+run check
+expect_rc 1 "check enabled=0 avec dscp_learn=2 : refus (dry-run = start)"
+[ "$(cat "$T/dscp_learn")" = N ] && ok "check enabled=0 invalide : sysfs non modifie" || ko "sysfs modifie"
+teardown
+
+setup
+set_cfg enabled 0
+set_cfg dscp_learn 1
+printf 'N' > "$T/dscp_learn"
+run check
+expect_rc 0 "check enabled=0 avec dscp_learn=1 reussit"
+expect_out "aucune commande qdisc" "check enabled=0 : pas de commande qdisc"
+expect_out "printf '1' > $T/dscp_learn" "check enabled=0 montre l'ecriture DSCP"
+expect_no_tc "check enabled=0 : tc non appele"
+teardown
+
+setup
+set_cfg dscp_learn 1
+set_cfg dscp_restore 0
+set_cfg dscp_restore_nf 1
+printf 'Y' > "$T/dscp_restore"
+run check
+expect_rc 0 "check avec parametre DSCP absent reussit"
+expect_out "# dscp_restore_nf=1 demande mais $T/dscp_restore_nf absent : ignore" "check annonce le parametre absent"
+expect_out "printf '0' > $T/dscp_restore" "check montre une ecriture valide"
+teardown
+
+setup
+for k in dscp_learn dscp_restore dscp_restore_nf; do
+	set_cfg "$k" 2
+done
+run start
+expect_rc 1 "dscp_restore=2 et dscp_restore_nf=2 refuses"
+teardown
+
+setup
+set_cfg dscp_learn 1
+set_cfg dscp_learn 1
+printf 'N' > "$T/dscp_learn"
+run start
+expect_rc 1 "option DSCP de type liste (deux lignes) refusee"
+[ "$(cat "$T/dscp_learn")" = N ] && ok "liste invalide : sysfs non modifie" || ko "sysfs modifie par une liste"
+run dscp
+expect_out "dscp_learn=N (nf_conntrack, UCI=1 1)" "dscp joint une valeur UCI multi-lignes par une espace"
+teardown
+
+setup
+set_cfg dscp_learn '1; touch /tmp/qos-dscp-inject'
+printf 'N' > "$T/dscp_learn"
+run start
+expect_rc 1 "valeur DSCP avec ; refusee"
+[ ! -e /tmp/qos-dscp-inject ] && ok "aucune injection via dscp_learn" || { ko "injection via dscp_learn"; rm -f /tmp/qos-dscp-inject; }
+teardown
+
+setup
+set_cfg dscp_learn 1
+set_cfg dscp_restore 1
+set_cfg dscp_restore_nf 1
+printf 'N' > "$T/dscp_learn"
+printf 'N' > "$T/dscp_restore_nf"
+run start
+expect_rc 0 "dscp_restore absent avec learn/restore_nf demandes : start reussit"
+[ "$(cat "$T/dscp_learn")" = 1 ] && ok "dscp_learn ecrit malgre dscp_restore absent" || ko "dscp_learn non ecrit"
+[ "$(cat "$T/dscp_restore_nf")" = 1 ] && ok "dscp_restore_nf ecrit malgre dscp_restore absent" || ko "dscp_restore_nf non ecrit"
+teardown
+
+setup
+set_cfg dscp_learn 1
+printf 'N' > "$T/dscp_learn"
+chmod 000 "$T/dscp_learn"
+if [ "$(id -u)" -ne 0 ]; then
+	run start
+	expect_rc 1 "echec d'ecriture sysfs : start echoue"
+	expect_out "echec d'ecriture de dscp_learn=1" "l'echec d'ecriture est journalise"
+	run check
+	expect_out "# dscp_learn=1 demande mais $T/dscp_learn non inscriptible : echec attendu" "check annonce un fichier non inscriptible"
+else
+	ok "chmod 000 ignore (tests lances en root)"
+fi
+chmod 644 "$T/dscp_learn"
+teardown
+
+setup
+set_cfg enabled 0
+set_cfg dscp_learn 1
+set_cfg dscp_restore 0
+set_cfg dscp_restore_nf 1
+printf 'Y' > "$T/dscp_learn"
+printf 'Y' > "$T/dscp_restore"
+run stats
+expect_json "stats avec parametres DSCP : JSON valide"
+expect_out '"dscp":{"learn":"1","restore":"0","restore_nf":"1"}' "config expose les options DSCP"
+expect_out '"dscp":{"learn":1,"restore":1,"restore_nf":null}' "live expose les parametres DSCP normalises"
+expect_out '"problems":["dscp_restore: config 0, reel Y","dscp_restore_nf: config 1, parametre absent"]' "ecarts DSCP config vs live signales"
+teardown
+
+setup
+set_cfg enabled 0
+printf 'Y' > "$T/dscp_learn"
+run stats
+expect_json "stats sans option DSCP : JSON valide"
+expect_out '"problems":[]' "option DSCP absente : pas de faux ecart"
 teardown
 
 echo "[usage]"
