@@ -7,10 +7,10 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 
 | Fichier | Role |
 |---|---|
-| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain |
+| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000` et sur `ifup` de l'interface declenchante |
 | `package/qos-mt6000/files/etc/config/qos-mt6000` | configuration UCI, valeurs par defaut = qdisc de production du 04/10/2026 |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 214 tests avec faux tc/uci/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 249 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
 ## Comportement
@@ -87,7 +87,13 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
     /etc/init.d/qos-mt6000 reload    # applique
     /etc/init.d/qos-mt6000 status    # configuration, qdisc reel, reglages debugfs
     /usr/lib/qos-mt6000/qos-mt6000.sh stats   # meme etat, en JSON (page LuCI)
+    /usr/lib/qos-mt6000/qos-mt6000.sh chain   # vue de la chaine du descendant (lecture seule)
+    /usr/lib/qos-mt6000/qos-mt6000.sh dscp    # marquage qosmark + gate flowtable (lecture seule)
     logread -e qos-mt6000            # journal
+
+La page LuCI a un onglet « DSCP » qui affiche la sortie de `qos-mt6000.sh dscp` (table
+`inet qosmark`, options `flow_offloading_*` de fw4, regles `flow add @ft` vivantes, parametres
+`dscp_learn`/`dscp_restore`).
 
 ## Migration depuis rc.local
 

@@ -16,12 +16,19 @@ setup() {
 	mkdir -p "$T/bin" "$T/sys/eth1" "$T/dbg"
 	: > "$T/uci.conf"
 	: > "$T/tc.log"
+	: > "$T/uci.log"
+	: > "$T/nft.log"
 	cat > "$T/bin/uci" <<'X'
 #!/bin/sh
-# Comme le vrai uci : une option LISTE sort une valeur par ligne.
+# Comme le vrai uci : une option LISTE sort une valeur par ligne. Toute
+# commande autre que get est journalisee (vue lecture seule).
 [ "$1" = "-q" ] && shift
-[ "$1" = get ] || exit 1
-awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print }' "$QOS_T/uci.conf"
+if [ "$1" = get ]; then
+	awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print }' "$QOS_T/uci.conf"
+	exit 0
+fi
+echo "$*" >> "$QOS_T/uci.log"
+exit 1
 X
 	cat > "$T/bin/tc" <<'X'
 #!/bin/sh
@@ -79,7 +86,20 @@ done
 [ -n "$dev" ] && [ -f "$QOS_T/link.$dev" ] && cat "$QOS_T/link.$dev"
 exit 0
 X
-	chmod +x "$T/bin/uci" "$T/bin/tc" "$T/bin/logger" "$T/bin/ip"
+	cat > "$T/bin/nft" <<'X'
+#!/bin/sh
+echo "$*" >> "$QOS_T/nft.log"
+case "$*" in
+"list table inet qosmark")
+	[ -f "$QOS_T/nft.qosmark" ] && { cat "$QOS_T/nft.qosmark"; exit 0; }
+	exit 1 ;;
+"list chain inet fw4 forward")
+	[ -f "$QOS_T/nft.forward" ] && { cat "$QOS_T/nft.forward"; exit 0; }
+	exit 1 ;;
+esac
+exit 1
+X
+	chmod +x "$T/bin/uci" "$T/bin/tc" "$T/bin/logger" "$T/bin/ip" "$T/bin/nft"
 	for k in sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct flow_weight; do : > "$T/dbg/$k"; done
 	printf '0' > "$T/wnd"
 	printf '0' > "$T/dim"
@@ -97,6 +117,8 @@ X
 	export QOS_T="$T" QOS_TC="$T/bin/tc" QOS_IP="$T/bin/ip" QOS_UCI="$T/bin/uci" QOS_SYSNET="$T/sys" \
 		QOS_DEBUGFS="$T/dbg" QOS_WND_PARAM="$T/wnd" QOS_MTK_DIM_PARAM="$T/dim" \
 		QOS_QDMA_PARAM="$T/qdma" QOS_PROC_MODULES="$T/modules" \
+		QOS_NFT="$T/bin/nft" QOS_DSCP_LEARN_PARAM="$T/dscp_learn" \
+		QOS_DSCP_RESTORE_PARAM="$T/dscp_restore" \
 		QOS_LOCKDIR="$T/lock" \
 		QOS_LOCK_TRIES=2 PATH="$T/bin:$PATH"
 	unset TC_FAIL
@@ -749,6 +771,61 @@ mkdir -p "$T/sys/eth1/queues/tx-0"
 echo 'qos-mt6000.global.qdisc=cake' > "$T/uci.conf"
 run check
 expect_rc 0 "qdisc=cake simple : une file suffit, pas de refus"
+teardown
+
+echo "[dscp : vue lecture seule]"
+setup
+cat > "$T/nft.qosmark" <<'X'
+table inet qosmark {
+	chain forward {
+		ip saddr 192.168.8.230 ip dscp set ef ct mark set ct mark | 0x00000080
+	}
+}
+X
+echo '		ip dscp cs0 ct mark & 0x00000080 == 0x00000000 flow add @ft' > "$T/nft.forward"
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=0\n' >> "$T/uci.conf"
+printf 'firewall.@defaults[0].flow_offloading_bulk=1\nfirewall.@defaults[0].flow_offloading_bulk_bytes=262144\n' >> "$T/uci.conf"
+printf 'firewall.@defaults[0].flow_offloading_bulk_avgpkt=700\nfirewall.@defaults[0].flow_offloading_dscp0=1\n' >> "$T/uci.conf"
+printf 'firewall.@defaults[0].flow_offloading_ctmark=128\n' >> "$T/uci.conf"
+printf 'N' > "$T/dscp_learn"
+printf 'Y' > "$T/dscp_restore"
+set -- "$(md5sum < "$T/uci.conf")" "$(md5sum < "$T/nft.qosmark")" "$(md5sum < "$T/nft.forward")" "$(cat "$T/dscp_learn")" "$(cat "$T/dscp_restore")"
+run dscp
+expect_rc 0 "dscp reussit"
+expect_out "table inet qosmark" "la table qosmark est affichee"
+expect_out "ct mark set ct mark | 0x00000080" "les regles de marquage sont affichees"
+expect_out "flow_offloading=1 hardware=0 bulk=1 bulk_bytes=262144 bulk_avgpkt=700 dscp0=1 ctmark=128" "le gate fw4 est affiche"
+expect_out "flow add @ft" "la regle flow add @ft live est affichee"
+expect_out "dscp_learn=N (nf_conntrack)" "le parametre dscp_learn est lu"
+expect_out "dscp_restore=Y (sch_cake)" "le parametre dscp_restore est lu"
+expect_no_tc "dscp n'appelle jamais tc"
+[ ! -s "$T/uci.log" ] && ok "dscp n'ecrit jamais dans UCI" || ko "uci modifie : $(cat "$T/uci.log")"
+[ "$(sort -u "$T/nft.log" | wc -l)" -eq 2 ] && ! grep -qv '^list \(table inet qosmark\|chain inet fw4 forward\)$' "$T/nft.log" && \
+	ok "nft uniquement en list (2 lectures)" || ko "nft appele autrement : $(cat "$T/nft.log")"
+[ "$(md5sum < "$T/uci.conf")" = "$1" ] && [ "$(md5sum < "$T/nft.qosmark")" = "$2" ] && \
+	[ "$(md5sum < "$T/nft.forward")" = "$3" ] && [ "$(cat "$T/dscp_learn")" = "$4" ] && \
+	[ "$(cat "$T/dscp_restore")" = "$5" ] && ok "aucun fichier lu n'a ete modifie" || ko "un fichier lu a change"
+teardown
+
+setup
+run dscp
+expect_rc 0 "dscp avec nft en echec et sysfs absents reussit (rc 0)"
+expect_out "(table absente)" "table qosmark absente : signalee"
+expect_out "flow_offloading=- hardware=- bulk=- bulk_bytes=- bulk_avgpkt=- dscp0=- ctmark=-" "options fw4 absentes : tirets"
+expect_out "(aucune)" "aucune regle flow add : signale"
+expect_out "dscp_learn=absent (nf_conntrack)" "parametre dscp_learn absent : signale"
+expect_out "dscp_restore=absent (sch_cake)" "parametre dscp_restore absent : signale"
+teardown
+
+setup
+QOS_NFT=/nonexistent/nft
+export QOS_NFT
+run dscp
+QOS_NFT=$T/bin/nft
+export QOS_NFT
+expect_rc 0 "dscp sans nft du tout reussit (rc 0)"
+expect_out "(nft indisponible)" "nft introuvable : signale"
+case "$OUT" in *"(table absente)"*|*"(aucune)"*) ko "nft introuvable confondu avec table absente" ;; *) ok "nft introuvable n'est pas confondu avec une table absente" ;; esac
 teardown
 
 echo "[usage]"

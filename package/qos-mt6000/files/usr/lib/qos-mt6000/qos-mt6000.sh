@@ -4,7 +4,7 @@
 # qos-mt6000.sh : gere le qdisc racine cake_mq du port WAN a partir de
 # /etc/config/qos-mt6000.
 #
-# usage : qos-mt6000.sh start | stop | check | status | stats | chain
+# usage : qos-mt6000.sh start | stop | check | status | stats | chain | dscp
 #   start  : valide la configuration, remplace le qdisc racine (tc qdisc
 #            replace, jamais change), applique les reglages debugfs de
 #            cake_mq, pose les filtres d'effacement ECN demandes, puis
@@ -15,6 +15,7 @@
 #   status : affiche la configuration, le qdisc reel et les reglages debugfs
 #   stats  : etat reel en JSON pour LuCI (lecture seule, aucune ecriture)
 #   chain  : vue de la chaine du descendant (lecture seule)
+#   dscp   : vue du marquage DSCP et du gate du flowtable (lecture seule)
 #
 # Toutes les valeurs lues dans UCI sont validees avant d'etre utilisees dans
 # une commande : une valeur invalide arrete l'operation sans rien modifier.
@@ -29,6 +30,11 @@ DEBUGFS=${QOS_DEBUGFS:-/sys/kernel/debug/cake_mq}
 WND_PARAM=${QOS_WND_PARAM:-/sys/module/sch_cake/parameters/wnd_clamp}
 # mtk_eth: QDMA TX interrupt moderation layout (999-2731). Global, not per qdisc.
 MTK_DIM_PARAM=${QOS_MTK_DIM_PARAM:-/sys/module/mtk_eth/parameters/qdma_tx_dim}
+# DSCP (vue lecture seule) : table de marquage qosmark, gate du flowtable (fw4)
+# et parametres noyau qui restaurent le DSCP (953 + 999-733). Jamais ecrits ici.
+NFT=${QOS_NFT:-nft}
+DSCP_LEARN_PARAM=${QOS_DSCP_LEARN_PARAM:-/sys/module/nf_conntrack/parameters/dscp_learn}
+DSCP_RESTORE_PARAM=${QOS_DSCP_RESTORE_PARAM:-/sys/module/sch_cake/parameters/dscp_restore}
 # Chaine du descendant, posee par rc.local et qdma-autorate : qos-mt6000 en donne la
 # vue mais n'en est PAS le proprietaire (regle 10 : un seul ecrivain par objet).
 IFB=${QOS_IFB:-ifb4eth1}
@@ -877,8 +883,65 @@ do_stats() {
 	return 0
 }
 
+# do_dscp : vue LECTURE SEULE du marquage DSCP et du gate du flowtable. Ne lit
+# que `nft` (table inet qosmark, chaine inet fw4 forward), UCI (options
+# flow_offloading* de firewall) et deux parametres sysfs ; n'ecrit rien.
+fw_get() {
+	local v
+	v=$("$UCI" -q get "$1" 2> /dev/null) || v=
+	[ -n "$v" ] && printf '%s' "$v" || printf '-'
+}
+
+do_dscp() {
+	local out rc learn restore
+
+	echo "== Marquage qosmark (table inet qosmark) =="
+	out=$("$NFT" list table inet qosmark 2> /dev/null)
+	rc=$?
+	if [ -n "$out" ]; then
+		printf '%s\n' "$out"
+	elif [ "$rc" = 127 ]; then
+		echo "(nft indisponible)"
+	else
+		echo "(table absente)"
+	fi
+
+	echo
+	echo "== Gate du flowtable (fw4, UCI) =="
+	printf 'flow_offloading=%s hardware=%s bulk=%s bulk_bytes=%s bulk_avgpkt=%s dscp0=%s ctmark=%s\n' \
+		"$(fw_get firewall.@defaults[0].flow_offloading)" \
+		"$(fw_get firewall.@defaults[0].flow_offloading_hw)" \
+		"$(fw_get firewall.@defaults[0].flow_offloading_bulk)" \
+		"$(fw_get firewall.@defaults[0].flow_offloading_bulk_bytes)" \
+		"$(fw_get firewall.@defaults[0].flow_offloading_bulk_avgpkt)" \
+		"$(fw_get firewall.@defaults[0].flow_offloading_dscp0)" \
+		"$(fw_get firewall.@defaults[0].flow_offloading_ctmark)"
+
+	echo
+	echo "== Regles flow add @ft (live) =="
+	out=$("$NFT" list chain inet fw4 forward 2> /dev/null)
+	rc=$?
+	if [ "$rc" = 127 ]; then
+		echo "(nft indisponible)"
+	else
+		out=$(printf '%s\n' "$out" | grep 'flow add @ft')
+		if [ -n "$out" ]; then
+			printf '%s\n' "$out"
+		else
+			echo "(aucune)"
+		fi
+	fi
+
+	echo
+	echo "== Parametres noyau DSCP =="
+	learn=$(cat "$DSCP_LEARN_PARAM" 2> /dev/null) || learn=
+	restore=$(cat "$DSCP_RESTORE_PARAM" 2> /dev/null) || restore=
+	printf 'dscp_learn=%s (nf_conntrack)\n' "${learn:-absent}"
+	printf 'dscp_restore=%s (sch_cake)\n' "${restore:-absent}"
+}
+
 usage() {
-	echo "usage : $0 start | stop | check | status | stats | chain" >&2
+	echo "usage : $0 start | stop | check | status | stats | chain | dscp" >&2
 }
 
 case "$1" in
@@ -905,6 +968,10 @@ stats)
 chain)
 	load_config
 	chain_check
+	exit 0
+	;;
+dscp)
+	do_dscp
 	exit 0
 	;;
 *)

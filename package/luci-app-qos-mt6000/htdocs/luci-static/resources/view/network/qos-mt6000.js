@@ -12,6 +12,10 @@
 
 var SCRIPT = '/usr/lib/qos-mt6000/qos-mt6000.sh';
 
+function escHtml(v) {
+	return v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function validateRate(section_id, value) {
 	if (value == null || value === '')
 		return _('Required');
@@ -57,7 +61,8 @@ return view.extend({
 		return Promise.all([
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'chain' ]), ''),
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'status' ]), ''),
-			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'stats' ]), '')
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'stats' ]), ''),
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'dscp' ]), '')
 		]);
 	},
 
@@ -65,6 +70,7 @@ return view.extend({
 		var chain = (data && data[0]) || '';
 		var status = (data && data[1]) || '';
 		var statsText = (data && data[2]) || '';
+		var dscpText = (data && data[3]) || '';
 		var m, s, o;
 
 		m = new form.Map('qos-mt6000', _('GL-MT6000 QoS'),
@@ -77,6 +83,7 @@ return view.extend({
 		s.tab('qdisc', _('Root qdisc'));
 		s.tab('tuning', _('cake_mq tuning'));
 		s.tab('chain', _('Download chain'));
+		s.tab('dscp', _('DSCP'));
 
 		o = s.taboption('qdisc', form.Flag, 'enabled', _('Enable'),
 			_('When off, the root qdisc is left untouched.'));
@@ -285,12 +292,18 @@ return view.extend({
 			  'LAN queues (qdma-autorate). Read-only: this service does not own them.'));
 		o.rawhtml = true;
 		o.cfgvalue = function() {
-			var esc = function(v) {
-				return v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-			};
-
 			return '<pre style="overflow:auto">' +
-				(chain && chain.trim() ? esc(chain) : _('No chain available.')) + '</pre>';
+				(chain && chain.trim() ? escHtml(chain) : _('No chain available.')) + '</pre>';
+		};
+
+		o = s.taboption('dscp', form.DummyValue, '_dscp', _('DSCP marking and flowtable gate'),
+			_('Read-only view: the qosmark rules (DSCP EF and ct mark bit), the fw4 flowtable gate ' +
+			  'options, the live flow add @ft rules and the DSCP kernel parameters. Snapshot taken ' +
+			  'when the page was loaded.'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<pre style="overflow:auto">' +
+				(dscpText && dscpText.trim() ? escHtml(dscpText) : _('No DSCP view available.')) + '</pre>';
 		};
 
 		var m2 = new form.Map('qdma-autorate', _('QDMA offload (qdma-autorate)'),
