@@ -1,0 +1,297 @@
+netfilter: restore the peer DSCP on forwarded replies
+
+On the way out of the router, dscp_learn (953) keeps for each connection
+direction the DSCP its packets last left with: what a LAN device asked
+for on a request, for instance. On the reply direction an ISP may have
+cleared or rewritten that DSCP, so whatever classifies the packet toward
+the LAN (bridge, Wi-Fi QoS map, egress qdiscs) sees the ISP's value.
+
+With dscp_restore_nf on (and dscp_learn on), restore on reply packets the
+DSCP the original direction last left with: in a POST_ROUTING hook just
+before the mangle rules for the slow path, so a rule that marks replies
+still has the last word, and in the flowtable software fast path alongside
+nf_flow_dscp_learn() for offloaded flows. Only the six DSCP bits change
+(ECN kept, IPv6 CHECKSUM_COMPLETE sum and IPv4 skb->priority updated);
+ICMP related packets and the bridge flowtable path (which leaves routed
+headers alone) are skipped. A reply is left alone when its connection's
+original direction was never learned (0 is not a mark to write; 953's
+learned bit tells that apart from CS0) or when the connection was opened
+from the WAN through a DNAT (port-forward, hairpin): its original is the
+remote side, not a mark the LAN asked for. IPv4 and IPv6, default off
+(static key; while off the extra postrouting hook only takes a branch).
+
+This is the netfilter counterpart of sch_cake's dscp_restore (999-733),
+whose site is a washing CAKE reached by a redirected ingress packet: the
+only such CAKE on this fork's datapath is ifb4eth1, which forwarded
+downloads have not been seen to reach; these sites see the replies of the
+software path (slow path and software flowtable fast path). No upstream
+equivalent; written for this fork on top of 953, re-validate at every
+kernel bump.
+
+Limits: hardware-offloaded flows (HFO/PPE) and bridged (non-routed)
+packets do not pass these hooks; a bridged packet only reaches the
+postrouting hook with br_netfilter and bridge-nf-call-ip[6]tables on
+(off on this fork), where it would be restored too. The reply's own DSCP
+is discarded for a connection whose LAN original was learned: the mark
+the LAN asked for comes back even if the remote answers with another.
+Any LAN device can have its own upload mark come back as an EF class on
+its downloads on Wi-Fi (UP6/AC_VO) and CAKE. The fast path recomputes
+skb->priority from the flow's remembered value; the slow path from the
+restored DSCP when the kernel forwards with ip_fwd_update_priority.
+
+Signed-off-by: khristophe972-glitch <khristophe972@gmail.com>
+
+---
+--- a/include/net/netfilter/nf_conntrack.h
++++ b/include/net/netfilter/nf_conntrack.h
+@@ -145,6 +145,33 @@
+ 		WRITE_ONCE(ct->dscp[dir], dscp);
+ }
+ 
++DECLARE_STATIC_KEY_FALSE(nf_ct_dscp_restore_key);
++
++/* The DSCP to give a packet of @dir, or -1 to leave it: reply packets only,
++ * caller checks nf_ct_dscp_restore_key, dscp_learn fills the table. A
++ * connection the WAN opened (port-forward, hairpin: IPS_DST_NAT) whose
++ * original direction is the remote side is left alone: its reply is not
++ * answering a mark the LAN asked for. An original direction never learned
++ * (dscp_learn off or late) is left alone too: 0 is not a mark to write.
++ * Otherwise the value is what the LAN side's original direction last left
++ * the router with, so the mark a LAN device asked for comes back on the
++ * answer an ISP may have cleared.
++ */
++static inline int nf_ct_dscp_reply(const struct nf_conn *ct,
++				   enum ip_conntrack_dir dir)
++{
++	u8 dscp;
++
++	if (dir != IP_CT_DIR_REPLY ||
++	    !static_key_enabled(&nf_ct_dscp_learn_key) ||
++	    test_bit(IPS_DST_NAT_BIT, &ct->status))
++		return -1;
++	dscp = READ_ONCE(ct->dscp[IP_CT_DIR_ORIGINAL]);
++	if (!(dscp & NF_CT_DSCP_LEARNED))
++		return -1;
++	return dscp & NF_CT_DSCP_MASK;
++}
++
+ static inline struct nf_conn *
+ nf_ct_to_nf_conn(const struct nf_conntrack *nfct)
+ {
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -95,6 +95,36 @@
+ module_param_cb(dscp_learn, &nf_ct_dscp_learn_ops, NULL, 0644);
+ MODULE_PARM_DESC(dscp_learn, "Keep the DSCP each direction of a connection last left the router with");
+ 
++DEFINE_STATIC_KEY_FALSE(nf_ct_dscp_restore_key);
++EXPORT_SYMBOL_GPL(nf_ct_dscp_restore_key);
++
++static int nf_ct_dscp_restore_set(const char *val, const struct kernel_param *kp)
++{
++	bool on;
++	int ret = kstrtobool(val, &on);
++
++	if (ret)
++		return ret;
++	if (on)
++		static_branch_enable(&nf_ct_dscp_restore_key);
++	else
++		static_branch_disable(&nf_ct_dscp_restore_key);
++	return 0;
++}
++
++static int nf_ct_dscp_restore_get(char *buffer, const struct kernel_param *kp)
++{
++	return sysfs_emit(buffer, "%c\n",
++			  static_key_enabled(&nf_ct_dscp_restore_key) ? 'Y' : 'N');
++}
++
++static const struct kernel_param_ops nf_ct_dscp_restore_ops = {
++	.set = nf_ct_dscp_restore_set,
++	.get = nf_ct_dscp_restore_get,
++};
++module_param_cb(dscp_restore_nf, &nf_ct_dscp_restore_ops, NULL, 0644);
++MODULE_PARM_DESC(dscp_restore_nf, "Restore the reply DSCP of forwarded flows from what the other direction left with (dscp_learn)");
++
+ struct hlist_nulls_head *nf_conntrack_hash __read_mostly;
+ EXPORT_SYMBOL_GPL(nf_conntrack_hash);
+ 
+--- a/net/netfilter/nf_conntrack_proto.c
++++ b/net/netfilter/nf_conntrack_proto.c
+@@ -25,6 +25,8 @@
+ #include <net/route.h>
+ #include <net/ip.h>
+ #include <net/dsfield.h>
++#include <net/checksum.h>
++#include <net/inet_ecn.h>
+ 
+ #include <linux/netfilter_ipv4.h>
+ #include <linux/netfilter_ipv6.h>
+@@ -157,6 +159,74 @@
+ 	}
+ }
+ 
++/* Put back on the reply the DSCP the request left with, before the packet
++ * is queued for its LAN device: the bridge, Wi-Fi QoS map and egress qdiscs
++ * then classify it by the mark the LAN asked for. ECN bits are kept.
++ * Runs before the postrouting mangle rules, so a rule that marks replies
++ * still has the last word; learn (nf_confirm, last in postrouting) keeps
++ * recording what each direction actually leaves with.
++ */
++static unsigned int nf_conntrack_dscp_restore(void *priv, struct sk_buff *skb,
++					      const struct nf_hook_state *state)
++{
++	enum ip_conntrack_info ctinfo;
++	unsigned int hlen;
++	struct nf_conn *ct;
++	u8 dsfield;
++	int dscp;
++
++	if (!static_branch_unlikely(&nf_ct_dscp_restore_key))
++		return NF_ACCEPT;
++
++	ct = nf_ct_get(skb, &ctinfo);
++	if (!ct || in_vrf_postrouting(state) ||
++	    ctinfo == IP_CT_RELATED || ctinfo == IP_CT_RELATED_REPLY)
++		return NF_ACCEPT;
++
++	dscp = nf_ct_dscp_reply(ct, CTINFO2DIR(ctinfo));
++	if (dscp < 0)
++		return NF_ACCEPT;
++
++	switch (state->pf) {
++	case NFPROTO_IPV4:
++		hlen = sizeof(struct iphdr);
++		dsfield = ipv4_get_dsfield(ip_hdr(skb));
++		break;
++	case NFPROTO_IPV6:
++		hlen = sizeof(struct ipv6hdr);
++		dsfield = ipv6_get_dsfield(ipv6_hdr(skb));
++		break;
++	default:
++		return NF_ACCEPT;
++	}
++	if ((dsfield & ~INET_ECN_MASK) == (dscp << 2))
++		return NF_ACCEPT;
++	if (skb_ensure_writable(skb, skb_network_offset(skb) + hlen))
++		return NF_ACCEPT;
++
++	switch (state->pf) {
++	case NFPROTO_IPV4:
++		ipv4_change_dsfield(ip_hdr(skb), INET_ECN_MASK, dscp << 2);
++		/* ip_forward() set it from the DSCP before the restore. */
++		if ((IPCB(skb)->flags & IPSKB_FORWARDED) &&
++		    READ_ONCE(state->net->ipv4.sysctl_ip_fwd_update_priority))
++			skb->priority = rt_tos2priority(ip_hdr(skb)->tos);
++		break;
++	case NFPROTO_IPV6: {
++		struct ipv6hdr *ip6h = ipv6_hdr(skb);
++		__be32 from = *(__be32 *)ip6h;
++
++		ipv6_change_dsfield(ip6h, INET_ECN_MASK, dscp << 2);
++		if (skb->ip_summed == CHECKSUM_COMPLETE)
++			skb->csum = csum_add(csum_sub(skb->csum,
++						      (__force __wsum)from),
++					     (__force __wsum)*(__be32 *)ip6h);
++		break;
++	}
++	}
++	return NF_ACCEPT;
++}
++
+ unsigned int nf_confirm(void *priv,
+ 			struct sk_buff *skb,
+ 			const struct nf_hook_state *state)
+@@ -281,6 +351,12 @@
+ 		.priority	= NF_IP_PRI_CONNTRACK_CONFIRM,
+ 	},
+ 	{
++		.hook		= nf_conntrack_dscp_restore,
++		.pf		= NFPROTO_IPV4,
++		.hooknum	= NF_INET_POST_ROUTING,
++		.priority	= NF_IP_PRI_MANGLE - 20,
++	},
++	{
+ 		.hook		= nf_confirm,
+ 		.pf		= NFPROTO_IPV4,
+ 		.hooknum	= NF_INET_LOCAL_IN,
+@@ -438,6 +514,12 @@
+ 		.priority	= NF_IP6_PRI_LAST,
+ 	},
+ 	{
++		.hook		= nf_conntrack_dscp_restore,
++		.pf		= NFPROTO_IPV6,
++		.hooknum	= NF_INET_POST_ROUTING,
++		.priority	= NF_IP6_PRI_MANGLE - 20,
++	},
++	{
+ 		.hook		= nf_confirm,
+ 		.pf		= NFPROTO_IPV6,
+ 		.hooknum	= NF_INET_LOCAL_IN,
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -11,6 +11,7 @@
+ #include <linux/etherdevice.h>
+ #include <net/gso.h>
+ #include <net/dsfield.h>
++#include <net/inet_ecn.h>
+ #include <net/ip.h>
+ #include <net/ipv6.h>
+ #include <net/ip6_route.h>
+@@ -463,6 +464,39 @@
+ 		nf_ct_dscp_learn(flow->ct, (enum ip_conntrack_dir)dir, dsfield);
+ }
+ 
++/* Same restore as the slow path's nf_conntrack_dscp_restore(), on the reply
++ * an offloaded flow carries past it: the header is already writable
++ * (skb_try_make_writable above), ECN bits are kept.
++ */
++static void nf_flow_dscp_restore(struct flow_offload *flow, struct sk_buff *skb,
++				 enum flow_offload_tuple_dir dir,
++				 struct iphdr *iph, struct ipv6hdr *ip6h)
++{
++	int dscp;
++
++	if (!static_branch_unlikely(&nf_ct_dscp_restore_key))
++		return;
++	dscp = nf_ct_dscp_reply(flow->ct, (enum ip_conntrack_dir)dir);
++	if (dscp < 0)
++		return;
++	if (iph) {
++		if ((ipv4_get_dsfield(iph) & ~INET_ECN_MASK) == (dscp << 2))
++			return;
++		ipv4_change_dsfield(iph, INET_ECN_MASK, dscp << 2);
++	} else {
++		__be32 from;
++
++		if ((ipv6_get_dsfield(ip6h) & ~INET_ECN_MASK) == (dscp << 2))
++			return;
++		from = *(__be32 *)ip6h;
++		ipv6_change_dsfield(ip6h, INET_ECN_MASK, dscp << 2);
++		if (skb->ip_summed == CHECKSUM_COMPLETE)
++			skb->csum = csum_add(csum_sub(skb->csum,
++						      (__force __wsum)from),
++					     (__force __wsum)*(__be32 *)ip6h);
++	}
++}
++
+ 
+ /* Whether a packet the fast path forwards gets its conntrack entry. Each one
+  * costs an atomic reference here, another for every segment the packet is
+@@ -569,6 +603,7 @@
+ 	nf_flow_nat_ip(flow, skb, thoff, dir, iph);
+ 
+ 	nf_flow_dscp_learn(flow, dir, ipv4_get_dsfield(iph));
++	nf_flow_dscp_restore(flow, skb, dir, iph, NULL);
+ 	ip_decrease_ttl(iph);
+ clear_tstamp:
+ 	skb_clear_tstamp(skb);
+@@ -893,6 +928,7 @@
+ 	nf_flow_nat_ipv6(flow, skb, dir, ip6h);
+ 
+ 	nf_flow_dscp_learn(flow, dir, ipv6_get_dsfield(ip6h));
++	nf_flow_dscp_restore(flow, skb, dir, NULL, ip6h);
+ 	ip6h->hop_limit--;
+ clear_tstamp:
+ 	skb_clear_tstamp(skb);

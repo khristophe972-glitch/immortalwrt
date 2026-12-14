@@ -25,6 +25,10 @@ FLOW_OFFLOAD_DIR_* and IP_CT_DIR_* have the same values). Their KUnit hunk
 is dropped: net/netfilter/nf_flow_table_ip_test.c does not exist in 6.18
 and KUnit is not built here.
 
+Each direction's byte keeps a learned flag in bit 7 (the DSCP is six
+bits), so a consumer can tell an entry never filled from a real CS0;
+nf_ct_get_peer_dscp() masks it and still gives 0 for both.
+
 Limits, by construction: nf_ct_get_peer_dscp() uses skb->dev and the
 default conntrack zone (non-default zones are not learned); "two bytes in
 a hole" holds with NF_CONNTRACK_SECMARK=n (if it is ever enabled with
@@ -83,29 +87,33 @@ off.
  
  #include <linux/netfilter/nf_conntrack_common.h>
  #include <linux/netfilter/nf_conntrack_tcp.h>
-@@ -112,6 +113,11 @@
+@@ -112,6 +113,12 @@
  	u_int32_t mark;
  #endif
  
 +	/* The DSCP each direction's packets last left the router with, while
-+	 * nf_conntrack.dscp_learn is on (nf_ct_get_peer_dscp()).
++	 * nf_conntrack.dscp_learn is on (nf_ct_get_peer_dscp()), bit 7 set
++	 * once learned (NF_CT_DSCP_LEARNED).
 +	 */
 +	u8 dscp[IP_CT_DIR_MAX];
 +
  #ifdef CONFIG_NF_CONNTRACK_SECMARK
  	u_int32_t secmark;
  #endif
-@@ -123,6 +129,18 @@
+@@ -123,6 +130,21 @@
  	union nf_conntrack_proto proto;
  };
  
 +DECLARE_STATIC_KEY_FALSE(nf_ct_dscp_learn_key);
 +
++#define NF_CT_DSCP_LEARNED	0x80
++#define NF_CT_DSCP_MASK		0x3f
++
 +/* @dsfield: the packet's DS field, ECN bits and all */
 +static inline void nf_ct_dscp_learn(struct nf_conn *ct,
 +				    enum ip_conntrack_dir dir, u8 dsfield)
 +{
-+	u8 dscp = dsfield >> 2;
++	u8 dscp = (dsfield >> 2) | NF_CT_DSCP_LEARNED;
 +
 +	if (READ_ONCE(ct->dscp[dir]) != dscp)
 +		WRITE_ONCE(ct->dscp[dir], dscp);
@@ -192,7 +200,7 @@ off.
  struct hlist_nulls_head *nf_conntrack_hash __read_mostly;
  EXPORT_SYMBOL_GPL(nf_conntrack_hash);
  
-@@ -2268,6 +2303,46 @@
+@@ -2299,6 +2334,47 @@
  	return true;
  }
  
@@ -206,7 +214,8 @@ off.
 +
 +	ct = nf_ct_get(skb, &ctinfo);
 +	if (ct) {
-+		*dscp = READ_ONCE(ct->dscp[!CTINFO2DIR(ctinfo)]);
++		*dscp = READ_ONCE(ct->dscp[!CTINFO2DIR(ctinfo)]) &
++			NF_CT_DSCP_MASK;
 +		return true;
 +	}
 +
@@ -230,7 +239,7 @@ off.
 +		return false;
 +
 +	ct = nf_ct_tuplehash_to_ctrack(hash);
-+	*dscp = READ_ONCE(ct->dscp[!NF_CT_DIRECTION(hash)]);
++	*dscp = READ_ONCE(ct->dscp[!NF_CT_DIRECTION(hash)]) & NF_CT_DSCP_MASK;
 +	nf_ct_put(ct);
 +
 +	return true;
@@ -239,7 +248,7 @@ off.
  /* Bring out ya dead! */
  static struct nf_conn *
  get_next_corpse(int (*iter)(struct nf_conn *i, void *data),
-@@ -2684,6 +2759,7 @@
+@@ -2720,6 +2796,7 @@
  	.update		= nf_conntrack_update,
  	.destroy	= nf_ct_destroy,
  	.get_tuple_skb  = nf_conntrack_get_tuple_skb,
