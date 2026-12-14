@@ -1,0 +1,312 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 12:00:00 +0100
+Subject: [PATCH] net/sched: sch_cake: cake_mq: let small Voice and Video
+ packets pass a Bulk hold
+
+In cake_mq, a small isolated Voice or Video packet (a lone non-GSO frame
+<= 512 bytes) can pass the shaper wait caused by a Bulk backlog: both
+shaper clocks charge it, it takes one frame of debt against the original
+Bulk wait, and early sends are paced at a quarter of the shared rate
+across the real TX queues, with one frame of burst per queue.
+
+Rewrite of OddBlueDog/openwrt milkflint-25.12 588f319843 (sub-commits
+66b19601a502, 3f182e184547, 9eae312e8215: mq_bulk_ahead) onto this
+tree's cake_mq lineage (999-711..734). The upstream variant builds on
+the MilkFlint cake_mq rework (mq_sparse, cake_mq_ewma, cake_mq_share,
+cake_mq_bid, cake_mq_rescale_wait, CAKE_MQ_UNIT, mq_seen_tins), which
+this lineage does not carry: the same contract is re-expressed with
+mq_bulk_due / mq_bulk_next, the existing time_next_packet/rate_ns
+shaper clocks and flow->deficit. Unlike the upstream variant there is
+no priority_wake yet on this lineage, so a wake that relies on the
+watchdog can be delayed by up to wake_slack_us.
+
+Tin layout of this tree (standard cake): diffserv4 and diffserv3 both
+put Best Effort at tin 0, Bulk at tin 1, and the priority tins at
+tin_cnt - 1 downwards (diffserv4: 3 Latency, 2 Streaming; diffserv3:
+2 Latency). The early pass walks tin_cnt - 1 down to 2 and never looks
+at Best Effort or Bulk; early service is disabled while the instance
+shaper is at the full rate (no sharing hold to break).
+
+mq_bulk_split from the same series is omitted: it fixes two effects of
+MilkFlint's mq_bulk_share on a host-spanning flow weighting -- the Bulk
+threshold and the sparse tin weight, neither of which exists here. Our
+weighting (cake_mq_bulk_flows with flow_weight) sums the bulk flow
+counts of each sub-cake only; a 5-tuple can hash onto several TX
+queues and so appear in several sub-cakes, but no formula counts one
+flow twice.
+
+KUnit tests of the upstream commit are omitted (no KUnit suite for
+cake in this tree). The module parameter mq_bulk_ahead defaults to on,
+as upstream. Anchors regenerated on 6.18.66 with this tree's cake_mq
+series: hunk at 0 offset, 0 fuzz.
+
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -344,6 +344,11 @@
+ 	/* time_next = time_this + ((len * rate_ns) >> rate_shft) */
+ 	ktime_t		time_next_packet;
+ 	ktime_t		failsafe_next_packet;
++	/* mq_bulk_ahead: end of the Bulk hold early sends may pass, and the
++	 * pacing of those early sends across holds.
++	 */
++	ktime_t		mq_bulk_due;
++	ktime_t		mq_bulk_next;
+ 	u64		rate_ns;
+ 	u16		rate_shft;
+ 	u16		overflow_timeout;
+@@ -2741,6 +2746,156 @@
+ 					 (u64)READ_ONCE(wake_slack_us) * NSEC_PER_USEC);
+ }
+ 
++/* mq_bulk_ahead : dans cake_mq, un petit paquet isole Voice ou Video peut
++ * passer une attente Bulk. Chaque file TX a sa propre sous-cake au partage
++ * courant ; un Bulk en tete y retient tout, y compris un petit paquet d'un
++ * appel ou d'un jeu arrive apres. Le paquet anticipe reste charge au debit
++ * de son tin, aux deux horloges du shaper (cake_advance_shaper) et a son
++ * flux ; seul le budget de service anticipe le borne :
++ * - au plus une trame Ethernet de dette sur l'attente Bulk d'origine
++ *   (mq_bulk_due, qui n'avance pas sur un envoi anticipe) ;
++ * - entre deux attentes, un quart du debit partage entre les files TX
++ *   reelles, avec une rafale d'une trame par file (mq_bulk_next).
++ * Les tins prioritaires (Voice et, en diffserv4, Video) partagent le meme
++ * budget. Pas d'envoi anticipe si le shaper d'instance est au debit plein :
++ * il n'y a alors aucune tenue de partage a percer.
++ */
++#define CAKE_AHEAD_LOOK		8
++#define CAKE_PRIORITY_MAX	512
++#define CAKE_BULK_FRAME_LEN	1514
++static bool mq_bulk_ahead __read_mostly = true;
++module_param(mq_bulk_ahead, bool, 0644);
++MODULE_PARM_DESC(mq_bulk_ahead,
++		 "cake_mq: let small sparse Voice and Video packets pass a Bulk hold (default on)");
++
++/* Premier flot nouveau d'un tin, avec un seul petit paquet non-GSO en tete
++ * et un deficit positif : les huit premiers seulement sont examines.
++ * Pendant la tenue Bulk d'origine (bypass), on regarde au-dela d'un flux
++ * actif, gros ou GSO ; sinon on s'arrete au premier, comme DRR le ferait.
++ */
++static struct cake_flow *cake_priority_flow(struct cake_tin_data *b,
++					    bool bypass)
++{
++	struct cake_flow *flow;
++	int n = 0;
++
++	list_for_each_entry(flow, &b->new_flows, flowchain) {
++		struct sk_buff *skb;
++
++		if (++n > CAKE_AHEAD_LOOK)
++			break;
++		skb = flow->head;
++		if (!skb || flow->deficit <= 0)
++			continue;
++		if (!skb->next && !skb_is_gso(skb) &&
++		    qdisc_pkt_len(skb) <= CAKE_PRIORITY_MAX &&
++		    get_cobalt_cb(skb)->adjusted_len <= CAKE_PRIORITY_MAX)
++			return flow;
++		if (!bypass)
++			break;
++	}
++	return NULL;
++}
++
++/* Vrai si le shaper d'instance porte encore le debit plein (meme encodage
++ * que cake_mq_set_shaper_rate) : rien n'est partage, pas de tenue a percer.
++ */
++static bool cake_mq_shaper_is_full(const struct cake_sched_data *q, u64 rate)
++{
++	u64 rate_ns = ((u64)NSEC_PER_SEC) << 34;
++	u16 rate_shft = 34;
++
++	rate_ns = div64_u64(rate_ns, max_t(u64, 64, rate));
++	while (!!(rate_ns >> 34)) {
++		rate_ns >>= 1;
++		rate_shft--;
++	}
++	return q->rate_ns == rate_ns && q->rate_shft == rate_shft;
++}
++
++static bool cake_mq_bulk_charge(struct cake_sched_data *q, ktime_t now,
++				u64 rate, u32 txqs, u32 len)
++{
++	u64 budget, dur, burst;
++	ktime_t next;
++
++	if (!rate || !len || len > CAKE_BULK_FRAME_LEN)
++		return false;
++	if (!txqs)
++		txqs = 1;
++	budget = div64_u64(rate >> 2, txqs);
++	if (!budget)
++		return false;
++	/* Seul le service encore du compte. Un envoi anticipe avance le
++	 * shaper, jamais mq_bulk_due ; une fois l'attente d'origine passee,
++	 * le temps reel rembourse la dette restante au debit courant.
++	 */
++	if (ktime_after(q->time_next_packet,
++			ktime_add_ns(max_t(ktime_t, now, q->mq_bulk_due),
++				     ((CAKE_BULK_FRAME_LEN - len) * q->rate_ns) >> q->rate_shft)))
++		return false;
++	dur = div64_u64((u64)len * NSEC_PER_SEC - 1, budget) + 1;
++	burst = div64_u64((u64)CAKE_BULK_FRAME_LEN * NSEC_PER_SEC, budget);
++	next = ktime_add_ns(max_t(ktime_t, now, q->mq_bulk_next), dur);
++	if (ktime_after(next, ktime_add_ns(now, burst)))
++		return false;
++	q->mq_bulk_next = next;
++	return true;
++}
++
++static struct cake_flow *cake_mq_bulk_ahead(struct Qdisc *sch,
++					    struct cake_sched_data *q,
++					    ktime_t now, u16 *out_tin)
++{
++	bool held;
++	u64 rate;
++	int tin;
++
++	if (!q->mq_bulk_due || !READ_ONCE(mq_bulk_ahead))
++		return NULL;
++	/* diffserv3 et diffserv4 seulement : 1 = Bulk dans notre disposition. */
++	if (q->tin_cnt < 3 || q->tin_order != bulk_order)
++		return NULL;
++	held = ktime_after(q->mq_bulk_due, now);
++	if (!held && !q->tins[1].tin_backlog)
++		return NULL;
++	rate = READ_ONCE(q->config->rate_bps);
++	if (!rate || !q->rate_ns)
++		return NULL;
++	if (cake_mq_shaper_is_full(q, rate))
++		return NULL;
++	/* Disposition diffserv3/4 : 0 = Best Effort, 1 = Bulk, 2 = Streaming
++	 * (diffserv4) ou Latence (diffserv3), 3 = Latence (diffserv4). On
++	 * parcourt du plus prioritaire (tin_cnt-1) vers le bas, jamais 0 ni 1.
++	 */
++	for (tin = q->tin_cnt - 1; tin >= 2; tin--) {
++		struct cake_tin_data *b = &q->tins[tin];
++		struct cake_flow *flow;
++
++		if (!b->tin_backlog || !b->tin_rate_ns)
++			continue;
++		flow = cake_priority_flow(b, held);
++		if (!flow)
++			continue;
++		/* Les tins prioritaires partagent la meme allowance : si ce
++		 * paquet n'y entre pas, on ne depense pas le reste sur un plus
++		 * petit.
++		 */
++		if (!cake_mq_bulk_charge(q, now, rate,
++					 cake_mq_queue_count(qdisc_dev(sch)),
++					 get_cobalt_cb(flow->head)->adjusted_len))
++			return NULL;
++		/* Partir de maintenant : sinon un tin en retard rattrape son
++		 * planificateur au-dela de son debit.
++		 */
++		if (ktime_before(b->time_next_packet, now))
++			b->time_next_packet = now;
++		*out_tin = tin;
++		return flow;
++	}
++	return NULL;
++}
++
+ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+ 			struct sk_buff **to_free)
+ {
+@@ -3088,6 +3243,8 @@
+ 	struct cake_flow *flow;
+ 	struct list_head *head;
+ 	bool first_flow = true;
++	bool ahead = false;
++	struct cake_flow *ahead_flow = NULL;
+ 	struct sk_buff *skb;
+ 	u64 delay;
+ 	u32 len;
+@@ -3446,12 +3603,29 @@
+ 	}
+ 
+ begin:
++	ahead = false;
++	ahead_flow = NULL;
+ 	/* global hard shaper */
+ 	if (ktime_after(q->time_next_packet, now) &&
+ 	    ktime_after(q->failsafe_next_packet, now)) {
+ 		u64 next = min(ktime_to_ns(q->time_next_packet),
+ 			       ktime_to_ns(q->failsafe_next_packet));
+ 
++		/* Attente du shaper : un petit paquet isole Voice/Video
++		 * peut passer si l'allowance de mq_bulk_ahead le permet.
++		 */
++		if (q->config->is_shared && q->rate_ns) {
++			u16 atin = 0;
++
++			ahead_flow = cake_mq_bulk_ahead(sch, q, now, &atin);
++			if (ahead_flow) {
++				ahead = true;
++				q->cur_tin = atin;
++				b = q->tins + atin;
++				goto ahead_pick;
++			}
++		}
++
+ 		/* Ici et seulement ici : le shaper d'instance refuse, et le
+ 		 * paquet reste en file (la garde de tete a etabli qlen >= 1).
+ 		 * Le compteur overlimits ne distingue pas ce cas de celui de
+@@ -3528,6 +3702,14 @@
+ 			return NULL;
+ 	}
+ 
++ahead_pick:
++	if (ahead_flow) {
++		flow = ahead_flow;
++		q->cur_flow = flow - b->flows;
++		first_flow = false;
++		goto have_flow;
++	}
++
+ retry:
+ 	/* service this class */
+ 	head = &b->decaying_flows;
+@@ -3546,6 +3728,7 @@
+ 	q->cur_flow = flow - b->flows;
+ 	first_flow = false;
+ 
++have_flow:
+ 	/* flow isolation (DRR++) */
+ 	if (flow->deficit <= 0) {
+ 		/* Keep all flows with deficits out of the sparse and decaying
+@@ -3683,6 +3866,17 @@
+ 	flow->deficit -= len;
+ 	b->tin_deficit -= len;
+ 
++	if (q->config->is_shared && q->rate_ns) {
++		/* Tant que du Bulk reste en file, l'attente courante borne
++		 * les envois anticipes. Un envoi anticipe ne la prolonge pas.
++		 */
++		if (!ahead)
++			q->mq_bulk_due = READ_ONCE(mq_bulk_ahead) &&
++				q->tin_cnt >= 3 && q->tin_order == bulk_order &&
++				(q->cur_tin == 1 || q->tins[1].tin_backlog) ?
++				q->time_next_packet : 0;
++	}
++
+ 	if (ktime_after(q->time_next_packet, now) && sch->q.qlen) {
+ 		u64 next = min(ktime_to_ns(q->time_next_packet),
+ 			       ktime_to_ns(q->failsafe_next_packet));
+@@ -3720,6 +3914,8 @@
+ 	for (c = 0; c < CAKE_MAX_TINS; c++)
+ 		cake_clear_tin(sch, c);
+ 	memset(q->dscp_memo, 0, sizeof(q->dscp_memo));
++	q->mq_bulk_due = 0;
++	q->mq_bulk_next = 0;
+ }
+ 
+ static const struct nla_policy cake_policy[TCA_CAKE_MAX + 1] = {
+@@ -4079,6 +4275,8 @@
+ 	qd->buffer_limit = min(qd->buffer_limit,
+ 			       max(sch->limit * psched_mtu(qdisc_dev(sch)),
+ 				   q->buffer_config_limit));
++	qd->mq_bulk_due = 0;
++	qd->mq_bulk_next = 0;
+ }
+ 
+ static int cake_config_change(struct cake_sched_config *q, struct nlattr *opt,
