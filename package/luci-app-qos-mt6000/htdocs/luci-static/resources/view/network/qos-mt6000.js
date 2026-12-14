@@ -306,6 +306,55 @@ return view.extend({
 				(dscpText && dscpText.trim() ? escHtml(dscpText) : _('No DSCP view available.')) + '</pre>';
 		};
 
+		var m3 = new form.Map('firewall', _('Flowtable gate (fw4)'),
+			_('Options of /etc/config/firewall used by fw4 to decide which flows enter the ' +
+			  'flowtable (ft). Saved with Save & Apply: the firewall service reloads and ' +
+			  'regenerates the flow add @ft rules. With software offloading (SFO, the chosen ' +
+			  'regime) the gate does not move traffic out of cake_mq.'));
+		var s3 = m3.section(form.TypedSection, 'defaults', _('Defaults'),
+			_('Flow offloading options of the anonymous defaults section of /etc/config/firewall.'));
+		s3.anonymous = true;
+		s3.addremove = false;
+
+		o = s3.option(form.Flag, 'flow_offloading', _('Flow offloading'),
+			_('Master switch: add eligible flows to the flowtable.'));
+		o.default = '1';
+
+		o = s3.option(form.Flag, 'flow_offloading_hw', _('Hardware offloading'),
+			_('Off (0) is the chosen SFO regime: software flowtable only. On hands flows to the ' +
+			  'PPE, which bypasses cake_mq.'));
+		o.default = '0';
+
+		o = s3.option(form.Flag, 'flow_offloading_bulk', _('Bulk flows only'),
+			_('Only add flows whose per-direction byte count and average packet size exceed the ' +
+			  'thresholds below.'));
+		o.default = '0';
+
+		o = s3.option(form.Value, 'flow_offloading_bulk_bytes', _('Bulk minimum bytes'),
+			_('Bytes (in the original or reply direction) a flow must exceed to enter the flowtable ' +
+			  'when "Bulk flows only" is on. Default 262144.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '262144';
+		o.optional = true;
+
+		o = s3.option(form.Value, 'flow_offloading_bulk_avgpkt', _('Bulk minimum average packet size'),
+			_('Average packet size a flow must exceed (same direction). Default 700.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '700';
+		o.optional = true;
+
+		o = s3.option(form.Flag, 'flow_offloading_dscp0', _('DSCP 0 only'),
+			_('Only add flows whose packets carry DSCP CS0 (0). Alone this does not protect a ' +
+			  'flow: the reply direction may arrive with another DSCP.'));
+		o.default = '0';
+
+		o = s3.option(form.Value, 'flow_offloading_ctmark', _('Conntrack mark mask'),
+			_('Integer mask: a flow is added only when ct mark & MASK == 0. 0 disables the test; ' +
+			  '128 (0x80) excludes the flows marked by qosmark.'));
+		o.datatype = 'uinteger';
+		o.placeholder = '128';
+		o.optional = true;
+
 		var m2 = new form.Map('qdma-autorate', _('QDMA offload (qdma-autorate)'),
 			_('Hardware cap of the LAN queues (kmod-qdma-rl) and the Wi-Fi AQL loop. Every value is ' +
 			  'checked again by the service before it reaches the hardware.'));
@@ -579,9 +628,10 @@ return view.extend({
 			});
 		}, 5);
 
-		return Promise.all([ m.render(), m2.render() ]).then(function(nodes) {
+		return Promise.all([ m.render(), m2.render(), m3.render() ]).then(function(nodes) {
 			return E('div', {}, [
 				nodes[0],
+				nodes[2],
 				nodes[1],
 				liveNode,
 				E('h3', {}, _('Status')),

@@ -93,7 +93,10 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 
 La page LuCI a un onglet « DSCP » qui affiche la sortie de `qos-mt6000.sh dscp` (table
 `inet qosmark`, options `flow_offloading_*` de fw4, regles `flow add @ft` vivantes, parametres
-`dscp_learn`/`dscp_restore`).
+`dscp_learn`/`dscp_restore`). Un formulaire « Flowtable gate (fw4) » edite les options du gate
+dans `/etc/config/firewall` (`flow_offloading`, `_hw`, `_bulk`, `_bulk_bytes`, `_bulk_avgpkt`,
+`_dscp0`, `_ctmark`) : Save & Apply commit le fichier, le trigger procd de l'init `firewall`
+recharge fw4 ; l'ACL rpcd du paquet LuCI inclut `firewall` en lecture/ecriture pour cela.
 
 ## Migration depuis rc.local
 
