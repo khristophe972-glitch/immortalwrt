@@ -5,7 +5,12 @@ Add opt-in defaults that restrict which flows are added to the hardware
 flowtable: DSCP 0 only, exclude flows whose conntrack mark matches a
 configured mask, and/or bulk flows only (per-direction byte count and
 average packet size, both directions). All options default to off, in
-which case the emitted rule is unchanged.
+which case the flows selected are unchanged.
+
+Every rule is emitted twice: one for UDP (unchanged) and one for TCP
+that excludes SYN, FIN and RST packets (tcp flags & (syn | fin | rst) ==
+0), so a handshake or teardown segment never reaches the flow add
+expression.
 
 This keeps latency-sensitive flows in the netfilter path and therefore
 in cake_mq, while bulk traffic stays on the PPE. The DSCP condition is
@@ -14,7 +19,7 @@ either marking both directions or using the conntrack mark mask.
 
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -565,6 +565,38 @@
+@@ -565,6 +565,47 @@
  		return sets;
  	},
  
@@ -27,33 +32,42 @@ either marking both directions or using the conntrack mark mask.
 +		let fams = this.default_option("disable_ipv6") ? [ "ip" ] : [ "ip", "ip6" ];
 +		let rules = [];
 +		let mark = cmask ? ` ct mark & ${cmask} == 0` : "";
++		let protos = [
++			"meta l4proto udp",
++			"meta l4proto tcp tcp flags & (syn | fin | rst) == 0"
++		];
 +
-+		if (!dscp0 && !bulk) {
-+			push(rules, `meta l4proto { tcp, udp }${mark} flow add @ft`);
-+			return rules;
-+		}
++		let emit = function(prefix, cond) {
++			for (let p in protos)
++				push(rules, `${prefix}${p}${cond}${mark} flow add @ft`);
++		};
 +
 +		if (dscp0) {
 +			for (let fam in fams) {
++				let prefix = `${fam} dscp cs0 `;
 +				if (bulk) {
-+					push(rules, `${fam} dscp cs0 meta l4proto { tcp, udp } ct direction original ct original bytes gt ${minb} ct original avgpkt gt ${mina}${mark} flow add @ft`);
-+					push(rules, `${fam} dscp cs0 meta l4proto { tcp, udp } ct direction reply ct reply bytes gt ${minb} ct reply avgpkt gt ${mina}${mark} flow add @ft`);
++					emit(prefix, ` ct direction original ct original bytes gt ${minb} ct original avgpkt gt ${mina}`);
++					emit(prefix, ` ct direction reply ct reply bytes gt ${minb} ct reply avgpkt gt ${mina}`);
 +				}
 +				else
-+					push(rules, `${fam} dscp cs0 meta l4proto { tcp, udp }${mark} flow add @ft`);
++					emit(prefix, "");
 +			}
 +			return rules;
 +		}
 +
-+		push(rules, `meta l4proto { tcp, udp } ct original bytes gt ${minb} ct original avgpkt gt ${mina}${mark} flow add @ft`);
-+		push(rules, `meta l4proto { tcp, udp } ct reply bytes gt ${minb} ct reply avgpkt gt ${mina}${mark} flow add @ft`);
++		if (bulk) {
++			emit("", ` ct original bytes gt ${minb} ct original avgpkt gt ${mina}`);
++			emit("", ` ct reply bytes gt ${minb} ct reply avgpkt gt ${mina}`);
++		}
++		else
++			emit("", "");
 +		return rules;
 +	},
 +
  	check_flowtable: function() {
  		for (let item in nft_json_command("list", "flowtables", "inet"))
  			if (item.flowtable?.table == "fw4" && item.flowtable?.name == "ft")
-@@ -2095,6 +2127,11 @@
+@@ -2095,6 +2136,11 @@
  			flow_offloading_hw: [ "bool", "0" ],
  			bridge_flow_offloading: [ "bool" ],
  			bridge_flow_offloading_hw: [ "bool" ],

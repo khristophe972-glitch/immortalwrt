@@ -122,7 +122,10 @@ avant `S26qos-mt6000` ; `sch_cake` est charge par `tc qdisc replace` quand `enab
 formulaire « Flowtable gate (fw4) » edite les options du gate dans `/etc/config/firewall`
 (`flow_offloading`, `_hw`, `_bulk`, `_bulk_bytes`, `_bulk_avgpkt`, `_dscp0`, `_ctmark`) :
 Save & Apply commit le fichier, le trigger procd de l'init `firewall` recharge fw4 ; l'ACL
-rpcd du paquet LuCI inclut `firewall` en lecture/ecriture pour cela.
+rpcd du paquet LuCI inclut `firewall` en lecture/ecriture pour cela. Pour chaque cas (sens et
+`dscp0`), fw4 emet deux regles : une pour UDP (`meta l4proto udp`) et une pour TCP qui exclut
+SYN/FIN/RST (`meta l4proto tcp tcp flags & (syn | fin | rst) == 0`) — un paquet de poignee de
+main ou de fermeture n'atteint jamais l'expression `flow add @ft` (patch fw4 `004`).
 
 ## Priorites DSCP (`qosmark`)
 
