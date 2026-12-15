@@ -341,18 +341,22 @@ return view.extend({
 		s3.addremove = false;
 
 		o = s3.option(form.Flag, 'flow_offloading', _('Flow offloading'),
-			_('Master switch: add eligible flows to the flowtable.'));
-		o.default = '1';
+			_('Master switch: add eligible flows to the flowtable. Saved as 1 or 0 so that an ' +
+			  'uncheck never deletes the option.'));
+		o.default = '0';
+		o.rmempty = false;
 
 		o = s3.option(form.Flag, 'flow_offloading_hw', _('Hardware offloading'),
 			_('Off (0) is the chosen SFO regime: software flowtable only. On hands flows to the ' +
 			  'PPE, which bypasses cake_mq.'));
 		o.default = '0';
+		o.rmempty = false;
 
 		o = s3.option(form.Flag, 'flow_offloading_bulk', _('Bulk flows only'),
 			_('Only add flows whose per-direction byte count and average packet size exceed the ' +
 			  'thresholds below.'));
 		o.default = '0';
+		o.rmempty = false;
 
 		o = s3.option(form.Value, 'flow_offloading_bulk_bytes', _('Bulk minimum bytes'),
 			_('Bytes (in the original or reply direction) a flow must exceed to enter the flowtable ' +
@@ -371,6 +375,7 @@ return view.extend({
 			_('Only add flows whose packets carry DSCP CS0 (0). Alone this does not protect a ' +
 			  'flow: the reply direction may arrive with another DSCP.'));
 		o.default = '0';
+		o.rmempty = false;
 
 		o = s3.option(form.Value, 'flow_offloading_ctmark', _('Conntrack mark mask'),
 			_('Integer mask: a flow is added only when ct mark & MASK == 0. 0 disables the test; ' +
