@@ -20,27 +20,26 @@ the shortcut for an unchanged 4-tuple when they differ.
 Signed-off-by: MilkFlint <milkflint@localhost>
 ---
 Ported from OddBlueDog/openwrt milkflint-25.12 (pending-6.12/714-...);
-no upstream equivalent. No test hunks in this patch. Anchors rebased on
-6.18.66 with the fork's series (net/ipv4/udp_offload.c has OpenWrt
-backports above the fraglist helpers: 156 lines of drift, the hunks stay
+no upstream equivalent. No test hunks in this patch. Anchors rebased on 15/12/2026 against 6.18.66 with backport-6.18/654-01/02
+applied (net/ipv4/udp_offload.c has OpenWrt backports above the fraglist helpers: 156 lines of drift, the hunks stay
 in __udpv4_gso_segment_list_csum / __udpv6_gso_segment_list_csum).
 
 --- a/include/net/gso.h
 +++ b/include/net/gso.h
-@@ -4,6 +4,9 @@
- #define _NET_GSO_H
-
+@@ -5,6 +5,9 @@
+ 
+ #include <linux/netdevice.h>
  #include <linux/skbuff.h>
 +#include <linux/ip.h>
 +#include <linux/ipv6.h>
 +#include <net/checksum.h>
-
+ 
  /* Keeps track of mac header offset relative to skb->head.
   * It is useful for TSO of Tunneling protocol. e.g. GRE.
-@@ -114,4 +117,46 @@
+@@ -147,4 +150,46 @@
  	skb->mac_len = mac_len;
  }
-
+ 
 +/* A fraglist GSO batch's members keep the network headers they arrived
 + * with, and GRO only joined packets whose TTL (hop limit) and TOS (traffic
 + * class) were the same. What forwarding changed on the head since (the TTL
@@ -88,13 +87,13 @@ in __udpv4_gso_segment_list_csum / __udpv6_gso_segment_list_csum).
 +++ b/net/ipv4/tcp_offload.c
 @@ -67,7 +67,8 @@
  	iph2 = ip_hdr(seg->next);
-
+ 
  	if (!(*(const u32 *)&th->source ^ *(const u32 *)&th2->source) &&
 -	    iph->daddr == iph2->daddr && iph->saddr == iph2->saddr)
 +	    iph->daddr == iph2->daddr && iph->saddr == iph2->saddr &&
 +	    !gso_list_iph_differs(iph, iph2))
  		return segs;
-
+ 
  	while ((seg = seg->next)) {
 @@ -80,6 +81,7 @@
  		__tcpv4_gso_segment_csum(seg,
@@ -102,7 +101,7 @@ in __udpv4_gso_segment_list_csum / __udpv6_gso_segment_list_csum).
  					 &th2->dest, th->dest);
 +		gso_list_copy_iph(iph2, iph);
  	}
-
+ 
  	return segs;
 --- a/net/ipv4/udp_offload.c
 +++ b/net/ipv4/udp_offload.c
@@ -114,7 +113,7 @@ in __udpv4_gso_segment_list_csum / __udpv6_gso_segment_list_csum).
 +	    (ip_hdr(seg)->saddr == ip_hdr(seg->next)->saddr) &&
 +	    !gso_list_iph_differs(ip_hdr(seg), ip_hdr(seg->next)))
  		return segs;
-
+ 
  	while ((seg = seg->next)) {
 @@ -400,6 +401,7 @@
  		__udpv4_gso_segment_csum(seg,
@@ -122,17 +121,17 @@ in __udpv4_gso_segment_list_csum / __udpv6_gso_segment_list_csum).
  					 &uh2->dest, &uh->dest);
 +		gso_list_copy_iph(iph2, iph);
  	}
-
+ 
  	return segs;
 @@ -445,7 +447,8 @@
-
+ 
  	if (!(*(const u32 *)&uh->source ^ *(const u32 *)&uh2->source) &&
  	    ipv6_addr_equal(&iph->saddr, &iph2->saddr) &&
 -	    ipv6_addr_equal(&iph->daddr, &iph2->daddr))
 +	    ipv6_addr_equal(&iph->daddr, &iph2->daddr) &&
 +	    !gso_list_ipv6h_differs(iph, iph2))
  		return segs;
-
+ 
  	while ((seg = seg->next)) {
 @@ -456,6 +459,7 @@
  					 &uh2->source, uh->source);
@@ -140,33 +139,33 @@ in __udpv4_gso_segment_list_csum / __udpv6_gso_segment_list_csum).
  					 &uh2->dest, uh->dest);
 +		gso_list_copy_ipv6h(iph2, iph);
  	}
-
+ 
  	return segs;
 --- a/net/ipv6/tcpv6_offload.c
 +++ b/net/ipv6/tcpv6_offload.c
-@@ -12,6 +12,7 @@
+@@ -13,6 +13,7 @@
  #include <net/protocol.h>
  #include <net/tcp.h>
  #include <net/ip6_checksum.h>
 +#include <net/gso.h>
  #include "ip6_offload.h"
-
+ 
  static void tcp6_check_fraglist_gro(struct list_head *head, struct sk_buff *skb,
-@@ -141,7 +142,8 @@
-
+@@ -142,7 +143,8 @@
+ 
  	if (!(*(const u32 *)&th->source ^ *(const u32 *)&th2->source) &&
  	    ipv6_addr_equal(&iph->saddr, &iph2->saddr) &&
 -	    ipv6_addr_equal(&iph->daddr, &iph2->daddr))
 +	    ipv6_addr_equal(&iph->daddr, &iph2->daddr) &&
 +	    !gso_list_ipv6h_differs(iph, iph2))
  		return segs;
-
+ 
  	while ((seg = seg->next)) {
-@@ -152,6 +154,7 @@
+@@ -153,6 +155,7 @@
  					 &th2->source, th->source);
  		__tcpv6_gso_segment_csum(seg, &iph2->daddr, &iph->daddr,
  					 &th2->dest, th->dest);
 +		gso_list_copy_ipv6h(iph2, iph);
  	}
-
+ 
  	return segs;
