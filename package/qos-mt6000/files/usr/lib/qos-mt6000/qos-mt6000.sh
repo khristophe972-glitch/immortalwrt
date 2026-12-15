@@ -531,6 +531,11 @@ apply_knobs() {
 # pedit ne recalcule aucun checksum : IPv4 exige l'action csum iph, et sans le
 # mot-cle pipe l'action suivante ne recoit aucun paquet. IPv6 n'a pas de
 # checksum d'en-tete.
+# Le mot-cle final pass (TC_ACT_OK) termine la classification du crochet
+# ingress : les filtres suivants (bpf pref 5, mirred -> ifb4eth1 pref 10) ne
+# voient pas l'IP. Mesure 15/12 : avec continue (TC_ACT_UNSPEC) l'IP passe par
+# ifb4eth1 mais le debit descendant s'effondre (77-329 Mbps vs 1102 sans
+# mirred) -> pass conserve (trafic IP hors ifb, choix Christophe 15/12).
 ECN_IP4="action pedit ex munge offset 0 u32 clear retain 0x00030000 pipe action csum iph"
 ECN_IP6="action pedit ex munge offset 0 u32 clear retain 0x00300000"
 

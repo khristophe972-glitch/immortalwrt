@@ -142,7 +142,7 @@ qdisc ni au gate. Chaque section `rule` :
 | `protocol` | `any` (defaut), `tcp`, `udp` | restriction L4 (`meta l4proto`) |
 | `ports` | `3074`, `3478-3481` | port(s) **destination** du service, optionnel (`th dport`) |
 | `priority` | `normal` CS0, `bulk` CS1, `gaming` CS4, `video` AF41, `voice` EF | DSCP pose (`ip dscp set` / `ip6 dscp set`) |
-| `protect` | `1` (defaut), `0` | ajoute `ct mark set ct mark \| 0x80` : le masque `flow_offloading_ctmark=128` garde le flux hors `ft` dans les deux sens |
+| `protect` | `1` (defaut), `0` | ajoute `ct mark set ct mark \| ((DSCP << 26) \| 0x01)` (CS0=`0x00000001`, CS1=`0x20000001`, CS4=`0x80000001`, AF41=`0x88000001`, EF=`0xb8000001`) : le masque `flow_offloading_ctmark=1` garde le flux hors `ft` dans les deux sens ; `(ct mark & 0xfc000000) >> 26` = DSCP pour `tc ctinfo dscp 0xfc000000 0x01` (eth1 ingress, rc.local l.143) |
 
 * Sans `protocol`/`ports`, une regle IP marque **les deux sens** (`saddr` et `daddr`,
   comportement de l'ancien `/etc/qosmark-start.sh`). Avec `protocol` ou `ports`, ou avec un
@@ -161,11 +161,15 @@ qdisc ni au gate. Chaque section `rule` :
   case d'activation, tableau des regles en lecture/ecriture (ajout, modification, suppression),
   vue `status` en lecture seule. Save & Apply commit `/etc/config/qosmark` ; le trigger procd
   `qosmark` relance `qosmark.sh start`.
+* **Defauts livres** : `.230`/`.231` ont chacun une regle de base `normal` (CS0) +
+  `protect=1` (le bulk reste CS0 et l'hote garde son bit hors `ft`) puis des regles ciblees
+  passees apres (la derniere qui matche l'emporte) : voix UDP 3478-3481 (EF), jeu UDP/TCP
+  3074 et 27015-27030 (CS4), video UDP 5004-5005 (AF41). `.233` retire le 15/12.
 * **Migration** : l'ancien `/etc/qosmark-start.sh` (appele par `rc.local` l.152 et preserve par
-  `sysupgrade.conf`) fait double emploi. Apres flash : verifier `/etc/config/qosmark` (livre avec
-  `.230`/`.231`/`.233` en EF), `uci commit qosmark`, `/etc/init.d/qosmark enable`, puis retirer
-  la ligne `rc.local` et l'entree `/etc/qosmark-start.sh` de `/etc/sysupgrade.conf` ; ajouter
-  `/etc/rc.d/S27qosmark` et `/etc/config/qosmark` a `sysupgrade.conf`.
+  `sysupgrade.conf`) fait double emploi. Fait le 15/12 sur le live : ligne `rc.local` l.152
+  commentee, `/etc/qosmark-start.sh` retire de `sysupgrade.conf`, `/etc/config/qosmark`,
+  `/etc/rc.d/S27qosmark` et `/usr/lib/qosmark/qosmark.sh` ajoutes a `sysupgrade.conf` (le
+  script porte le marqueur `0x01` non commite au moment de la migration).
 
 ## Migration depuis rc.local
 

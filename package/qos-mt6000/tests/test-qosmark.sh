@@ -116,18 +116,24 @@ rule() { # rule <nom> <cle=valeur>...
 	done
 }
 
-echo "[defauts : 3 hotes EF, saddr + daddr, ct mark 0x80]"
+echo "[defauts : 2 hotes base CS0 + services cibles, ct mark 0x01]"
 setup
 run check
 expect_rc 0 "check avec la config livree"
 expect_out "table inet qosmark" "lot nft : ajout table"
 expect_out "delete table inet qosmark" "lot nft : suppression atomique"
 expect_out "type filter hook forward priority -150; policy accept;" "chaine forward -150"
-for ip in 192.168.8.230 192.168.8.231 192.168.8.233; do
-	expect_out "meta nfproto ipv4 ip saddr $ip ip dscp set ef ct mark set ct mark | 0x80" "saddr $ip EF + ct mark"
-	expect_out "meta nfproto ipv4 ip daddr $ip ip dscp set ef ct mark set ct mark | 0x80" "daddr $ip EF + ct mark"
+for ip in 192.168.8.230 192.168.8.231; do
+	expect_out "meta nfproto ipv4 ip saddr $ip ip dscp set cs0 ct mark set ct mark | 0x00000001" "saddr $ip CS0 + ct mark"
+	expect_out "meta nfproto ipv4 ip daddr $ip ip dscp set cs0 ct mark set ct mark | 0x00000001" "daddr $ip CS0 + ct mark"
+	expect_out "meta nfproto ipv4 ip saddr $ip meta l4proto udp th dport 3478-3481 ip dscp set ef ct mark set ct mark | 0xb8000001" "voix $ip UDP 3478-3481 EF"
+	expect_out "meta nfproto ipv4 ip saddr $ip meta l4proto udp th dport 3074 ip dscp set cs4 ct mark set ct mark | 0x80000001" "jeu $ip UDP 3074 CS4"
+	expect_out "meta nfproto ipv4 ip saddr $ip meta l4proto tcp th dport 3074 ip dscp set cs4 ct mark set ct mark | 0x80000001" "jeu $ip TCP 3074 CS4"
+	expect_out "meta nfproto ipv4 ip saddr $ip meta l4proto udp th dport 27015-27030 ip dscp set cs4 ct mark set ct mark | 0x80000001" "jeu $ip UDP 27015-27030 CS4"
+	expect_out "meta nfproto ipv4 ip saddr $ip meta l4proto tcp th dport 27015-27030 ip dscp set cs4 ct mark set ct mark | 0x80000001" "jeu $ip TCP 27015-27030 CS4"
+	expect_out "meta nfproto ipv4 ip saddr $ip meta l4proto udp th dport 5004-5005 ip dscp set af41 ct mark set ct mark | 0x88000001" "video $ip UDP 5004-5005 AF41"
 done
-[ "$(printf '%s\n' "$OUT" | grep -c 'dscp set ef')" = 6 ] && ok "6 regles generees" || ko "6 regles generees"
+[ "$(printf '%s\n' "$OUT" | grep -c 'dscp set')" = 16 ] && ok "16 regles generees" || ko "16 regles generees"
 [ ! -s "$T/nft.log" ] && ok "check n'appelle pas nft" || ko "check n'appelle pas nft"
 teardown
 
@@ -136,8 +142,8 @@ setup
 run start
 expect_rc 0 "start reussit"
 grep -q -- '-f -' "$T/nft.log" && ok "nft -f - appele" || ko "nft -f - appele"
-grep -q 'ip saddr 192.168.8.230 ip dscp set ef' "$T/nft.batch" && ok "lot applique contient la regle .230" || ko "lot applique"
-expect_out "6 regles" "journal : nombre de regles"
+grep -q 'ip saddr 192.168.8.230 ip dscp set cs0' "$T/nft.batch" && ok "lot applique contient la regle .230" || ko "lot applique"
+expect_out "16 regles" "journal : nombre de regles"
 teardown
 
 echo "[priorites -> DSCP]"
@@ -165,8 +171,8 @@ config "config global 'global'
 rule m1 device=aa:bb:cc:dd:ee:ff priority=gaming
 run check
 expect_rc 0 "check regle MAC"
-expect_out "meta nfproto ipv4 ether saddr aa:bb:cc:dd:ee:ff ip dscp set cs4 ct mark set ct mark | 0x80" "MAC ip sortant"
-expect_out "meta nfproto ipv6 ether saddr aa:bb:cc:dd:ee:ff ip6 dscp set cs4 ct mark set ct mark | 0x80" "MAC ip6 sortant"
+expect_out "meta nfproto ipv4 ether saddr aa:bb:cc:dd:ee:ff ip dscp set cs4 ct mark set ct mark | 0x80000001" "MAC ip sortant"
+expect_out "meta nfproto ipv6 ether saddr aa:bb:cc:dd:ee:ff ip6 dscp set cs4 ct mark set ct mark | 0x80000001" "MAC ip6 sortant"
 expect_not_out "ether daddr" "MAC : pas de regle retour"
 expect_not_out "ip daddr" "MAC : pas de daddr IP"
 teardown
@@ -189,7 +195,7 @@ config "config global 'global'
 rule p1 device=192.168.8.50 protocol=tcp ports=3074 priority=gaming
 run check
 expect_rc 0 "check IPv4 TCP port"
-expect_out "meta nfproto ipv4 ip saddr 192.168.8.50 meta l4proto tcp th dport 3074 ip dscp set cs4 ct mark set ct mark | 0x80" "IPv4 saddr + tcp + port"
+expect_out "meta nfproto ipv4 ip saddr 192.168.8.50 meta l4proto tcp th dport 3074 ip dscp set cs4 ct mark set ct mark | 0x80000001" "IPv4 saddr + tcp + port"
 expect_not_out "ip daddr" "proto/ports : pas de sens retour"
 teardown
 
@@ -220,10 +226,10 @@ rule c1 device=192.168.8.0/24 priority=bulk
 rule c2 device=2001:db8:1::/64 priority=bulk
 run check
 expect_rc 0 "check CIDR v4 et v6"
-expect_out "meta nfproto ipv4 ip saddr 192.168.8.0/24 ip dscp set cs1 ct mark set ct mark | 0x80" "CIDR v4 saddr"
-expect_out "meta nfproto ipv4 ip daddr 192.168.8.0/24 ip dscp set cs1 ct mark set ct mark | 0x80" "CIDR v4 daddr"
-expect_out "meta nfproto ipv6 ip6 saddr 2001:db8:1::/64 ip6 dscp set cs1 ct mark set ct mark | 0x80" "CIDR v6 saddr"
-expect_out "meta nfproto ipv6 ip6 daddr 2001:db8:1::/64 ip6 dscp set cs1 ct mark set ct mark | 0x80" "CIDR v6 daddr"
+expect_out "meta nfproto ipv4 ip saddr 192.168.8.0/24 ip dscp set cs1 ct mark set ct mark | 0x20000001" "CIDR v4 saddr"
+expect_out "meta nfproto ipv4 ip daddr 192.168.8.0/24 ip dscp set cs1 ct mark set ct mark | 0x20000001" "CIDR v4 daddr"
+expect_out "meta nfproto ipv6 ip6 saddr 2001:db8:1::/64 ip6 dscp set cs1 ct mark set ct mark | 0x20000001" "CIDR v6 saddr"
+expect_out "meta nfproto ipv6 ip6 daddr 2001:db8:1::/64 ip6 dscp set cs1 ct mark set ct mark | 0x20000001" "CIDR v6 daddr"
 teardown
 
 echo "[MAC + protocole]"
@@ -256,7 +262,7 @@ config "config global 'global'
 rule d1 device=192.168.8.60 priority=voice
 run check
 expect_rc 0 "enabled et protect omis : defauts"
-expect_out "meta nfproto ipv4 ip saddr 192.168.8.60 ip dscp set ef ct mark set ct mark | 0x80" "protect defaut 1"
+expect_out "meta nfproto ipv4 ip saddr 192.168.8.60 ip dscp set ef ct mark set ct mark | 0xb8000001" "protect defaut 1"
 expect_out "meta nfproto ipv4 ip daddr 192.168.8.60 ip dscp set ef" "sans l4 : daddr present"
 teardown
 
@@ -314,7 +320,7 @@ setup
 run status
 expect_rc 0 "status reussit"
 expect_out "global enabled=1" "status : global"
-expect_out "pc_230: enabled=1" "status : regle pc_230"
+expect_out "base_230: enabled=1" "status : regle base_230"
 expect_out "(table absente)" "status : table absente"
 printf 'table inet qosmark {\n\tchain forward {\n\t}\n}\n' > "$T/nft.live"
 run status
@@ -446,7 +452,7 @@ grep -q '^qosmark\.@rule\[1\]=rule$' "$T/show.txt" && ok "faux uci : @rule[1]" |
 run check
 expect_rc 0 "check avec sections anonymes"
 expect_out "meta nfproto ipv4 ip saddr 192.168.8.101 ip dscp set cs1" "regle anonyme 0"
-expect_out "meta nfproto ipv4 ip saddr 192.168.8.102 ip dscp set cs4 ct mark set ct mark | 0x80" "regle anonyme 1"
+expect_out "meta nfproto ipv4 ip saddr 192.168.8.102 ip dscp set cs4 ct mark set ct mark | 0x80000001" "regle anonyme 1"
 teardown
 
 echo "[echec de lecture UCI : ne retire pas la table]"

@@ -8,7 +8,8 @@
 #   option priority 'normal | bulk | gaming | video | voice'
 #                   normal=CS0(0), bulk=CS1(8), gaming=CS4(32),
 #                   video=AF41(34), voice=EF(46)
-#   option protect  '1 | 0'   (1 = ct mark |= 0x80 : hors flowtable fw4)
+#   option protect  '1 | 0'   (1 = ct mark |= (DSCP << 26) | 0x01 : hors flowtable
+#                             fw4 ; (ct mark & 0xfc000000) >> 26 = DSCP pour ctinfo)
 #
 # Sans protocol/ports, une regle IP marque les deux sens (saddr et daddr).
 # Avec protocol ou ports, seul le sens sortant est marque (ports = ports
@@ -17,30 +18,135 @@
 # regle MAC (ether saddr) ne marque que le sens sortant. Regles evaluees dans
 # l'ordre : la derniere qui matche l'emporte pour le DSCP ; le bit de
 # protection s'ajoute (marqueur additif).
+#
+# 15/12 : le bulk des hotes .230/.231 reste CS0 (base + protect : l'hote
+# garde son bit hors flowtable) ; seuls les services temps reel sont
+# marques au-dessus (voix UDP 3478-3481, jeu 3074 et 27015-27030 TCP/UDP,
+# video UDP 5004-5005).
 
 config global 'global'
 	option enabled '1'
 
-config rule 'pc_230'
+config rule 'base_230'
 	option enabled '1'
-	option name 'PC .230 (EF)'
+	option name 'PC .230 (base CS0)'
 	option device '192.168.8.230'
 	option protocol 'any'
+	option priority 'normal'
+	option protect '1'
+
+config rule 'voice_230'
+	option enabled '1'
+	option name 'PC .230 (voix UDP 3478-3481)'
+	option device '192.168.8.230'
+	option protocol 'udp'
+	option ports '3478-3481'
 	option priority 'voice'
 	option protect '1'
 
-config rule 'pc_231'
+config rule 'game_udp_230'
 	option enabled '1'
-	option name 'Appareil .231 (EF)'
+	option name 'PC .230 (jeu UDP 3074)'
+	option device '192.168.8.230'
+	option protocol 'udp'
+	option ports '3074'
+	option priority 'gaming'
+	option protect '1'
+
+config rule 'game_tcp_230'
+	option enabled '1'
+	option name 'PC .230 (jeu TCP 3074)'
+	option device '192.168.8.230'
+	option protocol 'tcp'
+	option ports '3074'
+	option priority 'gaming'
+	option protect '1'
+
+config rule 'game_udp2_230'
+	option enabled '1'
+	option name 'PC .230 (jeu UDP 27015-27030)'
+	option device '192.168.8.230'
+	option protocol 'udp'
+	option ports '27015-27030'
+	option priority 'gaming'
+	option protect '1'
+
+config rule 'game_tcp2_230'
+	option enabled '1'
+	option name 'PC .230 (jeu TCP 27015-27030)'
+	option device '192.168.8.230'
+	option protocol 'tcp'
+	option ports '27015-27030'
+	option priority 'gaming'
+	option protect '1'
+
+config rule 'video_230'
+	option enabled '1'
+	option name 'PC .230 (video UDP 5004-5005)'
+	option device '192.168.8.230'
+	option protocol 'udp'
+	option ports '5004-5005'
+	option priority 'video'
+	option protect '1'
+
+config rule 'base_231'
+	option enabled '1'
+	option name 'Appareil .231 (base CS0)'
 	option device '192.168.8.231'
 	option protocol 'any'
+	option priority 'normal'
+	option protect '1'
+
+config rule 'voice_231'
+	option enabled '1'
+	option name 'Appareil .231 (voix UDP 3478-3481)'
+	option device '192.168.8.231'
+	option protocol 'udp'
+	option ports '3478-3481'
 	option priority 'voice'
 	option protect '1'
 
-config rule 'pc_233'
+config rule 'game_udp_231'
 	option enabled '1'
-	option name 'Appareil .233 (EF)'
-	option device '192.168.8.233'
-	option protocol 'any'
-	option priority 'voice'
+	option name 'Appareil .231 (jeu UDP 3074)'
+	option device '192.168.8.231'
+	option protocol 'udp'
+	option ports '3074'
+	option priority 'gaming'
+	option protect '1'
+
+config rule 'game_tcp_231'
+	option enabled '1'
+	option name 'Appareil .231 (jeu TCP 3074)'
+	option device '192.168.8.231'
+	option protocol 'tcp'
+	option ports '3074'
+	option priority 'gaming'
+	option protect '1'
+
+config rule 'game_udp2_231'
+	option enabled '1'
+	option name 'Appareil .231 (jeu UDP 27015-27030)'
+	option device '192.168.8.231'
+	option protocol 'udp'
+	option ports '27015-27030'
+	option priority 'gaming'
+	option protect '1'
+
+config rule 'game_tcp2_231'
+	option enabled '1'
+	option name 'Appareil .231 (jeu TCP 27015-27030)'
+	option device '192.168.8.231'
+	option protocol 'tcp'
+	option ports '27015-27030'
+	option priority 'gaming'
+	option protect '1'
+
+config rule 'video_231'
+	option enabled '1'
+	option name 'Appareil .231 (video UDP 5004-5005)'
+	option device '192.168.8.231'
+	option protocol 'udp'
+	option ports '5004-5005'
+	option priority 'video'
 	option protect '1'

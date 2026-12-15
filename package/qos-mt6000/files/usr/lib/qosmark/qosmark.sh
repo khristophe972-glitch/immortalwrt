@@ -19,7 +19,8 @@
 #   protocol : any (defaut), tcp ou udp
 #   ports    : port ou plage destination (ex. 3074, 3478-3481), optionnel
 #   priority : normal (CS0), bulk (CS1), gaming (CS4), video (AF41), voice (EF)
-#   protect  : 1 (defaut) = ct mark |= 0x80 (le gate fw4 garde le flux hors ft)
+#   protect  : 1 (defaut) = ct mark |= (DSCP << 26) | 0x01 (le gate fw4 garde le flux
+#              hors ft ; (ct mark & 0xfc000000) >> 26 = DSCP pour tc ctinfo)
 #
 # Sans protocol/ports, une regle IP marque saddr ET daddr (les deux sens,
 # comme le faisait qosmark-start.sh). Avec protocol/ports, seul le sens
@@ -74,6 +75,19 @@ dscp_for() {
 	gaming) printf cs4 ;;
 	video) printf af41 ;;
 	voice) printf ef ;;
+	*) return 1 ;;
+	esac
+}
+
+# Masque ct mark pose par protect=1 : DSCP (6 bits) dans les bits 26-31, bit 0 = protect.
+# L'action tc ctinfo (eth1 ingress, rc.local) lit dscpmask 0xfc000000 / statemask 0x01.
+mark_for() {
+	case "$1" in
+	normal) printf 0x00000001 ;;
+	bulk) printf 0x20000001 ;;
+	gaming) printf 0x80000001 ;;
+	video) printf 0x88000001 ;;
+	voice) printf 0xb8000001 ;;
 	*) return 1 ;;
 	esac
 }
@@ -221,6 +235,7 @@ render() {
 		prio=$(get "$sec" priority)
 		[ -n "$prio" ] || { log "regle $sec : priority manquante"; return 1; }
 		kw=$(dscp_for "$prio") || { log "regle $sec : priorite invalide"; return 1; }
+		mk=$(mark_for "$prio") || { log "regle $sec : priorite invalide"; return 1; }
 
 		proto=$(get "$sec" protocol); [ -n "$proto" ] || proto=any
 		case "$proto" in
@@ -289,7 +304,7 @@ render() {
 			out="$nfproto${sel:+ $sel}"
 			[ -n "$l4" ] && out="$out $l4"
 			out="${out:+$out }$fam dscp set $kw"
-			[ "$protect" = 1 ] && out="$out ct mark set ct mark | 0x80"
+			[ "$protect" = 1 ] && out="$out ct mark set ct mark | $mk"
 			printf '\t\t%s\n' "$out"
 
 			# Sens retour : regle IP sans restriction L4 uniquement.
@@ -300,7 +315,7 @@ render() {
 				out="$nfproto ip6 daddr $dev ip6 dscp set $kw" ;;
 			*) continue ;;
 			esac
-			[ "$protect" = 1 ] && out="$out ct mark set ct mark | 0x80"
+			[ "$protect" = 1 ] && out="$out ct mark set ct mark | $mk"
 			printf '\t\t%s\n' "$out"
 		done
 	done <<EOF

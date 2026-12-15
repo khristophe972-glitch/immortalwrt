@@ -465,14 +465,14 @@ return view.extend({
 
 		o = s3.option(form.Value, 'flow_offloading_ctmark', _('Conntrack mark mask'),
 			_('Integer mask: a flow is added only when ct mark & MASK == 0. 0 disables the test; ' +
-			  '128 (0x80) excludes the flows marked by qosmark.'));
+			  '1 (0x01) excludes the flows marked by qosmark.'));
 		o.datatype = 'uinteger';
-		o.placeholder = '128';
+		o.placeholder = '1';
 		o.optional = true;
 
 		var m4 = new form.Map('qosmark', _('DSCP priorities (qosmark)'),
 			_('Mark forwarded flows with a DSCP (nft table inet qosmark, forward hook priority -150) ' +
-			  'and optionally keep them out of the flowtable (ct mark |= 0x80). Saving reloads the ' +
+			  'and optionally keep them out of the flowtable (ct mark |= 0x01). Saving reloads the ' +
 			  'qosmark service. Rules are evaluated in order: the last matching rule sets the DSCP; ' +
 			  'the protection bit is additive.'));
 		var g4 = m4.section(form.NamedSection, 'global', 'global', _('Marking'));
@@ -534,7 +534,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s4.option(form.Flag, 'protect', _('Keep out of flowtable'),
-			_('Adds ct mark |= 0x80: the fw4 flowtable gate (ctmark mask 128) keeps the flow on the ' +
+			_('Adds ct mark |= 0x01: the fw4 flowtable gate (ctmark mask 1) keeps the flow on the ' +
 			  'slow path in both directions.'));
 		o.default = '1';
 		o.rmempty = false;
