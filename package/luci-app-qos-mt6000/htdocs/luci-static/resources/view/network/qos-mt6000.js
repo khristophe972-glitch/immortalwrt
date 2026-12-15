@@ -11,6 +11,7 @@
  */
 
 var SCRIPT = '/usr/lib/qos-mt6000/qos-mt6000.sh';
+var QOSMARK_SCRIPT = '/usr/lib/qosmark/qosmark.sh';
 
 function escHtml(v) {
 	return v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -56,13 +57,97 @@ function validateMemlimit(section_id, value) {
 	return /^[0-9]+([kKmMgG][bB]?)?$/.test(value) ? true : _('Use a size such as 32Mb.');
 }
 
+function validIPv6(a) {
+	if (a.length > 39 || !/^[0-9a-fA-F:]+$/.test(a) || a.indexOf(':') < 0 || a.indexOf(':::') >= 0)
+		return false;
+
+	var sides = a.split('::');
+	if (sides.length > 2)
+		return false;
+
+	var groups = function(s) {
+		if (s === '')
+			return 0;
+		var g = s.split(':');
+		for (var i = 0; i < g.length; i++)
+			if (!/^[0-9a-fA-F]{1,4}$/.test(g[i]))
+				return -1;
+		return g.length;
+	};
+
+	var l = groups(sides[0]);
+	var r = sides.length === 2 ? groups(sides[1]) : 0;
+	if (l < 0 || r < 0)
+		return false;
+
+	return sides.length === 2 ? (l + r) <= 7 : l === 8;
+}
+
+function validateDevice(section_id, value) {
+	if (value == null || value === '')
+		return _('Required');
+
+	if (value === 'any')
+		return true;
+
+	if (/^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$/.test(value))
+		return true;
+
+	var parts = value.split('/');
+
+	if (value.indexOf(':') >= 0) {
+		if (parts.length > 2)
+			return _('Use an IPv6 address, an IPv6 prefix, a MAC address or "any".');
+
+		if (!validIPv6(parts[0]))
+			return _('Invalid IPv6 address.');
+
+		if (parts.length === 2 && (!/^[0-9]+$/.test(parts[1]) || /^0[0-9]/.test(parts[1]) || +parts[1] > 128))
+			return _('Use an IPv6 prefix length from 0 to 128.');
+
+		return true;
+	}
+
+	if (parts.length > 2 || !/^([0-9]{1,3}\.){3}[0-9]{1,3}$/.test(parts[0]))
+		return _('Use an IPv4 address, an IPv4 prefix, an IPv6 address, a MAC address or "any".');
+
+	var oct = parts[0].split('.');
+	for (var i = 0; i < oct.length; i++) {
+		if (+oct[i] > 255 || /^0[0-9]/.test(oct[i]))
+			return _('Invalid IPv4 address.');
+	}
+
+	if (parts.length === 2 && (!/^[0-9]+$/.test(parts[1]) || /^0[0-9]/.test(parts[1]) || +parts[1] > 32))
+		return _('Use an IPv4 prefix length from 0 to 32.');
+
+	return true;
+}
+
+function validatePorts(section_id, value) {
+	if (value == null || value === '')
+		return true;
+
+	var m = /^([0-9]{1,5})(?:-([0-9]{1,5}))?$/.exec(value);
+	if (!m || /^0/.test(m[1]) || (m[2] && /^0/.test(m[2])))
+		return _('Use a port (1-65535) or a range such as 3478-3481.');
+
+	var lo = +m[1], hi = m[2] ? +m[2] : lo;
+	if (lo < 1 || hi > 65535)
+		return _('Use a port (1-65535) or a range such as 3478-3481.');
+	if (lo > hi)
+		return _('The range start must not exceed its end.');
+
+	return true;
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'chain' ]), ''),
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'status' ]), ''),
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'stats' ]), ''),
-			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'dscp' ]), '')
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'dscp' ]), ''),
+			L.resolveDefault(fs.exec_direct(QOSMARK_SCRIPT, [ 'status' ]), '')
 		]);
 	},
 
@@ -71,6 +156,7 @@ return view.extend({
 		var status = (data && data[1]) || '';
 		var statsText = (data && data[2]) || '';
 		var dscpText = (data && data[3]) || '';
+		var qosmarkText = (data && data[4]) || '';
 		var m, s, o;
 
 		m = new form.Map('qos-mt6000', _('GL-MT6000 QoS'),
@@ -384,6 +470,75 @@ return view.extend({
 		o.placeholder = '128';
 		o.optional = true;
 
+		var m4 = new form.Map('qosmark', _('DSCP priorities (qosmark)'),
+			_('Mark forwarded flows with a DSCP (nft table inet qosmark, forward hook priority -150) ' +
+			  'and optionally keep them out of the flowtable (ct mark |= 0x80). Saving reloads the ' +
+			  'qosmark service. Rules are evaluated in order: the last matching rule sets the DSCP; ' +
+			  'the protection bit is additive.'));
+		var g4 = m4.section(form.NamedSection, 'global', 'global', _('Marking'));
+		g4.addremove = false;
+
+		o = g4.option(form.Flag, 'enabled', _('Enable marking'),
+			_('When off, the qosmark table is removed: no DSCP change and no ct mark.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = g4.option(form.DummyValue, '_status', _('Rules and live table'),
+			_('Snapshot taken when the page was loaded: the UCI rules and the live inet qosmark table.'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<pre style="overflow:auto">' +
+				(qosmarkText && qosmarkText.trim() ? escHtml(qosmarkText) : _('No qosmark view available.')) + '</pre>';
+		};
+
+		var s4 = m4.section(form.GridSection, 'rule', _('Rules'),
+			_('Without protocol or ports an IP rule marks both directions (source and destination). ' +
+			  'With protocol/ports, or with a MAC device, only the outgoing direction is marked: ' +
+			  'ports are the service destination ports. Replies are only restored to that DSCP when ' +
+			  'dscp_learn and dscp_restore_nf are enabled (DSCP tab of the main page); otherwise ' +
+			  'they keep the DSCP received from the WAN.'));
+		s4.anonymous = true;
+		s4.addremove = true;
+
+		o = s4.option(form.Flag, 'enabled', _('Enabled'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s4.option(form.Value, 'name', _('Name'),
+			_('Label only (display).'));
+		o.optional = true;
+
+		o = s4.option(form.Value, 'device', _('Device'),
+			_('IPv4, IPv4 prefix, IPv6, IPv6 prefix, MAC address or "any".'));
+		o.rmempty = false;
+		o.validate = validateDevice;
+
+		o = s4.option(form.ListValue, 'protocol', _('Protocol'));
+		o.value('any', _('any'));
+		o.value('tcp', _('tcp'));
+		o.value('udp', _('udp'));
+		o.default = 'any';
+
+		o = s4.option(form.Value, 'ports', _('Destination ports'),
+			_('Optional: one port or a range, for example 3074 or 3478-3481.'));
+		o.optional = true;
+		o.validate = validatePorts;
+		o.placeholder = _('any');
+
+		o = s4.option(form.ListValue, 'priority', _('Priority'));
+		o.value('normal', _('Normal (CS0, DSCP 0)'));
+		o.value('bulk', _('Bulk (CS1, DSCP 8)'));
+		o.value('gaming', _('Gaming (CS4, DSCP 32)'));
+		o.value('video', _('Video (AF41, DSCP 34)'));
+		o.value('voice', _('Voice (EF, DSCP 46)'));
+		o.rmempty = false;
+
+		o = s4.option(form.Flag, 'protect', _('Keep out of flowtable'),
+			_('Adds ct mark |= 0x80: the fw4 flowtable gate (ctmark mask 128) keeps the flow on the ' +
+			  'slow path in both directions.'));
+		o.default = '1';
+		o.rmempty = false;
+
 		var m2 = new form.Map('qdma-autorate', _('QDMA offload (qdma-autorate)'),
 			_('Hardware cap of the LAN queues (kmod-qdma-rl) and the Wi-Fi AQL loop. Every value is ' +
 			  'checked again by the service before it reaches the hardware.'));
@@ -657,15 +812,14 @@ return view.extend({
 			});
 		}, 5);
 
-		return Promise.all([ m.render(), m2.render(), m3.render() ]).then(function(nodes) {
-			return E('div', {}, [
-				nodes[0],
-				nodes[2],
-				nodes[1],
-				liveNode,
+		return Promise.all([ m.render(), m2.render(), m3.render(), L.resolveDefault(m4.render(), null) ]).then(function(nodes) {
+			var all = [ nodes[0], nodes[2] ];
+			if (nodes[3])
+				all.push(nodes[3]);
+			all.push(nodes[1], liveNode,
 				E('h3', {}, _('Status')),
-				E('pre', { 'style': 'overflow:auto' }, (status && status.trim()) || _('No status available.'))
-			]);
+				E('pre', { 'style': 'overflow:auto' }, (status && status.trim()) || _('No status available.')));
+			return E('div', {}, all);
 		});
 	}
 });

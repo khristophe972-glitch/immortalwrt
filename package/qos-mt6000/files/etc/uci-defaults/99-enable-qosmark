@@ -1,0 +1,5 @@
+#!/bin/sh
+# Active le service qosmark au premier demarrage apres l'installation du paquet.
+[ -x /etc/init.d/qosmark ] && /etc/init.d/qosmark enable
+[ -x /etc/init.d/qosmark ] && /etc/init.d/qosmark start >/dev/null 2>&1
+exit 0

@@ -10,7 +10,12 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000` et sur `ifup` de l'interface declenchante |
 | `package/qos-mt6000/files/etc/config/qos-mt6000` | configuration UCI, valeurs par defaut = qdisc de production du 04/10/2026 |
+| `package/qos-mt6000/files/usr/lib/qosmark/qosmark.sh` | programme du marquage DSCP : start, stop, check (dry-run), status |
+| `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
+| `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
+| `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active le service qosmark a l'installation |
 | `package/qos-mt6000/tests/test-qos-mt6000.sh` | 302 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qosmark.sh` | 178 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
 ## Comportement
@@ -93,6 +98,9 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
     /usr/lib/qos-mt6000/qos-mt6000.sh stats   # meme etat, en JSON (page LuCI)
     /usr/lib/qos-mt6000/qos-mt6000.sh chain   # vue de la chaine du descendant (lecture seule)
     /usr/lib/qos-mt6000/qos-mt6000.sh dscp    # marquage qosmark, gate flowtable et parametres DSCP (lecture seule)
+    /etc/init.d/qosmark check        # valide /etc/config/qosmark et affiche les commandes nft (dry-run)
+    /etc/init.d/qosmark reload       # applique la table inet qosmark
+    /etc/init.d/qosmark status       # regles UCI et table live (lecture seule)
     logread -e qos-mt6000            # journal
 
 La page LuCI a un onglet « DSCP » qui affiche la sortie de `qos-mt6000.sh dscp` (table
@@ -115,6 +123,46 @@ formulaire « Flowtable gate (fw4) » edite les options du gate dans `/etc/confi
 (`flow_offloading`, `_hw`, `_bulk`, `_bulk_bytes`, `_bulk_avgpkt`, `_dscp0`, `_ctmark`) :
 Save & Apply commit le fichier, le trigger procd de l'init `firewall` recharge fw4 ; l'ACL
 rpcd du paquet LuCI inclut `firewall` en lecture/ecriture pour cela.
+
+## Priorites DSCP (`qosmark`)
+
+Le service `qosmark` (paquet `qos-mt6000`, `/etc/config/qosmark`) pose la table nft
+**`inet qosmark`**, chaine `forward` priorite -150 : un marquage **additif** des flux
+forwardes (jamais un allowlist ; aucun verdict `accept`/`return`), sans jamais toucher au
+qdisc ni au gate. Chaque section `rule` :
+
+| Option | Valeurs | Effet |
+|---|---|---|
+| `enabled` | `1` (defaut), `0` | regle ignoree si `0` |
+| `name` | texte libre | libelle, jamais recopie dans nft |
+| `device` | IPv4, IPv4/CIDR, IPv6, IPv6/CIDR, MAC, `any` | selecteur (`saddr`/`daddr` ou `ether saddr`) |
+| `protocol` | `any` (defaut), `tcp`, `udp` | restriction L4 (`meta l4proto`) |
+| `ports` | `3074`, `3478-3481` | port(s) **destination** du service, optionnel (`th dport`) |
+| `priority` | `normal` CS0, `bulk` CS1, `gaming` CS4, `video` AF41, `voice` EF | DSCP pose (`ip dscp set` / `ip6 dscp set`) |
+| `protect` | `1` (defaut), `0` | ajoute `ct mark set ct mark \| 0x80` : le masque `flow_offloading_ctmark=128` garde le flux hors `ft` dans les deux sens |
+
+* Sans `protocol`/`ports`, une regle IP marque **les deux sens** (`saddr` et `daddr`,
+  comportement de l'ancien `/etc/qosmark-start.sh`). Avec `protocol` ou `ports`, ou avec un
+  `device` MAC (`ether saddr`), seul le **sens sortant** est marque : les ports sont ceux du
+  service. Le sens retour n'est restaure par `999-736` que si `qos-mt6000.global.dscp_learn=1`
+  **et** `dscp_restore_nf=1` (onglet DSCP ; le fichier livre `dscp_restore_nf '0'`, le live du
+  15/12 l'a passe a `1`) ; sinon les reponses gardent le DSCP recu du WAN.
+* Les regles sont evaluees dans l'ordre du fichier : la **derniere** qui matche l'emporte pour
+  le DSCP ; le bit de protection s'ajoute (OR). `global.enabled=0` ou aucune regle active
+  retire la table.
+* Application **atomique** : `start` valide toutes les regles puis envoie a `nft -f -` un lot
+  `table inet qosmark` / `delete table inet qosmark` / table complete ; une regle invalide
+  arrete tout sans modifier la table en place. `check` affiche le lot sans appeler nft ;
+  `status` affiche les regles UCI et la table live (le LuCI appelle `status` en lecture).
+* La page LuCI (`luci-app-qos-mt6000`) ajoute une section « DSCP priorities (qosmark) » :
+  case d'activation, tableau des regles en lecture/ecriture (ajout, modification, suppression),
+  vue `status` en lecture seule. Save & Apply commit `/etc/config/qosmark` ; le trigger procd
+  `qosmark` relance `qosmark.sh start`.
+* **Migration** : l'ancien `/etc/qosmark-start.sh` (appele par `rc.local` l.152 et preserve par
+  `sysupgrade.conf`) fait double emploi. Apres flash : verifier `/etc/config/qosmark` (livre avec
+  `.230`/`.231`/`.233` en EF), `uci commit qosmark`, `/etc/init.d/qosmark enable`, puis retirer
+  la ligne `rc.local` et l'entree `/etc/qosmark-start.sh` de `/etc/sysupgrade.conf` ; ajouter
+  `/etc/rc.d/S27qosmark` et `/etc/config/qosmark` a `sysupgrade.conf`.
 
 ## Migration depuis rc.local
 
@@ -146,3 +194,6 @@ le bloc `rc.local` est en place, un choix UCI a `0` est ecrase a `1` au reboot.
 
     sh package/qos-mt6000/tests/test-qos-mt6000.sh
     busybox ash package/qos-mt6000/tests/test-qos-mt6000.sh "busybox ash"
+    sh package/qos-mt6000/tests/test-qosmark.sh
+    sh package/qos-mt6000/tests/test-qosmark.sh dash
+    sh package/qos-mt6000/tests/test-qosmark.sh "busybox ash"

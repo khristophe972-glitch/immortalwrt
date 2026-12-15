@@ -14,7 +14,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/qos-mt6000
   SECTION:=net
   CATEGORY:=Network
-  DEPENDS:=+tc +kmod-sched-cake
+  DEPENDS:=+tc +kmod-sched-cake +nftables
   TITLE:=Root cake_mq qdisc manager for the GL-MT6000 WAN port
   PKGARCH:=all
 endef
@@ -22,11 +22,13 @@ endef
 define Package/qos-mt6000/description
   Applies the root cake_mq qdisc of the WAN port from /etc/config/qos-mt6000
   (validated values, tc qdisc replace, cake_mq debugfs tuning) and reapplies
-  it when the WAN interface comes up.
+  it when the WAN interface comes up. Also installs the qosmark service that
+  marks forwarded flows with a DSCP from /etc/config/qosmark.
 endef
 
 define Package/qos-mt6000/conffiles
 /etc/config/qos-mt6000
+/etc/config/qosmark
 endef
 
 define Build/Prepare
@@ -42,10 +44,16 @@ endef
 define Package/qos-mt6000/install
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_CONF) ./files/etc/config/qos-mt6000 $(1)/etc/config/qos-mt6000
+	$(INSTALL_CONF) ./files/etc/config/qosmark $(1)/etc/config/qosmark
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/qos-mt6000 $(1)/etc/init.d/qos-mt6000
+	$(INSTALL_BIN) ./files/etc/init.d/qosmark $(1)/etc/init.d/qosmark
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/etc/uci-defaults/99-enable-qosmark $(1)/etc/uci-defaults/99-enable-qosmark
 	$(INSTALL_DIR) $(1)/usr/lib/qos-mt6000
 	$(INSTALL_BIN) ./files/usr/lib/qos-mt6000/qos-mt6000.sh $(1)/usr/lib/qos-mt6000/qos-mt6000.sh
+	$(INSTALL_DIR) $(1)/usr/lib/qosmark
+	$(INSTALL_BIN) ./files/usr/lib/qosmark/qosmark.sh $(1)/usr/lib/qosmark/qosmark.sh
 endef
 
 $(eval $(call BuildPackage,qos-mt6000))

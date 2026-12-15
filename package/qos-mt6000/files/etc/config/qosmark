@@ -1,0 +1,46 @@
+# Priorites DSCP des flux forwardes (table inet qosmark, chaine forward
+# priorite -150). Lues par /usr/lib/qosmark/qosmark.sh (service qosmark).
+#
+# Une section 'rule' :
+#   option device   'IPv4 | IPv4/CIDR | IPv6 | IPv6/CIDR | MAC | any'
+#   option protocol 'any | tcp | udp'                (defaut any)
+#   option ports    'port | debut-fin'               (destination, optionnel)
+#   option priority 'normal | bulk | gaming | video | voice'
+#                   normal=CS0(0), bulk=CS1(8), gaming=CS4(32),
+#                   video=AF41(34), voice=EF(46)
+#   option protect  '1 | 0'   (1 = ct mark |= 0x80 : hors flowtable fw4)
+#
+# Sans protocol/ports, une regle IP marque les deux sens (saddr et daddr).
+# Avec protocol ou ports, seul le sens sortant est marque (ports = ports
+# destination du service) ; le retour n'est restaure par 999-736 que si
+# qos-mt6000.global.dscp_learn=1 et dscp_restore_nf=1 (onglet DSCP). Une
+# regle MAC (ether saddr) ne marque que le sens sortant. Regles evaluees dans
+# l'ordre : la derniere qui matche l'emporte pour le DSCP ; le bit de
+# protection s'ajoute (marqueur additif).
+
+config global 'global'
+	option enabled '1'
+
+config rule 'pc_230'
+	option enabled '1'
+	option name 'PC .230 (EF)'
+	option device '192.168.8.230'
+	option protocol 'any'
+	option priority 'voice'
+	option protect '1'
+
+config rule 'pc_231'
+	option enabled '1'
+	option name 'Appareil .231 (EF)'
+	option device '192.168.8.231'
+	option protocol 'any'
+	option priority 'voice'
+	option protect '1'
+
+config rule 'pc_233'
+	option enabled '1'
+	option name 'Appareil .233 (EF)'
+	option device '192.168.8.233'
+	option protocol 'any'
+	option priority 'voice'
+	option protect '1'
