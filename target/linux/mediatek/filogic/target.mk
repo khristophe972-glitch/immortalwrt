@@ -3,7 +3,7 @@ SUBTARGET:=filogic
 BOARDNAME:=Filogic 8x0 (MT798x)
 CPU_TYPE:=cortex-a53
 DEFAULT_PACKAGES += \
-	fitblk kmod-crypto-hw-safexcel kmod-nf-conntrack-bridge \
+	fitblk kmod-crypto-hw-safexcel \
 	kmod-nft-bridge kmod-br-netfilter kmod-nft-netdev \
 	ss kmod-tcp-bbr kmod-inet-diag \
 	wpad-openssl uboot-envtools bridger
