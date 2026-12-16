@@ -1,8 +1,9 @@
-From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
-Subject: net: ethernet: mtk_eth_soc: read-only debugfs rx_delay for the RX delay registers
+From: khristophe972-glitch <khristophe972@gmail.com>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: read-only debugfs rx_delay for the RX delay registers
 
-Add /sys/kernel/debug/mtk_rss/rx_delay (0400, RSS SoCs only), showing the
-RX delay interrupt registers as the driver currently has them: QDMA's
+Add /sys/kernel/debug/mtk_rss/rx_delay (0400, MT7986/MT7981 only: MTK_RSS
+with the v1 RX descriptor, the same gate as mtk_rx_dim_per_ring()), showing
+the RX delay interrupt registers as the driver currently has them: QDMA's
 delay_irq raw word, ring 0's PDMA delay_irq and the three per-ring RSS
 registers (lro_rx1_dly_int + n), decoded (en, ptime in 20 us steps, pint),
 plus rx_dim_per_ring, rx_dim_gen and rx_dim_ring_regs. Lets the per-ring
@@ -11,6 +12,7 @@ read-only, no datapath effect.
 
 No upstream equivalent: debug only, built on the fork's 999-9940.
 
+Signed-off-by: khristophe972-glitch <khristophe972@gmail.com>
 ---
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
@@ -19,9 +21,9 @@ No upstream equivalent: debug only, built on the fork's 999-9940.
  }
  
 +/* Read the RX delay interrupt registers as the driver currently has them:
-+ * the shared/ring-0 PDMA register, the three per-ring RSS registers and
-+ * QDMA's delay_irq (whose RX half ring 0 writes, layout per qdma_tx_dim).
-+ * Read-only observation for rx_dim_per_ring (999-9940).
++ * ring 0's PDMA register, the three per-ring RSS registers and QDMA's
++ * delay_irq raw (one half of it, selected by qdma_tx_dim, is what ring 0
++ * writes). Read-only observation for rx_dim_per_ring (999-9940).
 + */
 +static int mtk_rx_delay_show(struct seq_file *m, void *v)
 +{
@@ -74,11 +76,15 @@ No upstream equivalent: debug only, built on the fork's 999-9940.
  static int mtk_rss_hash_type_open(struct inode *inode, struct file *file)
  {
  	return single_open(file, mtk_rss_hash_type_show, inode->i_private);
-@@ -4120,6 +4173,7 @@
+@@ -4120,6 +4173,11 @@
  
  	debugfs_create_file("hash_type", 0600, root, eth,
  			    &mtk_rss_hash_type_fops);
-+	debugfs_create_file("rx_delay", 0400, root, eth, &mtk_rx_delay_fops);
++	/* same gate as mtk_rx_dim_per_ring(): MT7986/MT7981 only */
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS) &&
++	    RX_DESC_OFS(eth, 1) == sizeof(struct mtk_rx_dma))
++		debugfs_create_file("rx_delay", 0400, root, eth,
++				    &mtk_rx_delay_fops);
  }
  
  #else
