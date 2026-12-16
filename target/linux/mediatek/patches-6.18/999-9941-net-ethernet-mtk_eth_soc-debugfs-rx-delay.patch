@@ -1,0 +1,84 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: net: ethernet: mtk_eth_soc: read-only debugfs rx_delay for the RX delay registers
+
+Add /sys/kernel/debug/mtk_rss/rx_delay (0400, RSS SoCs only), showing the
+RX delay interrupt registers as the driver currently has them: QDMA's
+delay_irq raw word, ring 0's PDMA delay_irq and the three per-ring RSS
+registers (lro_rx1_dly_int + n), decoded (en, ptime in 20 us steps, pint),
+plus rx_dim_per_ring, rx_dim_gen and rx_dim_ring_regs. Lets the per-ring
+moderation of 999-9940 be observed without /dev/mem or a kernel tracer;
+read-only, no datapath effect.
+
+No upstream equivalent: debug only, built on the fork's 999-9940.
+
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4093,6 +4093,59 @@
+ 	return size;
+ }
+ 
++/* Read the RX delay interrupt registers as the driver currently has them:
++ * the shared/ring-0 PDMA register, the three per-ring RSS registers and
++ * QDMA's delay_irq (whose RX half ring 0 writes, layout per qdma_tx_dim).
++ * Read-only observation for rx_dim_per_ring (999-9940).
++ */
++static int mtk_rx_delay_show(struct seq_file *m, void *v)
++{
++	struct mtk_eth *eth = m->private;
++	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
++	bool rss = MTK_HAS_CAPS(eth->soc->caps, MTK_RSS) &&
++		   RX_DESC_OFS(eth, 1) == sizeof(struct mtk_rx_dma);
++	u32 rx[MTK_RX_NAPI_NUM] = {};
++	u32 qdma, val;
++	int i, nr = rss ? MTK_RX_NAPI_NUM : 1;
++
++	spin_lock_bh(&eth->dim_lock);
++	qdma = mtk_r32(eth, reg_map->qdma.delay_irq);
++	rx[0] = mtk_r32(eth, reg_map->pdma.delay_irq);
++	for (i = 1; i < nr; i++)
++		rx[i] = mtk_r32(eth, reg_map->pdma.lro_rx1_dly_int +
++				(i - 1) * 0x4);
++	spin_unlock_bh(&eth->dim_lock);
++
++	seq_printf(m, "rx_dim_per_ring=%u rx_dim_gen=%u rx_dim_ring_regs=%u\n",
++		   mtk_rx_dim_per_ring(eth), READ_ONCE(eth->rx_dim_gen),
++		   READ_ONCE(eth->rx_dim_ring_regs));
++	seq_printf(m, "qdma.delay_irq=0x%08x\n", qdma);
++	for (i = 0; i < nr; i++) {
++		val = rx[i];
++		seq_printf(m, "ring%d=0x%08x en=%u ptime_us=%u pint=%u\n", i,
++			   val, !!(val & MTK_PDMA_DELAY_RX_EN),
++			   ((val >> MTK_PDMA_DELAY_RX_PTIME_SHIFT) &
++			    MTK_PDMA_DELAY_PTIME_MASK) * 20,
++			   (val >> MTK_PDMA_DELAY_RX_PINT_SHIFT) &
++			   MTK_PDMA_DELAY_PINT_MASK);
++	}
++
++	return 0;
++}
++
++static int mtk_rx_delay_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mtk_rx_delay_show, inode->i_private);
++}
++
++static const struct file_operations mtk_rx_delay_fops = {
++	.owner = THIS_MODULE,
++	.open = mtk_rx_delay_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
+ static int mtk_rss_hash_type_open(struct inode *inode, struct file *file)
+ {
+ 	return single_open(file, mtk_rss_hash_type_show, inode->i_private);
+@@ -4120,6 +4173,7 @@
+ 
+ 	debugfs_create_file("hash_type", 0600, root, eth,
+ 			    &mtk_rss_hash_type_fops);
++	debugfs_create_file("rx_delay", 0400, root, eth, &mtk_rx_delay_fops);
+ }
+ 
+ #else
