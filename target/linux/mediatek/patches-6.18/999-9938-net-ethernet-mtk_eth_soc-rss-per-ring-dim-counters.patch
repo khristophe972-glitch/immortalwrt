@@ -98,12 +98,11 @@ upstream mtk_eth.
  
  	if (xdp_flush)
  		xdp_do_flush();
-@@ -4284,12 +4297,17 @@
+@@ -4284,12 +4297,16 @@
  	struct mtk_eth *eth = rx_napi->eth;
  	struct mtk_rx_ring *ring = rx_napi->rx_ring;
  
 -	eth->rx_events++;
-+	WRITE_ONCE(rx_napi->rx_events, rx_napi->rx_events + 1);
  	if (unlikely(!(mtk_r32(eth, eth->soc->reg_map->pdma.irq_status) &
  		       mtk_r32(eth, eth->soc->reg_map->pdma.irq_mask) &
  		       MTK_RX_DONE_INT(ring->ring_no))))
