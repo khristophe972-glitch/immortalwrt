@@ -14,8 +14,8 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
 | `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active le service qosmark a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 302 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
-| `package/qos-mt6000/tests/test-qosmark.sh` | 178 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 330 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
 ## Comportement
@@ -69,6 +69,14 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   passent AVANT le qdisc : cake ne voit plus l'ECN et ne marque plus CE sur ce sens.
   Un filtre impossible a poser est journalise et n'empeche pas le qdisc (fail-open) ; `stop`
   et le retour a `keep` les retirent. Cout : `pedit` force le chemin lent (skb modifiable).
+* `qdma_tx_dim` et `rx_dim_per_ring` (0/1, parametres de module de `mtk_eth`, globaux) :
+  `start` les ecrit apres le qdisc (`/sys/module/mtk_eth/parameters/`). Sans le patch noyau
+  correspondant (`999-2731`, `999-9940`) le parametre est absent : 0 est alors un no-op
+  silencieux, 1 est refuse explicitement par `validate` (donc par `check` et par `start`
+  AVANT de toucher au qdisc). `stop` ne les remet pas a 0 (ce sont des reglages d'interface,
+  pas un armement lie au qdisc, contrairement a `wnd_clamp`). `rx_dim_per_ring=1` n'a d'effet
+  que sur un SoC avec RSS et un registre de delai par anneau (MT7986) ; ailleurs il s'ecrit
+  sans effet. Un `/etc/config/qos-mt6000` deja present sans l'option lit le defaut 0.
 * `enabled '0'` : le qdisc n'est pas modifie (aucun `tc`) ; les parametres noyau DSCP
   (`dscp_*`) sont valides et appliques comme avec `enabled '1'`. `stop` supprime le qdisc
   racine (retour au qdisc par defaut) ; il ne remet pas les parametres DSCP a 0 (ce sont
@@ -76,13 +84,14 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 * Un verrou (`/tmp/qos-mt6000.lock`) evite deux applications simultanees.
 * `stats` : etat reel en JSON pour la page LuCI (`config`, `live`, `problems`). LECTURE SEULE
   et sans verrou : il lit le qdisc racine et ses compteurs (`tc -s qdisc show`), les knobs
-  debugfs de cake_mq, `/sys/kernel/debug/cake_mq/stats`, `wnd_clamp`, `qdma_tx_dim`, l'ifb
+  debugfs de cake_mq, `/sys/kernel/debug/cake_mq/stats`, `wnd_clamp`, `qdma_tx_dim`, `rx_dim_per_ring`, l'ifb
   et son `mirred` ; aucun `tc` ni `debugfs` n'est ecrit. `problems` liste, quand le service
   est actif, les ecarts entre `/etc/config/qos-mt6000` et le live : kind du qdisc racine,
   qdisc encore pose avec `enabled=0`, `enabled` hors 0/1, knob configure mais absent du
   debugfs ou different (comparaison numerique : un zero de tete n'est pas un ecart),
   `wnd_clamp` arme sans `cake-wnd` ou parametre absent quand `cake-wnd` est demande,
-  `qdma_tx_dim` divergent ou parametre noyau absent quand il vaut 1, `dscp_learn` /
+  `qdma_tx_dim` divergent ou parametre noyau absent quand il vaut 1, `rx_dim_per_ring`
+  divergent ou parametre noyau absent quand il vaut 1 (999-9940), `dscp_learn` /
   `dscp_restore` / `dscp_restore_nf` configures mais divergents ou parametre absent (les
   parametres de module booleens s'affichent `Y`/`N` dans sysfs : normalises en 0/1 avant
   comparaison et dans le JSON). Les valeurs de config

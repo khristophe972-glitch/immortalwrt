@@ -13,6 +13,12 @@ config global 'global'
 	# Global au module mtk_eth, pas propre a eth1. Sans le patch, 0 est neutre
 	# et 1 est refuse explicitement.
 	option qdma_tx_dim '0'
+	# rx_dim_per_ring (0/1) : moderation RX adaptative par anneau RX (patch
+	# 999-9940). 0 = un seul DIM pour les 4 anneaux (defaut), 1 = un DIM
+	# par anneau, chacun n'ecrivant que son propre registre de delai.
+	# Global au module mtk_eth, pas propre a eth1. Sans le patch, 0 est neutre
+	# et 1 est refuse explicitement.
+	option rx_dim_per_ring '0'
 	option bandwidth '850Mbit'
 	option diffserv 'diffserv4'
 	option flow_isolation 'triple-isolate'

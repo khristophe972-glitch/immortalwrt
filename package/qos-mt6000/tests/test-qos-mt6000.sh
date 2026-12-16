@@ -103,6 +103,7 @@ X
 	for k in sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct flow_weight; do : > "$T/dbg/$k"; done
 	printf '0' > "$T/wnd"
 	printf '0' > "$T/dim"
+	printf 'N' > "$T/rx_dim"
 	# chaine : ifb + mirred (rc.local), cap QDMA + files LAN (qdma-autorate)
 	mkdir -p "$T/sys/ifb4eth1" "$T/qdma"
 	echo 0x1003 > "$T/sys/ifb4eth1/flags"
@@ -116,6 +117,7 @@ X
 	echo "mode=scheduler capped=1 rate_mbps=2300 writes=1 corrections=0" > "$T/qdma/reg"
 	export QOS_T="$T" QOS_TC="$T/bin/tc" QOS_IP="$T/bin/ip" QOS_UCI="$T/bin/uci" QOS_SYSNET="$T/sys" \
 		QOS_DEBUGFS="$T/dbg" QOS_WND_PARAM="$T/wnd" QOS_MTK_DIM_PARAM="$T/dim" \
+		QOS_RX_DIM_PARAM="$T/rx_dim" \
 		QOS_QDMA_PARAM="$T/qdma" QOS_PROC_MODULES="$T/modules" \
 		QOS_NFT="$T/bin/nft" QOS_DSCP_LEARN_PARAM="$T/dscp_learn" \
 		QOS_DSCP_RESTORE_PARAM="$T/dscp_restore" \
@@ -459,6 +461,15 @@ rm -f "$T/dim"
 run start
 expect_rc 1 "qdma_tx_dim=1 refuse sans le parametre du noyau"
 expect_out "noyau sans 999-2731" "le refus est explicite"
+expect_no_tc "qdma_tx_dim=1 refuse avant de toucher au qdisc"
+teardown
+
+setup
+set_cfg qdma_tx_dim 1
+rm -f "$T/dim"
+run check
+expect_rc 1 "check refuse qdma_tx_dim=1 sans le parametre du noyau"
+expect_out "noyau sans 999-2731" "le dry-run donne le meme refus que start"
 teardown
 
 setup
@@ -466,6 +477,68 @@ set_cfg qdma_tx_dim 2
 run check
 expect_rc 1 "valeur hors 0/1 refusee"
 expect_out "qdma_tx_dim invalide" "le message nomme l option"
+teardown
+
+echo "[rx_dim_per_ring]"
+setup
+set_cfg rx_dim_per_ring 1
+run start
+expect_rc 0 "rx_dim_per_ring=1 demarre"
+[ "$(cat "$T/rx_dim")" = 1 ] && ok "parametre ecrit a 1" || ko "parametre=$(cat "$T/rx_dim"), attendu 1"
+expect_out "rx_dim_per_ring=1" "le journal dit que la moderation RX est par anneau"
+teardown
+
+setup
+set_cfg rx_dim_per_ring 1
+rm -f "$T/rx_dim"
+run start
+expect_rc 1 "rx_dim_per_ring=1 refuse sans le parametre du noyau"
+expect_out "noyau sans 999-9940" "le refus est explicite"
+expect_no_tc "rx_dim_per_ring=1 refuse avant de toucher au qdisc"
+teardown
+
+setup
+set_cfg rx_dim_per_ring 1
+rm -f "$T/rx_dim"
+run check
+expect_rc 1 "check refuse rx_dim_per_ring=1 sans le parametre du noyau"
+expect_out "noyau sans 999-9940" "le dry-run donne le meme refus que start"
+teardown
+
+setup
+set_cfg rx_dim_per_ring 2
+run check
+expect_rc 1 "valeur hors 0/1 refusee"
+expect_out "rx_dim_per_ring invalide" "le message nomme l option"
+teardown
+
+setup
+printf 'Y' > "$T/rx_dim"
+run start
+expect_rc 0 "rx_dim_per_ring=0 demarre avec le parametre present"
+[ "$(cat "$T/rx_dim")" = 0 ] && ok "parametre residuel ramene a 0" || ko "parametre=$(cat "$T/rx_dim"), attendu 0"
+teardown
+
+setup
+rm -f "$T/rx_dim"
+run start
+expect_rc 0 "rx_dim_per_ring=0 sans le parametre du noyau : no-op"
+case "$OUT" in *rx_dim_per_ring*) ko "aucun journal ne doit parler de rx_dim_per_ring" ;; *) ok "aucun journal sur le parametre absent" ;; esac
+teardown
+
+setup
+printf 'Y' > "$T/rx_dim"
+run check
+expect_rc 0 "check avec le parametre present"
+expect_out "printf '0' >" "le dry-run montre l'ecriture a 0"
+teardown
+
+setup
+set_cfg rx_dim_per_ring 1
+printf 'N' > "$T/rx_dim"
+run check
+expect_rc 0 "check avec rx_dim_per_ring=1 et parametre present"
+expect_out "printf '1' >" "le dry-run montre l'ecriture a 1"
 teardown
 
 echo "[chaine]"
@@ -552,6 +625,7 @@ expect_rc 0 "stats reussit"
 expect_json "le JSON de stats est valide"
 expect_out '"device":"eth1"' "stats nomme le device"
 expect_out '"qdma_tx_dim":0,' "le config expose qdma_tx_dim (lu par la page)"
+expect_out '"rx_dim_per_ring":0,' "le config expose rx_dim_per_ring (lu par la page)"
 expect_out '"root_kind":"cake_mq"' "stats lit le qdisc racine reel"
 expect_out '"mirred":true' "stats voit le mirred"
 expect_out '"problems":[]' "aucun ecart quand le live suit la config"
@@ -700,6 +774,29 @@ teardown
 
 setup
 echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+rm -f "$T/rx_dim"
+echo 'qos-mt6000.global.rx_dim_per_ring=1' > "$T/uci.conf"
+run stats
+expect_out 'rx_dim_per_ring: config 1, parametre absent' "rx_dim_per_ring demande sans parametre noyau est un ecart"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'Y' > "$T/rx_dim"
+run stats
+expect_out 'rx_dim_per_ring: config 0, reel Y' "config 0 contre live Y est un ecart"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+rm -f "$T/rx_dim"
+run stats
+expect_out '"rx_dim_per_ring":null' "parametre absent : live null"
+expect_out '"problems":[]' "config 0 et parametre absent : aucun ecart"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
 rm -f "$T/wnd"
 echo 'qos-mt6000.global.qdisc=cake-wnd' > "$T/uci.conf"
 run stats
@@ -736,6 +833,15 @@ echo 'qos-mt6000.global.qdma_tx_dim=1' > "$T/uci.conf"
 run stats
 expect_out '"problems":[]' "qdma_tx_dim Y = 1 : aucun ecart"
 expect_out '"qdma_tx_dim":1' "le JSON live normalise le parametre bool"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'Y' > "$T/rx_dim"
+echo 'qos-mt6000.global.rx_dim_per_ring=1' > "$T/uci.conf"
+run stats
+expect_out '"problems":[]' "rx_dim_per_ring Y = 1 : aucun ecart"
+expect_out '"rx_dim_per_ring":1' "le JSON live normalise le parametre bool"
 teardown
 
 echo "[files TX : cake_mq en exige au moins deux]"

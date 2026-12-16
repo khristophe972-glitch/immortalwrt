@@ -31,6 +31,8 @@ DEBUGFS=${QOS_DEBUGFS:-/sys/kernel/debug/cake_mq}
 WND_PARAM=${QOS_WND_PARAM:-/sys/module/sch_cake/parameters/wnd_clamp}
 # mtk_eth: QDMA TX interrupt moderation layout (999-2731). Global, not per qdisc.
 MTK_DIM_PARAM=${QOS_MTK_DIM_PARAM:-/sys/module/mtk_eth/parameters/qdma_tx_dim}
+# mtk_eth: adaptive RX moderation per RX ring (999-9940). Global, not per qdisc.
+RX_DIM_PARAM=${QOS_RX_DIM_PARAM:-/sys/module/mtk_eth/parameters/rx_dim_per_ring}
 # DSCP : table de marquage qosmark et gate du flowtable (fw4) en lecture ;
 # parametres noyau qui apprennent/restaurent le DSCP (953 + 999-733 + 999-736)
 # lus par `dscp` et appliques par start depuis global.{dscp_learn,dscp_restore,
@@ -85,7 +87,7 @@ norm_uint() {
 	printf '%s' "${v:-0}"
 }
 
-# Un parametre de module booleen (wnd_clamp, qdma_tx_dim) s'affiche Y/N dans
+# Un parametre de module booleen (wnd_clamp, qdma_tx_dim, rx_dim_per_ring) s'affiche Y/N dans
 # sysfs, pas 0/1 : sans cette normalisation la comparaison a la config UCI
 # produisait une fausse alerte ("attendu 1, reel Y").
 norm_bool() {
@@ -145,6 +147,7 @@ load_config() {
 	ECN_EG=$(get ecn_egress keep)
 	ECN_IG=$(get ecn_ingress keep)
 	QDMA_DIM=$(get qdma_tx_dim 0)
+	RX_DIM=$(get rx_dim_per_ring 0)
 }
 
 is_uint() {
@@ -284,6 +287,17 @@ validate() {
 	*) log "flow_isolation invalide : '$FLOW'"; err=1 ;;
 	esac
 	is_bool "$QDMA_DIM" || { log "qdma_tx_dim invalide : '$QDMA_DIM' (0 ou 1)"; err=1; }
+	is_bool "$RX_DIM" || { log "rx_dim_per_ring invalide : '$RX_DIM' (0 ou 1)"; err=1; }
+	# Refuses 1 without the kernel parameter here, before any qdisc is touched
+	# (apply_qdma_dim/apply_rx_dim stay as the last-line check).
+	if [ "$QDMA_DIM" = 1 ] && [ ! -e "$MTK_DIM_PARAM" ]; then
+		log "qdma_tx_dim=1 mais $MTK_DIM_PARAM absent : noyau sans 999-2731"
+		err=1
+	fi
+	if [ "$RX_DIM" = 1 ] && [ ! -e "$RX_DIM_PARAM" ]; then
+		log "rx_dim_per_ring=1 mais $RX_DIM_PARAM absent : noyau sans 999-9940"
+		err=1
+	fi
 	is_bool "$NAT" || { log "nat invalide : '$NAT' (0 ou 1)"; err=1; }
 	is_bool "$WASH" || { log "wash invalide : '$WASH' (0 ou 1)"; err=1; }
 	case "$ACK" in
@@ -463,6 +477,23 @@ apply_qdma_dim() {
 	return 0
 }
 
+# Adaptive RX moderation per RX ring: 0 keeps one DIM for all RX rings, 1 gives
+# each ring its own. The knob only exists where 999-9940 is built in; without
+# it each ring's own DIM is not there, so asking for 0 is a no-op and asking
+# for 1 is an error rather than a silent lie.
+apply_rx_dim() {
+	if [ ! -e "$RX_DIM_PARAM" ]; then
+		[ "$RX_DIM" = 1 ] && return 1
+		return 0
+	fi
+	if ! printf '%s' "$RX_DIM" > "$RX_DIM_PARAM" 2> /dev/null; then
+		log "echec d'ecriture de $RX_DIM_PARAM"
+		return 1
+	fi
+	log "rx_dim_per_ring=$RX_DIM ($RX_DIM_PARAM)"
+	return 0
+}
+
 # Applique les parametres noyau DSCP demandes par l'UCI. Un parametre absent
 # (dscp_restore_nf avant flash d'un noyau avec 999-736, module non charge) est
 # signale et ignore : la valeur UCI reste en place pour le prochain start.
@@ -610,6 +641,7 @@ do_start() {
 	esac
 	apply_wnd || return 1
 	apply_qdma_dim || { log "qdma_tx_dim demande mais $MTK_DIM_PARAM absent : noyau sans 999-2731"; return 1; }
+	apply_rx_dim || { log "rx_dim_per_ring demande mais $RX_DIM_PARAM absent : noyau sans 999-9940"; return 1; }
 	apply_knobs
 	apply_ecn_filters
 	apply_dscp_params || return 1
@@ -655,6 +687,7 @@ do_check() {
 	echo "tc qdisc replace dev $DEV root $(tc_kind "$QDISC") $ARGS"
 	[ -e "$WND_PARAM" ] && echo "printf '$([ "$QDISC" = cake-wnd ] && echo 1 || echo 0)' > $WND_PARAM"
 	[ -e "$MTK_DIM_PARAM" ] && echo "printf '$QDMA_DIM' > $MTK_DIM_PARAM"
+	[ -e "$RX_DIM_PARAM" ] && echo "printf '$RX_DIM' > $RX_DIM_PARAM"
 	if [ "$(tc_kind "$QDISC")" = cake_mq ]; then
 		for k in $KNOBS; do
 			v=$(cfg "$k")
@@ -775,6 +808,11 @@ do_status() {
 	else
 		echo "qdma_tx_dim absent (noyau sans 999-2731)"
 	fi
+	if [ -r "$RX_DIM_PARAM" ]; then
+		echo "rx_dim_per_ring=$(cat "$RX_DIM_PARAM")"
+	else
+		echo "rx_dim_per_ring absent (noyau sans 999-9940)"
+	fi
 	if [ -r "$WND_PARAM" ]; then
 		echo "wnd_clamp=$(cat "$WND_PARAM")"
 	else
@@ -814,11 +852,11 @@ do_stats() {
 	"qdisc "*) kind=$(printf '%s' "${root#qdisc }" | cut -d' ' -f1) ;;
 	esac
 
-	printf '{"config":{"enabled":%s,"device":%s,"qdisc":%s,"bandwidth":%s,"ecn_egress":%s,"ecn_ingress":%s,"qdma_tx_dim":%s,"dscp":{"learn":%s,"restore":%s,"restore_nf":%s},"knobs":{' \
+	printf '{"config":{"enabled":%s,"device":%s,"qdisc":%s,"bandwidth":%s,"ecn_egress":%s,"ecn_ingress":%s,"qdma_tx_dim":%s,"rx_dim_per_ring":%s,"dscp":{"learn":%s,"restore":%s,"restore_nf":%s},"knobs":{' \
 		"$(json_uint_or_null "$ENABLED")" "$(json_string "$DEV")" \
 		"$(json_string "$QDISC")" "$(json_string "$BW")" \
 		"$(json_string "$ECN_EG")" "$(json_string "$ECN_IG")" \
-		"$(json_uint_or_null "$QDMA_DIM")" \
+		"$(json_uint_or_null "$QDMA_DIM")" "$(json_uint_or_null "$RX_DIM")" \
 		"$(dscp_cfg_json dscp_learn)" "$(dscp_cfg_json dscp_restore)" \
 		"$(dscp_cfg_json dscp_restore_nf)"
 	sep=
@@ -857,6 +895,12 @@ do_stats() {
 	printf ',"qdma_tx_dim":'
 	if [ -r "$MTK_DIM_PARAM" ]; then
 		json_bool_or_null "$(cat "$MTK_DIM_PARAM" 2> /dev/null)"
+	else
+		printf 'null'
+	fi
+	printf ',"rx_dim_per_ring":'
+	if [ -r "$RX_DIM_PARAM" ]; then
+		json_bool_or_null "$(cat "$RX_DIM_PARAM" 2> /dev/null)"
 	else
 		printf 'null'
 	fi
@@ -961,6 +1005,13 @@ do_stats() {
 				problem "qdma_tx_dim: config $QDMA_DIM, reel $actual"
 		elif [ "$QDMA_DIM" = 1 ]; then
 			problem "qdma_tx_dim: config 1, parametre absent (noyau sans 999-2731)"
+		fi
+		if [ -r "$RX_DIM_PARAM" ]; then
+			actual=$(cat "$RX_DIM_PARAM" 2> /dev/null)
+			[ "$(norm_bool "$actual")" = "$(norm_bool "$RX_DIM")" ] ||
+				problem "rx_dim_per_ring: config $RX_DIM, reel $actual"
+		elif [ "$RX_DIM" = 1 ]; then
+			problem "rx_dim_per_ring: config 1, parametre absent (noyau sans 999-9940)"
 		fi
 	fi
 

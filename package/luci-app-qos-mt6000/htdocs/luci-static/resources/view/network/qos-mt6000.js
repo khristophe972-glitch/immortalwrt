@@ -200,6 +200,14 @@ return view.extend({
 		o.value('1', _('on (as upstream)'));
 		o.default = '0';
 
+		o = s.taboption('qdisc', form.ListValue, 'rx_dim_per_ring', _('QDMA RX moderation'),
+			_('Adaptive RX interrupt moderation: off keeps one setting for all RX rings, ' +
+			  'on follows each RX ring\'s own traffic on its own delay register. ' +
+			  'No effect on a kernel without the parameter (999-9940).'));
+		o.value('0', _('off (one DIM for all RX rings)'));
+		o.value('1', _('on (one DIM per RX ring)'));
+		o.default = '0';
+
 		o = s.taboption('qdisc', form.Value, 'bandwidth', _('Bandwidth'),
 			_('Shaper rate with its unit, for example 850Mbit, or "unlimited".'));
 		o.placeholder = '850Mbit';
@@ -739,6 +747,9 @@ return view.extend({
 					[ _('QDMA TX moderation'),
 					  c.qdma_tx_dim == null ? '-' : c.qdma_tx_dim,
 					  l.qdma_tx_dim == null ? '-' : l.qdma_tx_dim ],
+					[ _('QDMA RX moderation'),
+					  c.rx_dim_per_ring == null ? '-' : c.rx_dim_per_ring,
+					  l.rx_dim_per_ring == null ? '-' : l.rx_dim_per_ring ],
 					[ _('TCP window clamp (cake-wnd)'),
 					  c.qdisc === 'cake-wnd' ? _('on') : _('off'),
 					  l.wnd_clamp == null ? _('no module parameter') : l.wnd_clamp ]
