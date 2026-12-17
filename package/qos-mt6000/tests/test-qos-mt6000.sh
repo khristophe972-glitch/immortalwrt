@@ -106,6 +106,16 @@ X
 	printf '0' > "$T/wnd"
 	printf '0' > "$T/dim"
 	printf 'N' > "$T/rx_dim"
+	mkdir -p "$T/sc"
+	printf '5792' > "$T/sc/wnd_min_bytes"
+	printf '200' > "$T/sc/wnd_hold_ms"
+	printf '300' > "$T/sc/wake_slack_us"
+	printf '8' > "$T/sc/ecn_fail_count"
+	printf '100' > "$T/sc/l4s_ramp"
+	printf 'Y' > "$T/sc/mq_bulk_ahead"
+	for k in wnd_flagged wnd_cuts wnd_raises wnd_clamped wnd_skip_noct wnd_skip_other wnd_skip_collide; do
+		printf '0' > "$T/sc/$k"
+	done
 	# chaine : ifb + mirred (rc.local), cap QDMA + files LAN (qdma-autorate)
 	mkdir -p "$T/sys/ifb4eth1" "$T/qdma"
 	echo 0x1003 > "$T/sys/ifb4eth1/flags"
@@ -123,7 +133,7 @@ X
 	echo "mode=scheduler capped=1 rate_mbps=2300 writes=1 corrections=0" > "$T/qdma/reg"
 	export QOS_T="$T" QOS_TC="$T/bin/tc" QOS_IP="$T/bin/ip" QOS_UCI="$T/bin/uci" QOS_SYSNET="$T/sys" \
 		QOS_DEBUGFS="$T/dbg" QOS_WND_PARAM="$T/wnd" QOS_MTK_DIM_PARAM="$T/dim" \
-		QOS_RX_DIM_PARAM="$T/rx_dim" \
+		QOS_RX_DIM_PARAM="$T/rx_dim" QOS_SC_PARAM_DIR="$T/sc" \
 		QOS_QDMA_PARAM="$T/qdma" QOS_PROC_MODULES="$T/modules" \
 		QOS_NFT="$T/bin/nft" QOS_DSCP_LEARN_PARAM="$T/dscp_learn" \
 		QOS_DSCP_RESTORE_PARAM="$T/dscp_restore" \
@@ -1289,6 +1299,201 @@ printf 'Y' > "$T/dscp_learn"
 run stats
 expect_json "stats sans option DSCP : JSON valide"
 expect_out '"problems":[]' "option DSCP absente : pas de faux ecart"
+teardown
+
+echo "[sch_cake : application des parametres de module]"
+setup
+set_cfg wnd_min_bytes 4096
+set_cfg wnd_hold_ms 500
+set_cfg wake_slack_us 0
+set_cfg ecn_fail_count 0
+set_cfg l4s_ramp 50
+set_cfg mq_bulk_ahead 0
+run start
+expect_rc 0 "start avec les six parametres sch_cake reussit"
+[ "$(cat "$T/sc/wnd_min_bytes")" = 4096 ] && ok "wnd_min_bytes ecrit" || ko "wnd_min_bytes : $(cat "$T/sc/wnd_min_bytes")"
+[ "$(cat "$T/sc/wnd_hold_ms")" = 500 ] && ok "wnd_hold_ms ecrit" || ko "wnd_hold_ms : $(cat "$T/sc/wnd_hold_ms")"
+[ "$(cat "$T/sc/wake_slack_us")" = 0 ] && ok "wake_slack_us=0 ecrit" || ko "wake_slack_us : $(cat "$T/sc/wake_slack_us")"
+[ "$(cat "$T/sc/ecn_fail_count")" = 0 ] && ok "ecn_fail_count=0 ecrit" || ko "ecn_fail_count : $(cat "$T/sc/ecn_fail_count")"
+[ "$(cat "$T/sc/l4s_ramp")" = 50 ] && ok "l4s_ramp ecrit" || ko "l4s_ramp : $(cat "$T/sc/l4s_ramp")"
+[ "$(cat "$T/sc/mq_bulk_ahead")" = 0 ] && ok "mq_bulk_ahead=0 ecrit (0/1)" || ko "mq_bulk_ahead : $(cat "$T/sc/mq_bulk_ahead")"
+teardown
+
+setup
+set_cfg wnd_min_bytes 05792
+run start
+expect_rc 0 "wnd_min_bytes avec zero de tete accepte"
+[ "$(cat "$T/sc/wnd_min_bytes")" = 5792 ] && ok "zero de tete retire avant ecriture" || ko "wnd_min_bytes : $(cat "$T/sc/wnd_min_bytes")"
+run check
+expect_out "printf '5792' > $T/sc/wnd_min_bytes" "check normalise aussi le zero de tete"
+teardown
+
+setup
+printf '111' > "$T/sc/wnd_min_bytes"
+printf 'N' > "$T/sc/mq_bulk_ahead"
+run start
+expect_rc 0 "start sans option sch_cake reussit"
+[ "$(cat "$T/sc/wnd_min_bytes")" = 111 ] && ok "option absente : wnd_min_bytes laisse intact" || ko "wnd_min_bytes modifie : $(cat "$T/sc/wnd_min_bytes")"
+[ "$(cat "$T/sc/mq_bulk_ahead")" = N ] && ok "option absente : mq_bulk_ahead laisse intact" || ko "mq_bulk_ahead modifie : $(cat "$T/sc/mq_bulk_ahead")"
+teardown
+
+for bad in "wnd_min_bytes abc" "wnd_min_bytes 4294967296" "wnd_hold_ms -1" "wake_slack_us 99999999999" "ecn_fail_count 1.5" "l4s_ramp x" "mq_bulk_ahead 2"; do
+	set -- $bad
+	setup
+	set_cfg "$1" "$2"
+	run start
+	expect_rc 1 "start refuse $1=$2"
+	expect_no_tc "valeur invalide $1=$2 : tc jamais appele"
+	teardown
+done
+
+setup
+rm -f "$T/sc/l4s_ramp"
+set_cfg l4s_ramp 50
+set_cfg wnd_hold_ms 250
+run start
+expect_rc 0 "parametre sch_cake absent : start reussit quand meme"
+expect_out "l4s_ramp=50 demande mais $T/sc/l4s_ramp absent : ignore" "parametre absent : ignore et journalise"
+[ "$(cat "$T/sc/wnd_hold_ms")" = 250 ] && ok "les autres parametres sont appliques malgre un absent" || ko "wnd_hold_ms non applique"
+run check
+expect_out "# l4s_ramp=50 demande mais $T/sc/l4s_ramp absent : ignore" "check annonce le parametre absent"
+teardown
+
+setup
+set_cfg wnd_min_bytes 4096
+printf '999' > "$T/sc/wnd_hold_ms"
+run start
+expect_rc 0 "start avec un seul parametre sch_cake demande"
+[ "$(cat "$T/sc/wnd_min_bytes")" = 4096 ] && ok "seul le parametre demande est ecrit"
+[ "$(cat "$T/sc/wnd_hold_ms")" = 999 ] && ok "les autres parametres restent intacts" || ko "wnd_hold_ms modifie"
+run check
+expect_out "printf '4096' > $T/sc/wnd_min_bytes" "check affiche la commande d'ecriture"
+case "$OUT" in *"wnd_hold_ms"*) ko "check affiche un parametre non demande" ;; *) ok "check n'affiche pas les parametres non demandes" ;; esac
+teardown
+
+setup
+set_cfg wnd_min_bytes 4096
+printf '5792' > "$T/sc/wnd_min_bytes"
+chmod 400 "$T/sc/wnd_min_bytes"
+if [ "$(id -u)" -ne 0 ]; then
+	run start
+	expect_rc 1 "echec d'ecriture sch_cake : start echoue"
+	expect_out "echec d'ecriture de wnd_min_bytes=4096 dans $T/sc/wnd_min_bytes" "l'echec d'ecriture sch_cake est journalise"
+	expect_out "qdisc pose mais reglages incomplets (sch_cake) : stop pour defaire" "etat incomplet signale"
+	run check
+	expect_out "# wnd_min_bytes=4096 demande mais $T/sc/wnd_min_bytes non inscriptible : echec attendu" "check annonce un fichier non inscriptible"
+else
+	ok "chmod 400 ignore (tests lances en root)"
+fi
+chmod 644 "$T/sc/wnd_min_bytes"
+teardown
+
+setup
+set_cfg wnd_min_bytes 4096
+set_cfg mq_bulk_ahead 0
+run start
+expect_rc 0 "start avant stop"
+run stop
+expect_rc 0 "stop reussit"
+[ "$(cat "$T/sc/wnd_min_bytes")" = 4096 ] && ok "stop ne remet pas wnd_min_bytes a zero" || ko "wnd_min_bytes modifie par stop"
+[ "$(cat "$T/sc/mq_bulk_ahead")" = 0 ] && ok "stop ne remet pas mq_bulk_ahead a zero" || ko "mq_bulk_ahead modifie par stop"
+teardown
+
+setup
+set_cfg enabled 0
+set_cfg wnd_min_bytes 4096
+printf '5792' > "$T/sc/wnd_min_bytes"
+run start
+expect_rc 0 "enabled=0 avec parametres sch_cake : start reussit"
+[ "$(cat "$T/sc/wnd_min_bytes")" = 5792 ] && ok "enabled=0 : aucun parametre sch_cake ecrit" || ko "wnd_min_bytes ecrit avec enabled=0"
+teardown
+
+setup
+set_cfg enabled 0
+set_cfg wnd_min_bytes abc
+run start
+expect_rc 0 "enabled=0 : une valeur sch_cake invalide n'est pas ecrite ni refusee"
+expect_no_tc "enabled=0 : aucun tc"
+teardown
+
+echo "[sch_cake : lecture status et stats]"
+setup
+set_cfg wnd_min_bytes 5792
+set_cfg mq_bulk_ahead 1
+printf '42' > "$T/sc/wnd_flagged"
+printf '7' > "$T/sc/wnd_clamped"
+run status
+expect_rc 0 "status reussit"
+expect_out "== parametres sch_cake ==" "status expose la section des parametres sch_cake"
+expect_out "wnd_min_bytes=5792" "status lit wnd_min_bytes"
+expect_out "mq_bulk_ahead=Y" "status lit mq_bulk_ahead (Y)"
+expect_out "== compteurs wnd (lecture seule) ==" "status expose les compteurs wnd"
+expect_out "wnd_flagged=42" "status lit wnd_flagged"
+expect_out "wnd_clamped=7" "status lit wnd_clamped"
+teardown
+
+setup
+rm -f "$T/sc/l4s_ramp"
+run status
+expect_rc 0 "status avec un parametre sch_cake absent reussit"
+expect_out "l4s_ramp absent" "status signale un parametre sch_cake absent"
+teardown
+
+setup
+set_cfg wnd_min_bytes 4096
+set_cfg mq_bulk_ahead 0
+printf 'Y' > "$T/sc/mq_bulk_ahead"
+printf '11' > "$T/sc/wnd_flagged"
+printf '3' > "$T/sc/wnd_cuts"
+run stats
+expect_json "stats avec parametres sch_cake : JSON valide"
+expect_out '"sch_params":{"wnd_min_bytes":"4096","mq_bulk_ahead":"0"}' "config expose les options sch_cake posees"
+expect_out '"sch_params":{"wnd_min_bytes":5792,"wnd_hold_ms":200,"wake_slack_us":300,"ecn_fail_count":8,"l4s_ramp":100,"mq_bulk_ahead":1}' "live expose les six parametres normalises"
+expect_out '"wnd_counters":{"wnd_flagged":11,"wnd_cuts":3,' "live expose les compteurs wnd"
+expect_out '"wnd_min_bytes: config 4096, reel 5792"' "ecart wnd_min_bytes signale"
+expect_out '"mq_bulk_ahead: config 0, reel Y"' "ecart mq_bulk_ahead signale"
+teardown
+
+setup
+rm -f "$T/sc/l4s_ramp"
+set_cfg l4s_ramp 50
+run stats
+expect_json "stats avec parametre sch_cake absent : JSON valide"
+expect_out '"l4s_ramp":null' "live signale le parametre absent"
+expect_out '"l4s_ramp: config 50, parametre absent"' "ecart parametre absent signale"
+teardown
+
+setup
+set_cfg enabled 0
+set_cfg wnd_min_bytes 4096
+printf '5792' > "$T/sc/wnd_min_bytes"
+run stats
+expect_json "stats enabled=0 avec parametre sch_cake : JSON valide"
+expect_out '"problems":[]' "enabled=0 : pas de faux ecart pour un parametre non applique"
+expect_out '"sch_params":{"wnd_min_bytes":5792,"wnd_hold_ms":200' "live expose quand meme la valeur"
+teardown
+
+setup
+set_cfg mq_bulk_ahead Y
+run stats
+expect_json "stats avec valeur sch_cake invalide : JSON valide"
+expect_out '"mq_bulk_ahead: valeur invalide '\''Y'\'' (0 ou 1)"' "une valeur sch_cake invalide est signalee meme si le live normalise pareil"
+teardown
+
+setup
+rm -f "$T/sc/wnd_cuts"
+run stats
+expect_json "stats avec un compteur wnd absent : JSON valide"
+expect_out '"wnd_flagged":0,"wnd_cuts":null' "un compteur wnd absent sort en null"
+teardown
+
+setup
+set_cfg enabled 0
+printf 'Y' > "$T/sc/mq_bulk_ahead"
+run stats
+expect_json "stats sans option sch_cake : JSON valide"
+expect_out '"sch_params":{}' "config sans option sch_cake : objet vide"
+expect_out '"problems":[]' "option sch_cake absente : pas de faux ecart"
 teardown
 
 echo "[usage]"

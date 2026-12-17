@@ -59,3 +59,19 @@ config global 'global'
 	option dscp_learn '1'
 	option dscp_restore '1'
 	option dscp_restore_nf '0'
+	# Parametres de module sch_cake des patchs portes (globaux au module),
+	# ecrits par start quand l'option est posee ; option absente ou vide =
+	# valeur runtime laissee telle quelle. Les valeurs par defaut sont celles
+	# du noyau.
+	# 999-723 cake-wnd : plancher du clamp (octets) et duree du drapeau (ms).
+	option wnd_min_bytes '5792'
+	option wnd_hold_ms '200'
+	# 999-725 : retard maximal du watchdog du shaper (us, 0 = a l'heure).
+	option wake_slack_us '300'
+	# 999-729 : nombre d'echecs ECN avant de jeter un flux qui ignore l'ECN
+	# (0 = toujours marquer) ; debut du ramp L4S en % de la cible (0 = aucun).
+	option ecn_fail_count '8'
+	option l4s_ramp '100'
+	# 999-735 : cake_mq laisse passer les petits paquets Voice/Video au-dela
+	# d'un Bulk hold (0/1).
+	option mq_bulk_ahead '1'

@@ -42,6 +42,15 @@ DSCP_LEARN_PARAM=${QOS_DSCP_LEARN_PARAM:-/sys/module/nf_conntrack/parameters/dsc
 DSCP_RESTORE_PARAM=${QOS_DSCP_RESTORE_PARAM:-/sys/module/sch_cake/parameters/dscp_restore}
 DSCP_RESTORE_NF_PARAM=${QOS_DSCP_RESTORE_NF_PARAM:-/sys/module/nf_conntrack/parameters/dscp_restore_nf}
 DSCP_PARAMS="dscp_learn dscp_restore dscp_restore_nf"
+# Parametres de module sch_cake des patchs portes (999-723 cake-wnd, 999-725,
+# 999-729, 999-735) : globaux au module, ecrits par start quand l'option UCI
+# est posee (option absente ou vide = valeur runtime laissee), relus par
+# `stats` (config contre sysfs) et affiches par `status`. Les compteurs
+# wnd_* (0444) sont en lecture seule.
+SC_PARAM_DIR=${QOS_SC_PARAM_DIR:-/sys/module/sch_cake/parameters}
+SC_PARAMS="wnd_min_bytes wnd_hold_ms wake_slack_us ecn_fail_count l4s_ramp mq_bulk_ahead"
+SC_BOOLS="mq_bulk_ahead"
+SC_COUNTERS="wnd_flagged wnd_cuts wnd_raises wnd_clamped wnd_skip_noct wnd_skip_other wnd_skip_collide"
 # Chaine du descendant, posee par rc.local et qdma-autorate : qos-mt6000 en donne la
 # vue mais n'en est PAS le proprietaire (regle 10 : un seul ecrivain par objet).
 IFB=${QOS_IFB:-ifb4eth1}
@@ -273,6 +282,46 @@ validate_dscp() {
 	return "$err"
 }
 
+sc_param_path() {
+	printf '%s/%s' "$SC_PARAM_DIR" "$1"
+}
+
+is_sc_bool() {
+	case " $SC_BOOLS " in
+	*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# Un module_param uint du noyau accepte 0 a 4294967295 (UINT_MAX) ; au-dela
+# l'ecriture echouerait en -EINVAL apres le qdisc. Les zeros de tete sont
+# retires avant la comparaison de longueur (norm_uint).
+is_u32() {
+	local v
+	is_uint "$1" || return 1
+	v=$(norm_uint "$1")
+	[ "${#v}" -le 9 ] && return 0
+	[ "${#v}" -eq 10 ] && [ "$v" -le 4294967295 ]
+}
+
+# Options UCI global.{wnd_min_bytes,wnd_hold_ms,wake_slack_us,ecn_fail_count,
+# l4s_ramp,mq_bulk_ahead} : vide = ne rien changer, sinon u32 (mq_bulk_ahead :
+# 0 ou 1), comme les options dscp_*.
+validate_sc() {
+	local k v err=0
+	for k in $SC_PARAMS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		if is_sc_bool "$k"; then
+			is_bool "$v" || { log "$k invalide : '$v' (0 ou 1)"; err=1; }
+		else
+			is_u32 "$v" ||
+				{ log "$k invalide : '$v' (entier de 0 a 4294967295)"; err=1; }
+		fi
+	done
+	return "$err"
+}
+
 # validate : verifie toutes les valeurs, signale chacune de celles qui sont
 # invalides, et renvoie 1 s'il y en a au moins une.
 validate() {
@@ -407,6 +456,7 @@ validate() {
 	done
 
 	validate_dscp || err=1
+	validate_sc || err=1
 
 	return "$err"
 }
@@ -564,6 +614,51 @@ dscp_check_cmds() {
 	done
 }
 
+# Applique les parametres de module sch_cake demandes par l'UCI (meme
+# contrat que les parametres DSCP : parametre absent = signale et ignore,
+# present mais non inscriptible = start echoue ; la valeur est normalisee
+# avant ecriture, 0/1 pour mq_bulk_ahead et decimal sans zero de tete pour
+# les u32).
+apply_sc_params() {
+	local k v p
+	for k in $SC_PARAMS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		p=$(sc_param_path "$k")
+		if [ ! -e "$p" ]; then
+			log "$k=$v demande mais $p absent : ignore"
+			continue
+		fi
+		if ! is_sc_bool "$k"; then
+			v=$(norm_uint "$v")
+		fi
+		if ! { printf '%s' "$v" > "$p"; } 2> /dev/null; then
+			log "echec d'ecriture de $k=$v dans $p"
+			return 1
+		fi
+		log "$k=$v ($p)"
+	done
+	return 0
+}
+
+# Lignes du dry-run pour les parametres sch_cake : ce que apply_sc_params fera.
+sc_check_cmds() {
+	local k v p
+	for k in $SC_PARAMS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		p=$(sc_param_path "$k")
+		is_sc_bool "$k" || v=$(norm_uint "$v")
+		if [ ! -e "$p" ]; then
+			echo "# $k=$v demande mais $p absent : ignore"
+		elif [ ! -w "$p" ]; then
+			echo "# $k=$v demande mais $p non inscriptible : echec attendu"
+		else
+			echo "printf '$v' > $p"
+		fi
+	done
+}
+
 apply_knobs() {
 	local k v f
 	[ "$(tc_kind "$QDISC")" = cake_mq ] || return 0
@@ -706,6 +801,10 @@ do_start() {
 		log "qdisc pose mais reglages incomplets (dscp) : stop pour defaire"
 		return 1
 	}
+	apply_sc_params || {
+		log "qdisc pose mais reglages incomplets (sch_cake) : stop pour defaire"
+		return 1
+	}
 	log "actif sur $DEV : $(tc_kind "$QDISC") $ARGS"
 	return 0
 }
@@ -784,6 +883,7 @@ do_check() {
 		echo "tc filter add dev $DEV ingress prio 2 protocol ipv6 matchall $ECN_IP6"
 	fi
 	dscp_check_cmds
+	sc_check_cmds
 	return 0
 }
 
@@ -913,6 +1013,22 @@ do_status() {
 	else
 		echo "wnd_clamp absent (module sans clamp)"
 	fi
+	echo "== parametres sch_cake =="
+	for k in $SC_PARAMS; do
+		p=$(sc_param_path "$k")
+		if [ -r "$p" ]; then
+			echo "$k=$(cat "$p")"
+		else
+			echo "$k absent"
+		fi
+	done
+	echo "== compteurs wnd (lecture seule) =="
+	for k in $SC_COUNTERS; do
+		p=$(sc_param_path "$k")
+		if [ -r "$p" ]; then
+			echo "$k=$(cat "$p")"
+		fi
+	done
 	echo "== reglages debugfs =="
 	for k in $KNOBS; do
 		if [ -r "$DEBUGFS/$k" ]; then
@@ -935,7 +1051,7 @@ problem() {
 # ecrit, aucun debugfs ecrit, aucun verrou pris (une lecture pendant un start
 # peut voir l'instant d'avant ou d'apres, jamais un etat arme).
 do_stats() {
-	local root kind sep k v f st q actual exp ecn_eg ecn_ig
+	local root kind sep k v f st q actual exp ecn_eg ecn_ig p got
 	local ifb_present=false ifb_up=false ifb_cake=false ifb_ingress=false ifb_clsact=false mirred=false
 	load_config
 	PROBLEMS=
@@ -956,6 +1072,14 @@ do_stats() {
 		"$(dscp_cfg_json dscp_restore_nf)"
 	sep=
 	for k in $KNOBS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		printf '%s%s:%s' "$sep" "$(json_string "$k")" "$(json_string "$v")"
+		sep=,
+	done
+	printf '},"sch_params":{'
+	sep=
+	for k in $SC_PARAMS; do
 		v=$(cfg "$k")
 		[ -n "$v" ] || continue
 		printf '%s%s:%s' "$sep" "$(json_string "$k")" "$(json_string "$v")"
@@ -1002,6 +1126,33 @@ do_stats() {
 	printf ',"dscp":{"learn":%s,"restore":%s,"restore_nf":%s}' \
 		"$(dscp_live_json dscp_learn)" "$(dscp_live_json dscp_restore)" \
 		"$(dscp_live_json dscp_restore_nf)"
+	printf ',"sch_params":{'
+	sep=
+	for k in $SC_PARAMS; do
+		f=$(sc_param_path "$k")
+		printf '%s%s:' "$sep" "$(json_string "$k")"
+		if [ -r "$f" ]; then
+			v=$(cat "$f" 2> /dev/null)
+			if is_sc_bool "$k"; then v=$(norm_bool "$v"); else v=$(norm_uint "$v"); fi
+			json_uint_or_null "$v"
+		else
+			printf 'null'
+		fi
+		sep=,
+	done
+	printf '},"wnd_counters":{'
+	sep=
+	for k in $SC_COUNTERS; do
+		f=$(sc_param_path "$k")
+		printf '%s%s:' "$sep" "$(json_string "$k")"
+		if [ -r "$f" ]; then
+			json_uint_or_null "$(norm_uint "$(cat "$f" 2> /dev/null)")"
+		else
+			printf 'null'
+		fi
+		sep=,
+	done
+	printf '}'
 
 	if [ -e "$SYSNET/$IFB" ]; then
 		ifb_present=true
@@ -1108,6 +1259,36 @@ do_stats() {
 		elif [ "$RX_DIM" = 1 ]; then
 			problem "rx_dim_per_ring: config 1, parametre absent (noyau sans 999-9940)"
 		fi
+		# Parametres de module sch_cake : option UCI posee = elle doit etre
+		# appliquee (start ne les ecrit que service actif).
+		for k in $SC_PARAMS; do
+			v=$(cfg "$k")
+			[ -n "$v" ] || continue
+			if is_sc_bool "$k"; then
+				if ! is_bool "$v"; then
+					problem "$k: valeur invalide '$v' (0 ou 1)"
+					continue
+				fi
+			elif ! is_u32 "$v"; then
+				problem "$k: valeur invalide '$v' (entier de 0 a 4294967295)"
+				continue
+			fi
+			p=$(sc_param_path "$k")
+			if [ ! -r "$p" ]; then
+				problem "$k: config $v, parametre absent"
+				continue
+			fi
+			actual=$(cat "$p" 2> /dev/null)
+			if is_sc_bool "$k"; then
+				exp=$(norm_bool "$v")
+				got=$(norm_bool "$actual")
+			else
+				exp=$(norm_uint "$v")
+				got=$(norm_uint "$actual")
+			fi
+			[ "$exp" = "$got" ] ||
+				problem "$k: config $v, reel $actual"
+		done
 	fi
 
 	# Parametres noyau DSCP : option UCI posee = elle doit etre appliquee.

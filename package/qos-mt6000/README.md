@@ -14,7 +14,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
 | `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active le service qosmark a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 372 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 448 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
@@ -86,6 +86,18 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   pas un armement lie au qdisc, contrairement a `wnd_clamp`). `rx_dim_per_ring=1` n'a d'effet
   que sur un SoC avec RSS et un registre de delai par anneau (MT7986) ; ailleurs il s'ecrit
   sans effet. Un `/etc/config/qos-mt6000` deja present sans l'option lit le defaut 0.
+* Parametres de module `sch_cake` des patchs portes (globaux au module, ecrits par `start`
+  quand l'option UCI est posee ; option absente ou vide = valeur runtime laissee) :
+  `wnd_min_bytes` (999-723, plancher du clamp de fenetre, octets), `wnd_hold_ms` (999-723,
+  duree du drapeau, ms), `wake_slack_us` (999-725, retard du watchdog du shaper, us),
+  `ecn_fail_count` (999-729, nombre d'echecs ECN avant de jeter un flux qui ignore l'ECN),
+  `l4s_ramp` (999-729, debut du ramp L4S en % de la cible), `mq_bulk_ahead` (999-735,
+  0/1 : les petits paquets Voice/Video passent un Bulk hold). Les cinq premiers sont des
+  u32 (0 a 4294967295, zeros de tete retires avant ecriture), `mq_bulk_ahead` un booleen
+  0/1. Meme contrat que les parametres DSCP : parametre absent = ignore et journalise,
+  present mais non inscriptible = `start` echoue (journal « reglages incomplets
+  (sch_cake) : stop pour defaire »). `stop` ne les remet pas a leur defaut, `enabled '0'`
+  ne les ecrit pas. Les compteurs `wnd_*` (0444) sont en lecture seule.
 * `enabled '0'` : le qdisc n'est pas modifie (aucun `tc`) ; les parametres noyau DSCP
   (`dscp_*`) sont valides et appliques comme avec `enabled '1'`. `stop` supprime le qdisc
   racine (retour au qdisc par defaut) ; il ne remet pas les parametres DSCP a 0 (ce sont
@@ -104,9 +116,12 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   `wnd_clamp` arme sans `cake-wnd` ou parametre absent quand `cake-wnd` est demande,
   `qdma_tx_dim` divergent ou parametre noyau absent quand il vaut 1, `rx_dim_per_ring`
   divergent ou parametre noyau absent quand il vaut 1 (999-9940), `dscp_learn` /
-  `dscp_restore` / `dscp_restore_nf` configures mais divergents ou parametre absent (les
-  parametres de module booleens s'affichent `Y`/`N` dans sysfs : normalises en 0/1 avant
-  comparaison et dans le JSON). Les valeurs de config
+  `dscp_restore` / `dscp_restore_nf` configures mais divergents ou parametre absent,
+  `wnd_min_bytes` / `wnd_hold_ms` / `wake_slack_us` / `ecn_fail_count` / `l4s_ramp` /
+  `mq_bulk_ahead` configures mais divergents ou parametre absent (les parametres de module
+  booleens s'affichent `Y`/`N` dans sysfs : normalises en 0/1 avant comparaison et dans le
+  JSON ; le JSON expose `config.sch_params`, `live.sch_params` normalises et
+  `live.wnd_counters` en lecture seule). Les valeurs de config
   sont normalisees pour rester du JSON valide (une option UCI de type liste sort une valeur
   par ligne : les lignes sont jointes par une espace). La page QoS le sonde toutes les 5 s
   dans sa section « Live ».
@@ -148,6 +163,12 @@ rpcd du paquet LuCI inclut `firewall` en lecture/ecriture pour cela. Pour chaque
 `dscp0`), fw4 emet deux regles : une pour UDP (`meta l4proto udp`) et une pour TCP qui exclut
 SYN/FIN/RST (`meta l4proto tcp tcp flags & (syn | fin | rst) == 0`) — un paquet de poignee de
 main ou de fermeture n'atteint jamais l'expression `flow add @ft` (patch fw4 `004`).
+
+L'onglet « cake_mq tuning » edite aussi les six parametres de module `sch_cake`
+(`wnd_min_bytes`, `wnd_hold_ms`, `wake_slack_us`, `ecn_fail_count`, `l4s_ramp`,
+`mq_bulk_ahead`) ; la section « Live » les affiche en « configuration contre sysfs »
+(lus dans `stats`, `config.sch_params` / `live.sch_params`), plus les compteurs `wnd_*`
+en lecture seule (`live.wnd_counters`).
 
 ## Priorites DSCP (`qosmark`)
 
@@ -212,6 +233,11 @@ les options UCI, sinon le reboot retombe sur les defauts du noyau (`dscp_learn=N
 (ou un Save & Apply de la page LuCI). Sauvegarder `rc.local`, montrer le diff, puis
 commenter ces lignes (voir la procedure de deploiement fournie avec le paquet). Tant que
 le bloc `rc.local` est en place, un choix UCI a `0` est ecrase a `1` au reboot.
+
+Les six options de module `sch_cake` (`wnd_min_bytes`, `wnd_hold_ms`, `wake_slack_us`,
+`ecn_fail_count`, `l4s_ramp`, `mq_bulk_ahead`) sont livrees dans le fichier par defaut avec
+les valeurs du noyau ; un `/etc/config/qos-mt6000` existant ne les porte pas et reste
+valide (option absente = valeur runtime laissee), ou on les ajoute par `uci set` / LuCI.
 
 ## Retour arriere
 

@@ -381,6 +381,49 @@ return view.extend({
 		o.default = '0';
 		o.optional = true;
 
+		o = s.taboption('tuning', form.Value, 'wnd_min_bytes', _('Window clamp floor (bytes)'),
+			_('Module parameter wnd_min_bytes (999-723, global to sch_cake): the TCP window clamp ' +
+			  'never goes below this. Only acts with the window clamp on (cake-wnd).'));
+		o.datatype = 'range(0,4294967295)';
+		o.placeholder = '5792';
+		o.optional = true;
+
+		o = s.taboption('tuning', form.Value, 'wnd_hold_ms', _('Window clamp hold (ms)'),
+			_('Module parameter wnd_hold_ms (999-723, global to sch_cake): how long a clamp flag ' +
+			  'lasts after the last slow packet. Only acts with the window clamp on (cake-wnd).'));
+		o.datatype = 'range(0,4294967295)';
+		o.placeholder = '200';
+		o.optional = true;
+
+		o = s.taboption('tuning', form.Value, 'wake_slack_us', _('Shaper watchdog slack (us)'),
+			_('Module parameter wake_slack_us (999-725, global to sch_cake): how late the shaper ' +
+			  'watchdog may wake. 0 wakes on time.'));
+		o.datatype = 'range(0,4294967295)';
+		o.placeholder = '300';
+		o.optional = true;
+
+		o = s.taboption('tuning', form.Value, 'ecn_fail_count', _('ECN failure strikes'),
+			_('Module parameter ecn_fail_count (999-729, global to sch_cake): COBALT count at ' +
+			  'which a flow that ignores ECN marks is dropped instead. 0 always marks.'));
+		o.datatype = 'range(0,4294967295)';
+		o.placeholder = '8';
+		o.optional = true;
+
+		o = s.taboption('tuning', form.Value, 'l4s_ramp', _('L4S ramp (%)'),
+			_('Module parameter l4s_ramp (999-729, global to sch_cake): where marking ECT(1) ' +
+			  'packets CE starts, in percent of CAKE\'s target. 0 disables the ramp.'));
+		o.datatype = 'range(0,4294967295)';
+		o.placeholder = '100';
+		o.optional = true;
+
+		o = s.taboption('tuning', form.ListValue, 'mq_bulk_ahead', _('Bulk hold bypass'),
+			_('Module parameter mq_bulk_ahead (999-735, global to sch_cake): cake_mq lets small ' +
+			  'sparse Voice and Video packets pass a Bulk hold.'));
+		o.value('0', _('Off'));
+		o.value('1', _('On'));
+		o.default = '1';
+		o.optional = true;
+
 		o = s.taboption('chain', form.DummyValue, '_chain', _('Download chain'),
 			_('Stages of the download path: the ifb4eth1 and its mirred (rc.local), the QDMA cap and the ' +
 			  'LAN queues (qdma-autorate). Read-only: this service does not own them.'));
@@ -763,6 +806,38 @@ return view.extend({
 							var lv = k in knobsL ? knobsL[k] : '';
 							return [ k, cv === '' ? _('kernel default') : cv,
 							         lv === '' ? _('empty') : lv ];
+						})));
+				}
+
+				var scC = (c.sch_params && typeof(c.sch_params) === 'object') ? c.sch_params : {};
+				var scL = (l.sch_params && typeof(l.sch_params) === 'object') ? l.sch_params : {};
+				var scKeys = [];
+				Object.keys(scC).concat(Object.keys(scL)).forEach(function(k) {
+					if (scKeys.indexOf(k) < 0)
+						scKeys.push(k);
+				});
+
+				if (scKeys.length) {
+					out.push(E('h4', {}, _('sch_cake module parameters, configuration against sysfs')));
+					out.push(table([ _('Parameter'), _('Configuration'), _('Live') ],
+						scKeys.map(function(k) {
+							var cv = k in scC ? scC[k] : '';
+							var lv = k in scL ? scL[k] : null;
+							return [ k, cv === '' ? _('kernel default') : cv,
+							         lv == null ? _('absent') : String(lv) ];
+						})));
+				}
+
+				var wc = (l.wnd_counters && typeof(l.wnd_counters) === 'object') ? l.wnd_counters : {};
+				var wcKeys = Object.keys(wc).filter(function(k) {
+					return wc[k] != null;
+				});
+
+				if (wcKeys.length) {
+					out.push(E('h4', {}, _('Window clamp counters (read only)')));
+					out.push(table([ _('Counter'), _('Live') ],
+						wcKeys.map(function(k) {
+							return [ k, wc[k] == null ? _('absent') : String(wc[k]) ];
 						})));
 				}
 
