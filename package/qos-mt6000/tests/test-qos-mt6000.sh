@@ -14,6 +14,7 @@ FAIL=0
 setup() {
 	T=$(mktemp -d)
 	mkdir -p "$T/bin" "$T/sys/eth1" "$T/dbg"
+	echo 2 > "$T/sys/eth1/ifindex"
 	: > "$T/uci.conf"
 	: > "$T/tc.log"
 	: > "$T/uci.log"
@@ -58,6 +59,7 @@ fi
 if [ "$1 $2" = "qdisc replace" ]; then
 	[ -n "$TC_FAIL" ] && { echo "RTNETLINK answers: Invalid argument" >&2; exit 2; }
 	dev=$4; type=$6; shift 6
+	[ -n "$TC_BAD_VERIFY" ] && type=cake
 	echo "qdisc $type 8001: root $*" > "$QOS_T/state"
 	exit 0
 fi
@@ -107,6 +109,10 @@ X
 	# chaine : ifb + mirred (rc.local), cap QDMA + files LAN (qdma-autorate)
 	mkdir -p "$T/sys/ifb4eth1" "$T/qdma"
 	echo 0x1003 > "$T/sys/ifb4eth1/flags"
+	for q in 0 1 2 3; do
+		mkdir -p "$T/sys/ifb4eth1/queues/tx-$q"
+		printf '%d\n' "$((1 << q))" > "$T/sys/ifb4eth1/queues/tx-$q/xps_cpus"
+	done
 	echo "qdisc cake 800f: root refcnt 2 bandwidth 2350Mbit diffserv4 nat nowash ingress" > "$T/state.ifb4eth1"
 	echo "qdisc clsact ffff: parent ffff:fff1" >> "$T/state.ifb4eth1"
 	echo "qdisc mq 1: root" > "$T/state.eth0"
@@ -122,9 +128,9 @@ X
 		QOS_NFT="$T/bin/nft" QOS_DSCP_LEARN_PARAM="$T/dscp_learn" \
 		QOS_DSCP_RESTORE_PARAM="$T/dscp_restore" \
 		QOS_DSCP_RESTORE_NF_PARAM="$T/dscp_restore_nf" \
-		QOS_LOCKDIR="$T/lock" \
+		QOS_LOCKDIR="$T/lock" QOS_STATE="$T/qos.state" \
 		QOS_LOCK_TRIES=2 PATH="$T/bin:$PATH"
-	unset TC_FAIL
+	unset TC_FAIL TC_BAD_VERIFY QOS_FLOCK
 }
 
 teardown() { rm -rf "$T"; }
@@ -300,7 +306,7 @@ expect_no_tc "enabled=0 : tc non appele"
 teardown
 
 setup
-rmdir "$T/sys/eth1"
+rm -rf "$T/sys/eth1"
 run start
 expect_rc 1 "interface absente : echec"
 expect_no_tc "interface absente : tc non appele"
@@ -312,12 +318,58 @@ expect_rc 1 "echec de tc : start echoue"
 expect_out "echec de tc qdisc replace" "echec de tc : message clair"
 teardown
 
+setup
+TC_BAD_VERIFY=1
+export TC_BAD_VERIFY
+run start
+expect_rc 1 "verification echouee : start echoue"
+expect_tc "qdisc del dev eth1 root" "qdisc retire apres verification echouee"
+expect_out "qdisc retire : un start rate ne laisse rien en place" "le retrait est journalise"
+unset TC_BAD_VERIFY
+rm -f "$T/state"
+run start
+expect_rc 0 "start suivant avec le qdisc retire : replace reussi"
+grep -q 'qdisc replace' "$T/tc.log" && ok "replace refait apres echec de verification" || ko "replace non refait apres echec"
+teardown
+
 echo "[verrou]"
+if command -v flock > /dev/null 2>&1; then
+	setup
+	( exec 9> "$T/lock"; flock -n 9 || exit 1; exec sleep 10 ) &
+	HPID=$!
+	sleep 1
+	run start
+	expect_rc 1 "verrou occupe (flock) : abandon"
+	expect_no_tc "verrou occupe : tc non appele"
+	kill "$HPID" 2> /dev/null
+	wait "$HPID" 2> /dev/null
+	run start
+	expect_rc 0 "verrou libere apres mort du detenteur"
+	teardown
+
+	setup
+	exec 9> "$T/lock"
+	flock -n 9 || exit 1
+	run start
+	expect_rc 1 "verrou tenu par le descripteur du porteur : abandon"
+	exec 9>&-
+	run start
+	expect_rc 0 "verrou libere avec le descripteur du porteur (flock)"
+	teardown
+else
+	ok "flock absent de l'hote : cas flock non verifies"
+fi
+
 setup
 mkdir "$T/lock"
+QOS_FLOCK="$T/bin/no-such-flock"
+export QOS_FLOCK
 run start
-expect_rc 1 "verrou occupe : abandon"
-expect_no_tc "verrou occupe : tc non appele"
+expect_rc 1 "repli mkdir : verrou occupe refuse"
+expect_no_tc "repli mkdir : tc non appele"
+rmdir "$T/lock"
+run start
+expect_rc 0 "repli mkdir : verrou libre"
 teardown
 
 echo "[stop]"
@@ -331,6 +383,98 @@ expect_tc "qdisc del dev eth1 root" "qdisc racine supprime"
 run stop
 expect_rc 0 "stop sans qdisc : succes"
 grep -q 'qdisc del' "$T/tc.log" && ko "stop sans qdisc : pas de suppression" || ok "stop sans qdisc : pas de suppression"
+teardown
+
+echo "[reload : replace saute si le qdisc est inchange]"
+setup
+run start
+expect_rc 0 "premier start : replace"
+: > "$T/tc.log"
+: > "$T/uci.conf"
+set_cfg tin_cap 55
+printf 'old' > "$T/dbg/tin_cap"
+run start
+expect_rc 0 "deuxieme start, seul un knob change"
+grep -q 'qdisc replace' "$T/tc.log" && ko "replace saute quand le qdisc n a pas change" || ok "replace saute quand le qdisc n a pas change"
+expect_out "replace non refait" "le saut est journalise"
+[ "$(cat "$T/dbg/tin_cap")" = 55 ] && ok "knob reapplique malgre le saut du replace" || ko "knob non reapplique"
+teardown
+
+setup
+run start
+: > "$T/tc.log"
+: > "$T/uci.conf"
+set_cfg bandwidth 900Mbit
+run start
+expect_rc 0 "start apres changement de bandwidth"
+expect_tc "qdisc replace dev eth1 root cake_mq bandwidth 900Mbit" "replace refait quand les entrees changent"
+teardown
+
+setup
+run start
+: > "$T/tc.log"
+rm -f "$T/state"
+run start
+expect_rc 0 "start quand le qdisc a disparu (netdev recree)"
+expect_tc "qdisc replace dev eth1 root cake_mq" "replace refait quand le qdisc est absent"
+teardown
+
+setup
+run start
+: > "$T/tc.log"
+echo 3 > "$T/sys/eth1/ifindex"
+run start
+expect_rc 0 "start apres changement d ifindex"
+expect_tc "qdisc replace dev eth1 root cake_mq" "replace refait quand ifindex change"
+teardown
+
+setup
+run start
+run stop
+: > "$T/tc.log"
+run start
+expect_rc 0 "start apres stop"
+expect_tc "qdisc replace dev eth1 root cake_mq" "replace refait apres stop"
+teardown
+
+setup
+run start
+: > "$T/tc.log"
+: > "$T/uci.conf"
+set_cfg enabled 0
+run start
+expect_rc 0 "enabled=0 ne remplace pas"
+grep -q 'qdisc replace' "$T/tc.log" && ko "enabled=0 : pas de replace" || ok "enabled=0 : pas de replace"
+teardown
+
+echo "[stop : ne defait que ce que start a pose]"
+setup
+run start
+printf '1' > "$T/wnd"
+: > "$T/tc.log"
+run stop
+expect_rc 0 "stop remet wnd_clamp a 0"
+[ "$(cat "$T/wnd")" = 0 ] && ok "wnd_clamp=0 apres stop cake_mq" || ko "wnd_clamp non remis"
+grep -q 'clsact' "$T/tc.log" && ko "stop ne touche pas clsact" || ok "stop ne supprime pas clsact"
+teardown
+
+setup
+echo "qdisc fq_codel 8001: root" > "$T/state.eth1"
+printf '1' > "$T/wnd"
+run stop
+expect_rc 0 "stop avec un root d un autre kind"
+grep -q 'qdisc del' "$T/tc.log" && ko "stop kind etranger : pas de del" || ok "stop kind etranger : pas de del"
+[ "$(cat "$T/wnd")" = 1 ] && ok "stop ne touche pas wnd_clamp hors cake_mq" || ko "wnd_clamp modifie par stop"
+teardown
+
+setup
+run start
+: > "$T/tc.log"
+rm -rf "$T/sys/eth1"
+run stop
+expect_rc 0 "stop avec interface absente : rc 0"
+expect_out "interface eth1 absente" "message interface absente"
+grep -q 'qdisc del' "$T/tc.log" && ko "interface absente : pas de del" || ok "interface absente : pas de del"
 teardown
 
 echo "[ecn : keep par defaut]"
@@ -382,7 +526,7 @@ expect_tc "qdisc replace dev eth1 root cake_mq" "le qdisc racine est bien pose"
 unset TC_FILTER_FAIL
 teardown
 
-echo "[ecn : stop retire les filtres]"
+echo "[ecn : stop retire les filtres poses]"
 setup
 set_cfg ecn_egress clear
 run start
@@ -390,7 +534,18 @@ run start
 run stop
 expect_rc 0 "stop reussit"
 expect_tc "filter del dev eth1 egress prio 1" "filtres egress retires"
-expect_tc "filter del dev eth1 ingress prio 1" "filtres ingress retires"
+grep -q 'filter del dev eth1 ingress' "$T/tc.log" && ko "stop ne touche pas ingress quand keep" || ok "filtres ingress (keep) non touches par stop"
+teardown
+
+setup
+set_cfg ecn_egress clear
+set_cfg ecn_ingress clear
+run start
+: > "$T/tc.log"
+run stop
+expect_rc 0 "stop avec les deux sens clear reussit"
+expect_tc "filter del dev eth1 egress prio 1" "egress retire"
+expect_tc "filter del dev eth1 ingress prio 1" "ingress retire quand configure clear"
 teardown
 
 echo "[ecn : retour a keep efface les filtres]"
@@ -546,7 +701,21 @@ setup
 run chain
 expect_rc 0 "chain reussit"
 expect_out "chaine complete" "chaine nominale complete"
+expect_out "ifb4eth1 xps" "le controle xps est affiche"
 case "$OUT" in *"KO"*) ko "un etage signale KO sur la chaine nominale" ;; *) ok "aucun KO sur la chaine nominale" ;; esac
+teardown
+
+setup
+printf '1\n' > "$T/sys/ifb4eth1/queues/tx-1/xps_cpus"
+run chain
+expect_out "KO" "xps divergent signale"
+expect_out "attendu 1/2/4/8 : tx-1=1" "le detail xps donne tx-1"
+teardown
+
+setup
+rm -rf "$T/sys/ifb4eth1/queues/tx-3"
+run chain
+expect_out "tx-3 absent" "file xps absente signalee"
 teardown
 
 setup
@@ -867,6 +1036,7 @@ expect_out "tc qdisc replace dev eth1 root cake_mq" "la commande de pose est aff
 teardown
 
 setup
+rm -rf "$T/sys/ifb4eth1/queues"
 mkdir -p "$T/sys/ifb4eth1/queues/tx-0"
 echo 'qos-mt6000.global.device=ifb4eth1' > "$T/uci.conf"
 run check

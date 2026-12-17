@@ -50,6 +50,16 @@ PROC_MODULES=${QOS_PROC_MODULES:-/proc/modules}
 SYSNET=${QOS_SYSNET:-/sys/class/net}
 LOCKDIR=${QOS_LOCKDIR:-/tmp/qos-mt6000.lock}
 LOCK_TRIES=${QOS_LOCK_TRIES:-15}
+# flock (busybox ou util-linux) : le noyau libere le verrou a la mort du
+# processus (SIGKILL compris), la ou un repertoire mkdir restait orphelin
+# jusqu'au reboot. Repli mkdir si flock est absent.
+FLOCK=${QOS_FLOCK:-flock}
+# Empreinte du dernier qdisc pose par start : [1] entrees (device, kind,
+# ARGS, ifindex), [2] ligne `tc qdisc show root` relevee apres le replace.
+# Si les deux correspondent encore, start saute le replace (il remettrait
+# compteurs et flots a zero) et reapplique seulement les reglages. Fichier
+# dans /tmp : perdu au reboot, donc le premier start apres boot remplace.
+STATE=${QOS_STATE:-/tmp/qos-mt6000.qdisc}
 KNOBS="sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct flow_weight"
 
 log() {
@@ -417,6 +427,25 @@ build_args() {
 
 lock() {
 	local i=0
+	if command -v "$FLOCK" > /dev/null 2>&1; then
+		if [ -d "$LOCKDIR" ]; then
+			log "verrou $LOCKDIR occupe (repertoire mkdir residuel ?), abandon"
+			return 1
+		fi
+		if ! exec 9> "$LOCKDIR"; then
+			log "verrou $LOCKDIR impossible a ouvrir, abandon"
+			return 1
+		fi
+		while ! "$FLOCK" -n 9; do
+			i=$((i + 1))
+			if [ "$i" -ge "$LOCK_TRIES" ]; then
+				log "verrou $LOCKDIR occupe, abandon"
+				return 1
+			fi
+			sleep 1
+		done
+		return 0
+	fi
 	while ! mkdir "$LOCKDIR" 2> /dev/null; do
 		i=$((i + 1))
 		if [ "$i" -ge "$LOCK_TRIES" ]; then
@@ -610,7 +639,7 @@ apply_ecn_filters() {
 }
 
 do_start() {
-	local out cur
+	local out cur ifidx stamp
 	load_config
 	is_bool "$ENABLED" || { log "enabled invalide : '$ENABLED' (0 ou 1)"; return 1; }
 	if [ "$ENABLED" = 0 ]; then
@@ -626,25 +655,57 @@ do_start() {
 		return 1
 	fi
 	check_tx_queues || return 1
-	# shellcheck disable=SC2086
-	if ! out=$("$TC" qdisc replace dev "$DEV" root "$(tc_kind "$QDISC")" $ARGS 2>&1); then
-		log "echec de tc qdisc replace : $out"
-		return 1
-	fi
 	cur=$(current_qdisc)
-	case "$cur" in
-	"qdisc $(tc_kind "$QDISC") "*) ;;
-	*)
-		log "verification echouee, qdisc racine de $DEV : '$cur'"
+	ifidx=$(cat "$SYSNET/$DEV/ifindex" 2> /dev/null)
+	stamp="$DEV $(tc_kind "$QDISC") $ARGS if=$ifidx"
+	# Meme qdisc demande et toujours en place (meme entree, meme ligne
+	# tc show) : ne pas appeler replace, qui remettrait a zero compteurs
+	# et flots. Les reglages (wnd, DIM, knobs, ECN, DSCP) restent
+	# reappliques plus bas dans tous les cas.
+	if [ -f "$STATE" ] && [ -n "$cur" ] &&
+		[ "$(sed -n 1p "$STATE" 2> /dev/null)" = "$stamp" ] &&
+		[ "$cur" = "$(sed -n 2p "$STATE" 2> /dev/null)" ]; then
+		log "qdisc inchange sur $DEV ($(tc_kind "$QDISC")), replace non refait"
+	else
+		# shellcheck disable=SC2086
+		if ! out=$("$TC" qdisc replace dev "$DEV" root "$(tc_kind "$QDISC")" $ARGS 2>&1); then
+			log "echec de tc qdisc replace : $out"
+			rm -f "$STATE" 2> /dev/null
+			return 1
+		fi
+		cur=$(current_qdisc)
+		case "$cur" in
+		"qdisc $(tc_kind "$QDISC") "*) ;;
+		*)
+			log "verification echouee, qdisc racine de $DEV : '$cur'"
+			"$TC" qdisc del dev "$DEV" root 2> /dev/null &&
+				log "qdisc retire : un start rate ne laisse rien en place"
+			rm -f "$STATE" 2> /dev/null
+			return 1
+			;;
+		esac
+		printf '%s\n%s\n' "$stamp" "$cur" > "$STATE" 2> /dev/null
+	fi
+	apply_wnd || {
+		log "qdisc pose mais reglages incomplets (wnd_clamp) : stop pour defaire"
 		return 1
-		;;
-	esac
-	apply_wnd || return 1
-	apply_qdma_dim || { log "qdma_tx_dim demande mais $MTK_DIM_PARAM absent : noyau sans 999-2731"; return 1; }
-	apply_rx_dim || { log "rx_dim_per_ring demande mais $RX_DIM_PARAM absent : noyau sans 999-9940"; return 1; }
+	}
+	apply_qdma_dim || {
+		log "qdma_tx_dim demande mais $MTK_DIM_PARAM absent : noyau sans 999-2731"
+		log "qdisc pose mais reglages incomplets (qdma_tx_dim) : stop pour defaire"
+		return 1
+	}
+	apply_rx_dim || {
+		log "rx_dim_per_ring demande mais $RX_DIM_PARAM absent : noyau sans 999-9940"
+		log "qdisc pose mais reglages incomplets (rx_dim_per_ring) : stop pour defaire"
+		return 1
+	}
 	apply_knobs
 	apply_ecn_filters
-	apply_dscp_params || return 1
+	apply_dscp_params || {
+		log "qdisc pose mais reglages incomplets (dscp) : stop pour defaire"
+		return 1
+	}
 	log "actif sur $DEV : $(tc_kind "$QDISC") $ARGS"
 	return 0
 }
@@ -653,6 +714,11 @@ do_stop() {
 	local cur
 	load_config
 	is_ifname "$DEV" || { log "device invalide : '$DEV'"; return 1; }
+	if [ ! -d "$SYSNET/$DEV" ]; then
+		log "interface $DEV absente, rien a supprimer"
+		rm -f "$STATE" 2> /dev/null
+		return 0
+	fi
 	cur=$(current_qdisc)
 	case "$cur" in
 	"qdisc $(tc_kind "$QDISC") "*)
@@ -662,12 +728,22 @@ do_stop() {
 		log "pas de qdisc $(tc_kind "$QDISC") racine sur $DEV, rien a supprimer"
 		;;
 	esac
-	# the clamp is a module parameter: stopping must not leave it armed
-	if [ -e "$WND_PARAM" ]; then
-		printf '0' > "$WND_PARAM" 2> /dev/null && log "wnd_clamp=0"
-	fi
-	ecn_del_filters egress
-	ecn_del_filters ingress
+	rm -f "$STATE" 2> /dev/null
+	# The clamp is a module parameter: only disarm what this service may have
+	# armed (cake-wnd, or a cake_mq root still present). Un stop avec un autre
+	# qdisc laisse le parametre tel quel.
+	case "$cur" in
+	"qdisc cake_mq "*|"qdisc cake "*)
+		if [ -e "$WND_PARAM" ] &&
+			{ [ "$QDISC" = cake-wnd ] || [ "$(tc_kind "$QDISC")" = cake_mq ]; }; then
+			printf '0' > "$WND_PARAM" 2> /dev/null && log "wnd_clamp=0"
+		fi
+		;;
+	esac
+	# Un sens n'a pose de filtres ECN que s'il etait configure a clear : ne
+	# retirer que ceux-la (prio 1/2 de $DEV appartiennent au service).
+	[ "$ECN_EG" = clear ] && ecn_del_filters egress
+	[ "$ECN_IG" = clear ] && ecn_del_filters ingress
 	return 0
 }
 
@@ -724,7 +800,7 @@ chain_line() {
 }
 
 chain_check() {
-	local st q f
+	local st q f x
 	CHAIN_KO=0
 	printf '== chaine (lecture seule) ==\n'
 	if [ -e "$SYSNET/$IFB" ]; then
@@ -751,6 +827,25 @@ chain_check() {
 		*clsact*) chain_line ok "$IFB clsact" "present" ;;
 		*) chain_line ko "$IFB clsact" "absent" ;;
 		esac
+		# XPS de l'ifb (rc.local l.56-74, mecanisme SQM 109/110 adapte a la
+		# vue chain) : une file TX par CPU, 1/2/4/8 sur tx-0..3, pour que
+		# chaque CPU de RPS ait sa sous-file cake_mq. Lecture seule.
+		f=""
+		for q in 0 1 2 3; do
+			if [ -d "$SYSNET/$IFB/queues/tx-$q" ]; then
+				x=$(sed 's/^0*//' "$SYSNET/$IFB/queues/tx-$q/xps_cpus" 2> /dev/null |
+					head -n 1)
+				[ "$x" = "$((1 << q))" ] ||
+					f="${f:+$f, }tx-$q=${x:-?}"
+			else
+				f="${f:+$f, }tx-$q absent"
+			fi
+		done
+		if [ -z "$f" ]; then
+			chain_line ok "$IFB xps" "tx-0..3 -> 1/2/4/8 (une file par CPU)"
+		else
+			chain_line ko "$IFB xps" "attendu 1/2/4/8 : $f"
+		fi
 	else
 		chain_line ko "$IFB" "absent (rc.local l.57-60)"
 	fi

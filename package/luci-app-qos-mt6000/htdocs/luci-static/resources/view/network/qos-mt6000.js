@@ -161,7 +161,7 @@ return view.extend({
 
 		m = new form.Map('qos-mt6000', _('GL-MT6000 QoS'),
 			_('Root cake_mq qdisc of the WAN port. Saving applies the configuration: the script validates ' +
-			  'every value, replaces the root qdisc (tc qdisc replace) and writes the cake_mq tuning. ' +
+			  'every value, replaces the root qdisc when it changed (tc qdisc replace) and writes the cake_mq tuning. ' +
 			  'It is also applied again each time the trigger interface comes up.'));
 
 		s = m.section(form.NamedSection, 'global', 'global');

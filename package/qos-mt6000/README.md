@@ -14,7 +14,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
 | `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active le service qosmark a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 330 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 372 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
@@ -24,6 +24,14 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   arrete l'operation sans toucher au qdisc (aucune injection possible : chaque valeur est
   comparee a une liste ou a un motif strict).
 * Le qdisc est remplace par `tc qdisc replace` (jamais `change`), puis verifie par `tc qdisc show`.
+  Si `start` retrouve le meme qdisc deja pose a l'identique (memes entrees device/kind/arguments
+  et meme ifindex, et ligne de `tc qdisc show root` identique a celle relevee au dernier
+  `replace`, empreinte dans `/tmp/qos-mt6000.qdisc`), il **saute le `replace`** : un Save &
+  Apply qui ne touche que des knobs, l'ECN ou le DSCP, ou un declencheur d'interface sans
+  changement, ne remet plus a zero les compteurs et les flots de `cake_mq`. Les reglages
+  (wnd, DIM, knobs, ECN, DSCP) sont reappliques dans tous les cas. Un echec de verification
+  apres `replace` retire le qdisc (`tc qdisc del`) ; un echec d'un reglage posterieur laisse
+  le qdisc pose et le journal dit « reglages incomplets : stop pour defaire ».
 * `qdisc` prend trois valeurs :
   - `cake_mq` (defaut) : une instance cake par file, partage du shaper entre elles ;
   - `cake` : une instance unique ;
@@ -68,7 +76,8 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   Le DSCP et le Traffic Class sont preserves ; seuls les 2 bits ECN sont effaces. Les filtres
   passent AVANT le qdisc : cake ne voit plus l'ECN et ne marque plus CE sur ce sens.
   Un filtre impossible a poser est journalise et n'empeche pas le qdisc (fail-open) ; `stop`
-  et le retour a `keep` les retirent. Cout : `pedit` force le chemin lent (skb modifiable).
+  ne retire le sens que s'il est configure `clear` (un sens `keep` n'a rien pose), et le
+  retour a `keep` les retire. Cout : `pedit` force le chemin lent (skb modifiable).
 * `qdma_tx_dim` et `rx_dim_per_ring` (0/1, parametres de module de `mtk_eth`, globaux) :
   `start` les ecrit apres le qdisc (`/sys/module/mtk_eth/parameters/`). Sans le patch noyau
   correspondant (`999-2731`, `999-9940`) le parametre est absent : 0 est alors un no-op
@@ -81,7 +90,10 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   (`dscp_*`) sont valides et appliques comme avec `enabled '1'`. `stop` supprime le qdisc
   racine (retour au qdisc par defaut) ; il ne remet pas les parametres DSCP a 0 (ce sont
   des options UCI, pas un etat du qdisc).
-* Un verrou (`/tmp/qos-mt6000.lock`) evite deux applications simultanees.
+* Un verrou (`/tmp/qos-mt6000.lock`) evite deux applications simultanees : `flock` sur un
+  fichier (le noyau le libere a la mort du processus, SIGKILL compris), avec repli `mkdir`
+  si `flock` est absent. `stop` sur une interface disparue ne fait rien et le dit ; il ne
+  remet `wnd_clamp=0` que si `cake-wnd` est configured ou qu'un root `cake_mq` etait pose.
 * `stats` : etat reel en JSON pour la page LuCI (`config`, `live`, `problems`). LECTURE SEULE
   et sans verrou : il lit le qdisc racine et ses compteurs (`tc -s qdisc show`), les knobs
   debugfs de cake_mq, `/sys/kernel/debug/cake_mq/stats`, `wnd_clamp`, `qdma_tx_dim`, `rx_dim_per_ring`, l'ifb
@@ -124,8 +136,9 @@ du noyau (ex. `dscp_restore_nf` avant un noyau avec 999-736) est ignore et signa
 d'ecriture (present mais non inscriptible) fait echouer `start`. Le fichier livre contient
 ces trois options (`1`/`1`/`0`) ; un `/etc/config/qos-mt6000` existant (conffile) n'est pas
 regenere au flash et doit etre complete (voir Migration). Le declencheur procd du service
-reapplique tout le formulaire : changer un parametre DSCP remplace aussi le qdisc racine
-(annonce en tete de page), sans coupure. Cote noyau, `nf_conntrack` est charge par fw4
+reapplique tout le formulaire : changer un parametre DSCP reapplique les parametres noyau ;
+le qdisc racine n'est remplace que si ses entrees ont change (sinon l'empreinte le fait
+sauter, sans coupure ni remise a zero des compteurs). Cote noyau, `nf_conntrack` est charge par fw4
 avant `S26qos-mt6000` ; `sch_cake` est charge par `tc qdisc replace` quand `enabled=1` (si
 `enabled=0`, `dscp_restore` est ignore tant que le module n'est pas charge). Un
 formulaire « Flowtable gate (fw4) » edite les options du gate dans `/etc/config/firewall`
