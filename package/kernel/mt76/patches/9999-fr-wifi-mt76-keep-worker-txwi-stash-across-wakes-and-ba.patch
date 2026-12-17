@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 21:14:51 +0000
+Subject: [PATCH] wifi: mt76: keep worker txwi stash across wakes and batch rx
+ tid lock
+
+Keep the tx_worker's 16-slot txwi stash populated across wakes instead
+of returning unused entries to dev->txwi_cache under dev->lock on every
+mt76_tx_worker_run() pass, draining it on mt76_free_pending_txwi() and
+mt76_free_device() after the worker is disabled or stopped.
+
+In mt76_rx_poll_complete(), run mt76_check_sta() over the poll queue
+first and then hold tid->lock across consecutive frames belonging to the
+same RX BA TID via mt76_rx_aggr_reorder_list(), avoiding per-frame
+spin_lock_bh/unlock_bh churn on A-MPDU bursts while keeping lockdep and
+sparse lock-context pairing clean.
+---
+diff -ruN -x '*.orig' -x '*.rej' a/agg-rx.c b/agg-rx.c
+--- a/agg-rx.c
++++ b/agg-rx.c
+@@ -178,45 +178,61 @@
+ 	spin_unlock_bh(&tid->lock);
+ }
+ 
+-void mt76_rx_aggr_reorder(struct sk_buff *skb, struct sk_buff_head *frames)
++static struct mt76_rx_tid *
++mt76_rx_aggr_peek_tid(struct sk_buff *skb)
+ {
+ 	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
+ 	struct mt76_wcid *wcid = status->wcid;
+-	struct ieee80211_sta *sta;
+-	struct mt76_rx_tid *tid;
+-	bool sn_less;
+-	u16 seqno, head, size, idx;
+ 	u8 tidno = status->qos_ctl & IEEE80211_QOS_CTL_TID_MASK;
+-	u8 ackp;
++
++	if (!wcid_to_sta(wcid) || !status->aggr)
++		return NULL;
++
++	if ((status->qos_ctl & IEEE80211_QOS_CTL_ACK_POLICY_MASK) ==
++	    IEEE80211_QOS_CTL_ACK_POLICY_NOACK)
++		return NULL;
++
++	if (wcid->def_wcid)
++		wcid = wcid->def_wcid;
++
++	return rcu_dereference(wcid->aggr[tidno]);
++}
++
++static struct mt76_rx_tid *
++mt76_rx_aggr_frame_tid(struct sk_buff *skb, struct sk_buff_head *frames)
++{
++	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
++	struct mt76_wcid *wcid = status->wcid;
++	struct mt76_rx_tid *tid;
+ 
+ 	__skb_queue_tail(frames, skb);
+ 
+-	sta = wcid_to_sta(wcid);
+-	if (!sta)
+-		return;
++	if (!wcid_to_sta(wcid))
++		return NULL;
+ 
+ 	if (!status->aggr) {
+ 		if (!(status->flag & RX_FLAG_8023))
+ 			mt76_rx_aggr_check_ctl(skb, frames);
+-		return;
++		return NULL;
+ 	}
+ 
+-	/* not part of a BA session */
+-	ackp = status->qos_ctl & IEEE80211_QOS_CTL_ACK_POLICY_MASK;
+-	if (ackp == IEEE80211_QOS_CTL_ACK_POLICY_NOACK)
+-		return;
++	tid = mt76_rx_aggr_peek_tid(skb);
++	if (tid)
++		status->flag |= RX_FLAG_DUP_VALIDATED;
+ 
+-	if (wcid->def_wcid)
+-		wcid = wcid->def_wcid;
+-	tid = rcu_dereference(wcid->aggr[tidno]);
+-	if (!tid)
+-		return;
++	return tid;
++}
+ 
+-	status->flag |= RX_FLAG_DUP_VALIDATED;
+-	spin_lock_bh(&tid->lock);
++static void
++__mt76_rx_aggr_reorder_tid(struct mt76_rx_tid *tid, struct sk_buff *skb,
++			   struct sk_buff_head *frames)
++{
++	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
++	bool sn_less;
++	u16 seqno, head, size, idx;
+ 
+ 	if (tid->stopped)
+-		goto out;
++		return;
+ 
+ 	head = tid->head;
+ 	seqno = status->seqno;
+@@ -225,7 +241,7 @@
+ 
+ 	if (!tid->started) {
+ 		if (sn_less)
+-			goto out;
++			return;
+ 
+ 		tid->started = true;
+ 	}
+@@ -233,7 +249,7 @@
+ 	if (sn_less) {
+ 		__skb_unlink(skb, frames);
+ 		dev_kfree_skb(skb);
+-		goto out;
++		return;
+ 	}
+ 
+ 	if (seqno == head) {
+@@ -241,7 +257,7 @@
+ 		tid->head = ieee80211_sn_inc(head);
+ 		if (tid->nframes)
+ 			mt76_rx_aggr_release_head(tid, frames);
+-		goto out;
++		return;
+ 	}
+ 
+ 	__skb_unlink(skb, frames);
+@@ -262,7 +278,7 @@
+ 	/* Discard if the current slot is already in use */
+ 	if (tid->reorder_buf[idx]) {
+ 		dev_kfree_skb(skb);
+-		goto out;
++		return;
+ 	}
+ 
+ 	status->reorder_time = jiffies;
+@@ -272,11 +288,46 @@
+ 
+ 	ieee80211_queue_delayed_work(tid->dev->hw, &tid->reorder_work,
+ 				     mt76_aggr_tid_to_timeo(tid->num));
++}
++
++void mt76_rx_aggr_reorder(struct sk_buff *skb, struct sk_buff_head *frames)
++{
++	struct mt76_rx_tid *tid = mt76_rx_aggr_frame_tid(skb, frames);
++
++	if (!tid)
++		return;
+ 
+-out:
++	spin_lock_bh(&tid->lock);
++	__mt76_rx_aggr_reorder_tid(tid, skb, frames);
+ 	spin_unlock_bh(&tid->lock);
+ }
+ 
++void mt76_rx_aggr_reorder_list(struct sk_buff_head *rx_skb,
++			       struct sk_buff_head *frames)
++{
++	struct sk_buff *skb;
++
++	while ((skb = __skb_dequeue(rx_skb)) != NULL) {
++		struct mt76_rx_tid *tid = mt76_rx_aggr_frame_tid(skb, frames);
++
++		if (!tid)
++			continue;
++
++		spin_lock_bh(&tid->lock);
++		__mt76_rx_aggr_reorder_tid(tid, skb, frames);
++		while ((skb = skb_peek(rx_skb)) != NULL) {
++			if (mt76_rx_aggr_peek_tid(skb) != tid)
++				break;
++			__skb_unlink(skb, rx_skb);
++			__skb_queue_tail(frames, skb);
++			((struct mt76_rx_status *)skb->cb)->flag |=
++				RX_FLAG_DUP_VALIDATED;
++			__mt76_rx_aggr_reorder_tid(tid, skb, frames);
++		}
++		spin_unlock_bh(&tid->lock);
++	}
++}
++
+ int mt76_rx_aggr_start(struct mt76_dev *dev, struct mt76_wcid *wcid, u8 tidno,
+ 		       u16 ssn, u16 size)
+ {
+diff -ruN -x '*.orig' -x '*.rej' a/dma.c b/dma.c
+--- a/dma.c
++++ b/dma.c
+@@ -149,11 +149,27 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_put_rxwi);
+ 
++void mt76_tx_worker_drain_txwi(struct mt76_dev *dev)
++{
++	struct mt76_token_table *table = dev->tx_tokens;
++
++	if (!table || !table->nstash)
++		return;
++
++	spin_lock_bh(&dev->lock);
++	while (table->nstash)
++		list_add(&table->stash[--table->nstash]->list, &dev->txwi_cache);
++	spin_unlock_bh(&dev->lock);
++}
++EXPORT_SYMBOL_GPL(mt76_tx_worker_drain_txwi);
++
+ static void
+ mt76_free_pending_txwi(struct mt76_dev *dev)
+ {
+ 	struct mt76_txwi_cache *t;
+ 
++	mt76_tx_worker_drain_txwi(dev);
++
+ 	local_bh_disable();
+ 	while ((t = __mt76_get_txwi(dev)) != NULL) {
+ 		dma_unmap_single(dev->dma_dev, t->dma_addr, dev->drv->txwi_size,
+diff -ruN -x '*.orig' -x '*.rej' a/mac80211.c b/mac80211.c
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -867,6 +867,7 @@
+ 	mt76_tx_pace_stop(dev);
+ 	mt76_tx_silent_stop(dev);
+ 	mt76_worker_teardown(&dev->tx_worker);
++	mt76_tx_worker_drain_txwi(dev);
+ 	if (dev->wq) {
+ 		destroy_workqueue(dev->wq);
+ 		dev->wq = NULL;
+@@ -1973,19 +1974,26 @@
+ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
+ 			   struct napi_struct *napi)
+ {
++	struct sk_buff_head *rx_skb = &dev->rx_skb[q];
+ 	struct sk_buff_head frames;
+ 	struct sk_buff *skb;
+ 
++	if (skb_queue_empty(rx_skb))
++		return;
++
+ 	__skb_queue_head_init(&frames);
+ 
+-	while ((skb = __skb_dequeue(&dev->rx_skb[q])) != NULL) {
+-		mt76_check_sta(dev, skb);
+-		if ((mtk_wed_device_active(&dev->mmio.wed) &&
+-		     mtk_wed_get_rx_capa(&dev->mmio.wed)) ||
+-		    mt76_npu_device_active(dev))
++	if ((mtk_wed_device_active(&dev->mmio.wed) &&
++	     mtk_wed_get_rx_capa(&dev->mmio.wed)) ||
++	    mt76_npu_device_active(dev)) {
++		while ((skb = __skb_dequeue(rx_skb)) != NULL) {
++			mt76_check_sta(dev, skb);
+ 			__skb_queue_tail(&frames, skb);
+-		else
+-			mt76_rx_aggr_reorder(skb, &frames);
++		}
++	} else {
++		skb_queue_walk(rx_skb, skb)
++			mt76_check_sta(dev, skb);
++		mt76_rx_aggr_reorder_list(rx_skb, &frames);
+ 	}
+ 
+ 	mt76_rx_complete(dev, &frames, napi);
+diff -ruN -x '*.orig' -x '*.rej' a/mt76.h b/mt76.h
+--- a/mt76.h
++++ b/mt76.h
+@@ -1051,7 +1051,7 @@
+ 	DECLARE_BITMAP(live, MT76_INDEXED_TOKENS);
+ 	DECLARE_BITMAP(claimed, MT76_INDEXED_TOKENS);
+ 	DECLARE_BITMAP(full, BITS_TO_LONGS(MT76_INDEXED_TOKENS));
+-	/* Private to tx_worker and drained before it sleeps. */
++	/* Private to tx_worker; drained on worker teardown/cleanup. */
+ 	struct mt76_txwi_cache *stash[16];
+ 	u8 nstash;
+ 	u16 cursor;
+@@ -2042,6 +2042,7 @@
+ }
+ 
+ void mt76_put_txwi(struct mt76_dev *dev, struct mt76_txwi_cache *t);
++void mt76_tx_worker_drain_txwi(struct mt76_dev *dev);
+ void mt76_put_rxwi(struct mt76_dev *dev, struct mt76_txwi_cache *t);
+ struct mt76_txwi_cache *mt76_get_rxwi(struct mt76_dev *dev);
+ void mt76_free_pending_rxwi(struct mt76_dev *dev);
+@@ -2050,6 +2051,8 @@
+ void mt76_rx_poll_complete(struct mt76_dev *dev, enum mt76_rxq_id q,
+ 			   struct napi_struct *napi);
+ void mt76_rx_aggr_reorder(struct sk_buff *skb, struct sk_buff_head *frames);
++void mt76_rx_aggr_reorder_list(struct sk_buff_head *rx_skb,
++			       struct sk_buff_head *frames);
+ void mt76_check_ccmp_pn(struct sk_buff *skb);
+ bool mt76_rx_drop_report(struct mt76_phy *phy);
+ void mt76_testmode_tx_pending(struct mt76_phy *phy);
+diff -ruN -x '*.orig' -x '*.rej' a/tx.c b/tx.c
+--- a/tx.c
++++ b/tx.c
+@@ -1771,19 +1771,6 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_txq_schedule_all);
+ 
+-static void mt76_tx_worker_return_txwi(struct mt76_dev *dev)
+-{
+-	struct mt76_token_table *table = dev->tx_tokens;
+-
+-	if (!table || current != READ_ONCE(dev->tx_worker.task) || !table->nstash)
+-		return;
+-
+-	spin_lock_bh(&dev->lock);
+-	while (table->nstash)
+-		list_add(&table->stash[--table->nstash]->list, &dev->txwi_cache);
+-	spin_unlock_bh(&dev->lock);
+-}
+-
+ void mt76_tx_worker_run(struct mt76_dev *dev)
+ {
+ 	struct mt76_phy *phy;
+@@ -1808,7 +1795,6 @@
+ 		mt76_testmode_tx_pending(phy);
+ 	}
+ #endif
+-	mt76_tx_worker_return_txwi(dev);
+ }
+ EXPORT_SYMBOL_GPL(mt76_tx_worker_run);
+ 

@@ -1,0 +1,145 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] net: pass one software segmentation list to mac80211
+
+Allow an opt-in noqueue handler for the exact 802.3 AP operations. Keep
+taps, tracing, egress policy and individual fallback. Combine the start of
+a scheduler round with its first selection. Adapted from MilkFlint b9 to
+Linux 6.18 (netif_tx_owned, IS_ERR_OR_NULL, txq_trans_update(dev, txq)).
+
+---
+--- /dev/null
++++ b/include/net/tx_segments.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _NET_TX_SEGMENTS_H
++#define _NET_TX_SEGMENTS_H
++
++#include <linux/types.h>
++
++struct net_device_ops;
++struct net_device;
++struct sk_buff;
++
++/* A single consumer for a noqueue device family. Only siblings from one
++ * validate_xmit_skb() call, never unrelated SKBs or a partial list.
++ * plain is true only for a plain TCP or UDP GSO source without a frag list.
++ * True consumes the entire list. False leaves every SKB untouched.
++ */
++struct netdev_segment_ops {
++	const struct net_device_ops *ops;
++	bool (*xmit)(struct sk_buff *segs, struct net_device *dev, bool plain);
++};
++
++int netdev_register_segments(const struct netdev_segment_ops *ops);
++void netdev_unregister_segments(const struct netdev_segment_ops *ops);
++
++#endif
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -90,6 +90,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/if_ether.h>
+ #include <linux/netdevice.h>
++#include <net/tx_segments.h>
+ #include <linux/etherdevice.h>
+ #include <linux/ethtool.h>
+ #include <linux/ethtool_netlink.h>
+@@ -3926,6 +3927,61 @@
+ }
+ EXPORT_SYMBOL(netif_skb_features);
+ 
++/* Keep the net_device_ops ABI unchanged. Match the exact operations
++ * table, including on a module reload. The caller holds RCU throughout.
++ */
++static const struct netdev_segment_ops __rcu *segment_ops;
++static DEFINE_STATIC_KEY_FALSE(segment_enabled);
++
++int netdev_register_segments(const struct netdev_segment_ops *ops)
++{
++	int ret = 0;
++
++	if (!ops || !ops->ops || !ops->xmit)
++		return -EINVAL;
++	rtnl_lock();
++	if (rcu_access_pointer(segment_ops))
++		ret = -EBUSY;
++	else {
++		rcu_assign_pointer(segment_ops, ops);
++		static_branch_enable(&segment_enabled);
++	}
++	rtnl_unlock();
++	return ret;
++}
++EXPORT_SYMBOL_GPL(netdev_register_segments);
++
++void netdev_unregister_segments(const struct netdev_segment_ops *ops)
++{
++	rtnl_lock();
++	if (rcu_access_pointer(segment_ops) == ops) {
++		static_branch_disable(&segment_enabled);
++		RCU_INIT_POINTER(segment_ops, NULL);
++	}
++	rtnl_unlock();
++	synchronize_net();
++}
++EXPORT_SYMBOL_GPL(netdev_unregister_segments);
++
++static bool xmit_segments(struct sk_buff *skb, struct net_device *dev,
++			  struct netdev_queue *txq, bool plain)
++{
++	const struct netdev_segment_ops *ops = rcu_dereference_bh(segment_ops);
++
++	if (!ops || ops->ops != dev->netdev_ops || dev_nit_active(dev) ||
++	    trace_net_dev_start_xmit_enabled() || trace_net_dev_xmit_enabled())
++		return false;
++#ifdef CONFIG_ETHERNET_PACKET_MANGLE
++	if (dev->eth_mangle_tx)
++		return false;
++#endif
++	netdev_xmit_set_more(false);
++	if (!ops->xmit(skb, dev, plain))
++		return false;
++	txq_trans_update(dev, txq);
++	return true;
++}
++
+ static int xmit_one(struct sk_buff *skb, struct net_device *dev,
+ 		    struct netdev_queue *txq, bool more)
+ {
+@@ -4883,10 +4939,24 @@
+ 
+ 	if (likely(!netif_tx_owned(txq, cpu))) {
+ 		bool is_list = false;
++		bool sibling = false, plain = false;
+ 
+ 		if (dev_xmit_recursion())
+ 			goto recursion_alert;
+ 
++		/* validate_xmit_skb() can consume the parent. Capture
++		 * provenance before it does, including a real frag_list
++		 * even if the GSO type has no FRAGLIST flag.
++		 */
++		if (static_branch_unlikely(&segment_enabled) &&
++		    skb_is_gso(skb) && !skb->next) {
++			unsigned int type = skb_shinfo(skb)->gso_type;
++
++			sibling = true;
++			plain = !skb->encapsulation && !skb_has_frag_list(skb) &&
++				(type == SKB_GSO_TCPV4 || type == SKB_GSO_TCPV6 ||
++				 type == SKB_GSO_UDP_L4);
++		}
+ 		skb = validate_xmit_skb(skb, dev, &again);
+ 		if (IS_ERR_OR_NULL(skb)) {
+ 			if (PTR_ERR(skb) == -EINPROGRESS)
+@@ -4900,7 +4970,10 @@
+ 			is_list = !!skb->next;
+ 
+ 			dev_xmit_recursion_inc();
+-			skb = dev_hard_start_xmit(skb, dev, txq, &rc);
++			if (is_list && sibling && xmit_segments(skb, dev, txq, plain))
++				skb = NULL;
++			else
++				skb = dev_hard_start_xmit(skb, dev, txq, &rc);
+ 			dev_xmit_recursion_dec();
+ 
+ 			/* GSO segments a single SKB into a list of frames.

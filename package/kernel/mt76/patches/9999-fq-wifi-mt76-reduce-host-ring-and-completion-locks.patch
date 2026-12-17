@@ -1,0 +1,694 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 15:09:56 +0000
+Subject: [PATCH] wifi: mt76: reduce host ring and completion locks
+
+Use bounded explicit-ID claims, a rotating allocation cursor, worker TXWI reuse and short RX syncs on the optional indexed MT7986 host path. Keep status and power save fallbacks. Combine ordinary in-flight and AQL credits only when the exact total fits. Exercise holes, duplicate claims, saturation, queue limits and reset.
+---
+diff -ruN -x '*.orig' -x '*.rej' a/dma.c b/dma.c
+--- a/dma.c
++++ b/dma.c
+@@ -83,7 +83,29 @@
+ static struct mt76_txwi_cache *
+ mt76_get_txwi(struct mt76_dev *dev)
+ {
+-	struct mt76_txwi_cache *t = __mt76_get_txwi(dev);
++	struct mt76_token_table *table = dev->tx_tokens;
++	struct mt76_txwi_cache *t;
++
++	/* Only the worker consumes its private reserve. A softirq
++	 * interrupting that task must still use the shared cache.
++	 */
++	if (table && current == READ_ONCE(dev->tx_worker.task) &&
++	    !in_serving_softirq() && !in_hardirq()) {
++		if (!table->nstash) {
++			spin_lock(&dev->lock);
++			while (table->nstash < ARRAY_SIZE(table->stash) &&
++			       !list_empty(&dev->txwi_cache)) {
++				t = list_first_entry(&dev->txwi_cache,
++						     struct mt76_txwi_cache, list);
++				list_del(&t->list);
++				table->stash[table->nstash++] = t;
++			}
++			spin_unlock(&dev->lock);
++		}
++		t = table->nstash ? table->stash[--table->nstash] : NULL;
++	} else {
++		t = __mt76_get_txwi(dev);
++	}
+ 
+ 	if (t)
+ 		return t;
+@@ -577,6 +599,21 @@
+ 	return buf;
+ }
+ 
++/* The host descriptor starts at dma_addr[0] (offset already added).
++ * Never infer a range from a stale descriptor during teardown or from
++ * a continuation. Preserve page pool sync for device on every refill.
++ */
++static unsigned int
++mt76_dma_rx_sync_size(struct mt76_queue *q, const int *len, bool flush)
++{
++	unsigned int size = SKB_WITH_OVERHEAD(q->buf_size);
++
++	if (flush || !len || *len <= 0 || q->rx_head || q->buf_offset >= size ||
++	    *len > size - q->buf_offset)
++		return size;
++	return *len;
++}
++
+ static void *
+ mt76_dma_get_buf(struct mt76_dev *dev, struct mt76_queue *q, int idx,
+ 		 int *len, u32 *info, bool *more, bool *drop, bool flush)
+@@ -652,8 +689,11 @@
+ 			*drop |= !!(buf1 & MT_DMA_CTL_WO_DROP);
+ #endif
+ 	} else {
+-		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+-				SKB_WITH_OVERHEAD(q->buf_size),
++		unsigned int size = SKB_WITH_OVERHEAD(q->buf_size);
++
++		if (dev->tx_tokens && !*more)
++			size = mt76_dma_rx_sync_size(q, len, flush);
++		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0], size,
+ 				page_pool_get_dma_dir(q->page_pool));
+ 	}
+ 
+diff -ruN -x '*.orig' -x '*.rej' a/mt76_connac.h b/mt76_connac.h
+--- a/mt76_connac.h
++++ b/mt76_connac.h
+@@ -563,6 +563,9 @@
+ 				  struct ieee80211_supported_band *sband,
+ 				  __le32 *rxv, u8 *mode);
+ void mt76_connac2_tx_check_aggr(struct ieee80211_sta *sta, __le32 *txwi);
++void mt76_connac2_txwi_group(struct mt76_dev *dev, struct mt76_txwi_cache **group,
++			     unsigned int n, struct ieee80211_sta *sta,
++			     struct list_head *free_list);
+ void mt76_connac2_txwi_complete(struct mt76_dev *dev, struct mt76_txwi_cache *t,
+ 				struct ieee80211_sta *sta,
+ 				struct list_head *free_list);
+diff -ruN -x '*.orig' -x '*.rej' a/mt76_connac_mac.c b/mt76_connac_mac.c
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1300,6 +1300,11 @@
+ 
+ 	wcid = (struct mt76_wcid *)sta->drv_priv;
+ 	mtxq = (struct mt76_txq *)sta->txq[tid]->drv_priv;
++	/* No state change for an established BA session. Preserve the
++	 * atomic first request and the retry timer for a stalled setup.
++	 */
++	if (likely(test_bit(tid, &wcid->ampdu_state) && READ_ONCE(mtxq->aggr)))
++		return;
+ 	if (test_and_set_bit(tid, &wcid->ampdu_state)) {
+ 		/*
+ 		 * Asked for already. When a session is torn down before
+@@ -1363,6 +1368,45 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_connac2_txwi_complete);
+ 
++void mt76_connac2_txwi_group(struct mt76_dev *dev, struct mt76_txwi_cache **group,
++			     unsigned int n, struct ieee80211_sta *sta,
++			     struct list_head *free_list)
++{
++	struct mt76_wcid *wcid;
++	unsigned int i;
++
++	if (!sta || n < 2)
++		goto single;
++	wcid = (struct mt76_wcid *)sta->drv_priv;
++	for (i = 0; i < n; i++)
++		if (!group[i]->skb)
++			goto single;
++
++	rcu_read_lock();
++	for (i = 0; i < n; i++) {
++		struct mt76_txwi_cache *t = group[i];
++		__le32 *txwi = (__le32 *)mt76_get_txwi_ptr(dev, t);
++
++		mt76_connac_txp_skb_unmap(dev, t);
++		if (t->skb->protocol != cpu_to_be16(ETH_P_PAE))
++			mt76_connac2_tx_check_aggr(sta, txwi);
++	}
++	if (!mt76_tx_complete_group(dev, wcid, group, n, free_list)) {
++		/* Already unmapped. Preserve status IDs, PS and non-AQL. */
++		for (i = 0; i < n; i++) {
++			__mt76_tx_complete_skb(dev, wcid->idx, group[i]->skb, free_list);
++			group[i]->skb = NULL;
++		}
++	}
++	rcu_read_unlock();
++	return;
++
++single:
++	for (i = 0; i < n; i++)
++		mt76_connac2_txwi_complete(dev, group[i], sta, free_list);
++}
++EXPORT_SYMBOL_GPL(mt76_connac2_txwi_group);
++
+ void mt76_connac2_txwi_free(struct mt76_dev *dev, struct mt76_txwi_cache *t,
+ 			    struct ieee80211_sta *sta,
+ 			    struct list_head *free_list)
+@@ -1395,6 +1439,7 @@
+ 		bitmap_zero(table->live, MT76_INDEXED_TOKENS);
+ 		bitmap_zero(table->claimed, MT76_INDEXED_TOKENS);
+ 		bitmap_zero(table->full, ARRAY_SIZE(table->live));
++		table->cursor = 0;
+ 	}
+ 	idr_for_each_entry(&dev->token, txwi, id) {
+ 		mt76_connac2_txwi_free(dev, txwi, NULL, NULL);
+diff -ruN -x '*.orig' -x '*.rej' a/mt76.h b/mt76.h
+--- a/mt76.h
++++ b/mt76.h
+@@ -1045,10 +1045,16 @@
+  */
+ #define MT76_INDEXED_TOKENS	8192
+ #define MT76_TOKEN_RUN		16
++#define MT76_TOKEN_CHUNK	64
++#define MT76_TOKEN_BOUNDARY	BIT(15)
+ struct mt76_token_table {
+ 	DECLARE_BITMAP(live, MT76_INDEXED_TOKENS);
+ 	DECLARE_BITMAP(claimed, MT76_INDEXED_TOKENS);
+ 	DECLARE_BITMAP(full, BITS_TO_LONGS(MT76_INDEXED_TOKENS));
++	/* Private to tx_worker and drained before it sleeps. */
++	struct mt76_txwi_cache *stash[16];
++	u8 nstash;
++	u16 cursor;
+ 	struct mt76_txwi_cache *slot[MT76_INDEXED_TOKENS];
+ };
+ 
+@@ -1810,6 +1816,9 @@
+ 				       struct sk_buff_head *list);
+ void mt76_tx_status_skb_done(struct mt76_dev *dev, struct sk_buff *skb,
+ 			     struct sk_buff_head *list);
++bool mt76_tx_complete_group(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    struct mt76_txwi_cache **group, unsigned int n,
++			    struct list_head *free_list);
+ void __mt76_tx_complete_skb(struct mt76_dev *dev, u16 wcid, struct sk_buff *skb,
+ 			    struct list_head *free_list);
+ static inline void
+@@ -2307,6 +2316,8 @@
+ bool mt76_token_claim(struct mt76_dev *dev, unsigned int first,
+ 		      unsigned int count, struct mt76_txwi_cache **out,
+ 		      struct mt76_token_batch *batch);
++void mt76_token_claim_ids(struct mt76_dev *dev, const u16 *ids, unsigned int n,
++			  struct mt76_txwi_cache **out, struct mt76_token_batch *batch);
+ void mt76_token_finish(struct mt76_dev *dev, struct mt76_token_batch *batch);
+ void __mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked);
+ struct mt76_txwi_cache *mt76_rx_token_release(struct mt76_dev *dev, int token);
+diff -ruN -x '*.orig' -x '*.rej' a/mt7915/mac.c b/mt7915/mac.c
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -987,25 +987,39 @@
+ 		wcid->stats.tx_attempts[min_t(u32, fls(count - 1), 4)]++;
+ }
+ 
+-/* Decode only complete pairs of explicit IDs. Never infer an ID from
+- * the count or look through a header, WCID change, odd tail or padding.
+- * Leaving a partial pair to the original loop also preserves its warnings.
++/* Read only complete words, never infer a missing ID from its neighbour.
++ * Metadata marks a run boundary. The original loop still applies all WCID
++ * and MPDU updates in wire order. skip is one only for a chunk that
++ * starts at the high half of a word.
+  */
+ static unsigned int
+-mt7915_tx_free_run(const __le32 *cur, const void *end, unsigned int remaining)
++mt7915_tx_free_ids(const __le32 *cur, const void *end, unsigned int left,
++		    unsigned int skip, u16 *ids)
+ {
+-	unsigned int first = le32_to_cpu(*cur) & MT_TX_FREE_MSDU_ID_V3;
+-	unsigned int n = 0, limit = min_t(unsigned int, remaining, MT76_TOKEN_RUN);
++	unsigned int n = 0;
++	u16 boundary = 0;
+ 
+-	limit = min_t(unsigned int, limit, BITS_PER_LONG - first % BITS_PER_LONG);
+-	while (n + 2 <= limit && end - (const void *)cur >= sizeof(*cur)) {
+-		u32 info = le32_to_cpu(*cur++);
+-
+-		if ((info & (MT_TX_FREE_PAIR | MT_TX_FREE_MPDU_HEADER_V3)) ||
+-		    (info & MT_TX_FREE_MSDU_ID_V3) != first + n ||
+-		    (info >> 15) != first + n + 1)
+-			break;
+-		n += 2;
++	left = min_t(unsigned int, left, MT76_TOKEN_CHUNK);
++	while (n < left && end - (const void *)cur >= sizeof(*cur)) {
++		u32 w = le32_to_cpu(*cur++);
++		unsigned int i;
++
++		if (w & (MT_TX_FREE_PAIR | MT_TX_FREE_MPDU_HEADER_V3)) {
++			boundary = MT76_TOKEN_BOUNDARY;
++			skip = 0;
++			continue;
++		}
++		for (i = skip; i < 2 && n < left; i++) {
++			u16 id = (w >> (15 * i)) & MT_TX_FREE_MSDU_ID_V3;
++
++			if (id == MT_TX_FREE_MSDU_ID_V3) {
++				boundary = MT76_TOKEN_BOUNDARY;
++				continue;
++			}
++			ids[n++] = id | boundary;
++			boundary = 0;
++		}
++		skip = 0;
+ 	}
+ 	return n;
+ }
+@@ -1045,6 +1059,9 @@
+ 	void *end = data + len;
+ 	bool v3, wake = false;
+ 	u16 total, count = 0;
++	struct mt76_txwi_cache *claimed[MT76_TOKEN_CHUNK];
++	u16 ids[MT76_TOKEN_CHUNK];
++	unsigned int pos = 0, nr = 0, pending = 0;
+ 	u32 txd;
+ 	__le32 *cur_info;
+ 	/* an MPDU header's station, count and status, until the MSDU after it
+@@ -1120,27 +1137,6 @@
+ 		if (v3 && (info & MT_TX_FREE_MPDU_HEADER_V3))
+ 			continue;
+ 
+-		if (v3 && mdev->tx_tokens) {
+-			struct mt76_txwi_cache *run[MT76_TOKEN_RUN];
+-			unsigned int n = mt7915_tx_free_run(cur_info, end, total - count);
+-
+-			msdu = info & MT_TX_FREE_MSDU_ID_V3;
+-			if (n && mt76_token_claim(mdev, msdu, n, run, &batch)) {
+-				if (mpdu_wcid) {
+-					mt7915_mac_tx_free_mpdu(dev, mpdu_wcid,
+-								run[0]->skb, mpdu_count,
+-								mpdu_failed);
+-					mpdu_wcid = NULL;
+-				}
+-				for (i = 0; i < n; i++)
+-					mt76_connac2_txwi_complete(mdev, run[i], sta,
+-								   &free_list);
+-				count += n;
+-				cur_info += n / 2 - 1;
+-				continue;
+-			}
+-		}
+-
+ 		/* an odd count: the last word's other half is padding */
+ 		for (i = 0; i < 1 + v3 && count < total; i++) {
+ 			if (v3) {
+@@ -1150,8 +1146,20 @@
+ 			} else {
+ 				msdu = FIELD_GET(MT_TX_FREE_MSDU_ID, info);
+ 			}
++			if (v3 && mdev->tx_tokens) {
++				if (pos == nr) {
++					nr = mt7915_tx_free_ids(cur_info, end, total - count,
++								i, ids);
++					if (WARN_ON_ONCE(!nr))
++						goto finish;
++					mt76_token_claim_ids(mdev, ids, nr, claimed, &batch);
++					pos = 0;
++				}
++				txwi = claimed[pos++];
++			} else {
++				txwi = mt7915_tx_free_one(mdev, msdu, &batch, &wake);
++			}
+ 			count++;
+-			txwi = mt7915_tx_free_one(mdev, msdu, &batch, &wake);
+ 			if (mpdu_wcid) {
+ 				mt7915_mac_tx_free_mpdu(dev, mpdu_wcid,
+ 							txwi ? txwi->skb : NULL,
+@@ -1161,10 +1169,22 @@
+ 			if (!txwi)
+ 				continue;
+ 
+-			mt7915_tx_free_complete(mdev, txwi, sta, &free_list);
++			if (v3 && mdev->tx_tokens) {
++				/* Never span a change in WCID, MPDU or a missing ID. */
++				pending++;
++				if (pending < MT76_TOKEN_RUN && pos < nr && claimed[pos] &&
++				    !(ids[pos] & MT76_TOKEN_BOUNDARY))
++					continue;
++				mt76_connac2_txwi_group(mdev, claimed + pos - pending,
++							pending, sta, &free_list);
++				pending = 0;
++			} else {
++				mt7915_tx_free_complete(mdev, txwi, sta, &free_list);
++			}
+ 		}
+ 	}
+ 
++finish:
+ 	if (mpdu_wcid)
+ 		mt7915_mac_tx_free_mpdu(dev, mpdu_wcid, NULL, mpdu_count,
+ 					mpdu_failed);
+diff -ruN -x '*.orig' -x '*.rej' a/tx.c b/tx.c
+--- a/tx.c
++++ b/tx.c
+@@ -279,7 +279,7 @@
+ }
+ 
+ static void
+-mt76_tx_check_inflight(struct mt76_dev *dev, struct mt76_wcid *wcid)
++mt76_tx_check_inflight_n(struct mt76_dev *dev, struct mt76_wcid *wcid, int n)
+ {
+ 	int pending;
+ 	u16 limit;
+@@ -289,16 +289,22 @@
+ 
+ 	wcid = mt76_wcid_primary(wcid);
+ 
+-	pending = atomic_dec_return(&wcid->tx_inflight);
++	pending = atomic_sub_return(n, &wcid->tx_inflight);
+ 	if (pending < 0)
+ 		atomic_cmpxchg(&wcid->tx_inflight, pending, 0);
+ 
+ 	limit = READ_ONCE(wcid->tx_inflight_limit);
+-	if (limit && pending == limit - 1)
++	if (limit && pending < limit && pending + n >= limit)
+ 		mt76_sta_txq_schedule(dev, wcid);
+ }
+ 
+ static void
++mt76_tx_check_inflight(struct mt76_dev *dev, struct mt76_wcid *wcid)
++{
++	mt76_tx_check_inflight_n(dev, wcid, 1);
++}
++
++static void
+ mt76_tx_check_non_aql(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 		      struct sk_buff *skb)
+ {
+@@ -389,6 +395,72 @@
+ }
+ EXPORT_SYMBOL_GPL(__mt76_tx_complete_skb);
+ 
++/* All mappings are already released. Validate the whole set before any
++ * accounting change. Only the no-status path uses a NULL status.info:
++ * mac80211 consumes tx_time_est once and then reports each skb as usual.
++ * Fold exact 4us units only if the sum fits the original 10-bit field.
++ */
++bool mt76_tx_complete_group(struct mt76_dev *dev, struct mt76_wcid *wcid,
++			    struct mt76_txwi_cache **group, unsigned int n,
++			    struct list_head *free_list)
++{
++	struct ieee80211_tx_status status = { .free_list = free_list };
++	struct ieee80211_rate_status rs = {};
++	struct ieee80211_hw *hw;
++	unsigned int i, ac, time = 0;
++
++	if (n < 2 || n > MT76_TOKEN_RUN || !wcid || !wcid->sta ||
++	    test_bit(MT_WCID_FLAG_PS, &wcid->flags) ||
++	    test_bit(MT76_RESET, &dev->phy.state) ||
++	    __mt76_wcid_ptr(dev, wcid->idx) != wcid)
++		return false;
++
++	ac = skb_get_queue_mapping(group[0]->skb);
++	if (ac >= IEEE80211_NUM_ACS)
++		return false;
++	for (i = 0; i < n; i++) {
++		struct sk_buff *skb = group[i]->skb;
++		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
++
++		if (group[i]->qid == MT_TXQ_PSD ||
++		    mt76_tx_skb_cb(skb)->pktid >= MT_PACKET_ID_FIRST ||
++		    !(info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) ||
++		    info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS ||
++		    !info->tx_time_est || info->tx_time_mc ||
++		    skb_get_queue_mapping(skb) != ac ||
++		    FIELD_GET(MT_TX_HW_QUEUE_PHY, (u8)info->hw_queue) != wcid->phy_idx ||
++		    skb->protocol == cpu_to_be16(ETH_P_PAE) ||
++		    mt76_is_testmode_skb(dev, skb, &hw))
++			return false;
++		time += ieee80211_info_get_tx_time_est(info);
++	}
++	if (time > 4092)
++		return false;
++
++	status.sta = wcid_to_sta(wcid);
++	if (wcid->rate.flags || wcid->rate.legacy) {
++		rs.rate_idx = wcid->rate;
++		status.rates = &rs;
++		status.n_rates = 1;
++	}
++	mt76_tx_check_inflight_n(dev, wcid, n);
++	spin_lock_bh(&dev->rx_lock);
++	for (i = 0; i < n; i++) {
++		struct sk_buff *skb = group[i]->skb;
++
++		mt76_tx_status_clear(skb);
++		hw = mt76_tx_status_get_hw(dev, skb);
++		ieee80211_info_set_tx_time_est(IEEE80211_SKB_CB(skb), i ? 0 : time);
++		status.skb = skb;
++		ieee80211_tx_status_ext(hw, &status);
++		group[i]->skb = NULL;
++	}
++	spin_unlock_bh(&dev->rx_lock);
++	mt76_tx_ps_rearm(dev, wcid);
++	return true;
++}
++EXPORT_SYMBOL_GPL(mt76_tx_complete_group);
++
+ static int
+ __mt76_tx_queue_skb(struct mt76_phy *phy, int qid, struct sk_buff *skb,
+ 		    struct mt76_wcid *wcid, struct ieee80211_sta *sta,
+@@ -1313,6 +1385,11 @@
+ 	struct mt76_wcid *wcid;
+ 	struct mt76_queue *q;
+ 	int ret = 0;
++#ifdef IEEE80211_TXQ_START_AND_NEXT
++	bool first = true;
++#else
++	ieee80211_txq_schedule_start(hw, qid);
++#endif
+ 
+ 	while (1) {
+ 		u32 pace_pending = 0;
+@@ -1320,8 +1397,14 @@
+ 		int n_frames = 0;
+ 		struct mt76_phy *wcid_phy;
+ 
+-		/* keep iterating the hw that schedule_start() was called on */
+-		txq = ieee80211_next_txq(hw, qid);
++		/* Keep iterating the same radio even on a band switch. */
++#ifdef IEEE80211_TXQ_START_AND_NEXT
++		if (first) {
++			txq = ieee80211_txq_schedule_start_and_next(hw, qid);
++			first = false;
++		} else
++#endif
++			txq = ieee80211_next_txq(hw, qid);
+ 		if (!txq)
+ 			break;
+ 
+@@ -1456,7 +1539,6 @@
+ 	rcu_read_lock();
+ 
+ 	do {
+-		ieee80211_txq_schedule_start(phy->hw, qid);
+ 		len = mt76_txq_schedule_list(phy, qid);
+ 		ieee80211_txq_schedule_end(phy->hw, qid);
+ 	} while (len > 0);
+@@ -1689,6 +1771,19 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_txq_schedule_all);
+ 
++static void mt76_tx_worker_return_txwi(struct mt76_dev *dev)
++{
++	struct mt76_token_table *table = dev->tx_tokens;
++
++	if (!table || current != READ_ONCE(dev->tx_worker.task) || !table->nstash)
++		return;
++
++	spin_lock_bh(&dev->lock);
++	while (table->nstash)
++		list_add(&table->stash[--table->nstash]->list, &dev->txwi_cache);
++	spin_unlock_bh(&dev->lock);
++}
++
+ void mt76_tx_worker_run(struct mt76_dev *dev)
+ {
+ 	struct mt76_phy *phy;
+@@ -1713,6 +1808,7 @@
+ 		mt76_testmode_tx_pending(phy);
+ 	}
+ #endif
++	mt76_tx_worker_return_txwi(dev);
+ }
+ EXPORT_SYMBOL_GPL(mt76_tx_worker_run);
+ 
+@@ -1882,14 +1978,28 @@
+ static int mt76_token_insert(struct mt76_dev *dev, struct mt76_txwi_cache *txwi)
+ {
+ 	struct mt76_token_table *table = dev->tx_tokens;
+-	unsigned int word, id;
++	unsigned int id = table->cursor, word = BIT_WORD(id);
++	unsigned int words = ARRAY_SIZE(table->live);
+ 
+ 	lockdep_assert_held(&dev->token_lock);
+-	word = find_first_zero_bit(table->full, ARRAY_SIZE(table->live));
+-	if (word == ARRAY_SIZE(table->live))
+-		return -ENOSPC;
++	if (unlikely(test_bit(id, table->live))) {
++		unsigned long free = ~table->live[word] & BITMAP_FIRST_WORD_MASK(id);
++
++		if (!free) {
++			unsigned int next = find_next_zero_bit(table->full, words, word + 1);
+ 
+-	id = word * BITS_PER_LONG + ffz(table->live[word]);
++			/* Include the initial word on wrap for earlier holes. */
++			if (next == words) {
++				next = find_first_zero_bit(table->full, word + 1);
++				if (next > word)
++					return -ENOSPC;
++			}
++			word = next;
++			free = ~table->live[word];
++		}
++		id = word * BITS_PER_LONG + __ffs(free);
++	}
++	table->cursor = (id + 1) % MT76_INDEXED_TOKENS;
+ 	table->slot[id] = txwi;
+ 	__set_bit(id, table->live);
+ 	if (table->live[word] == ~0UL)
+@@ -1898,33 +2008,31 @@
+ 	return id;
+ }
+ 
+-/* A run must fit in one bitmap word. Verify every slot before claiming
+- * any of them. Keep the allocation bits set while we drop token_lock to
+- * unmap and complete the frames. A duplicate cannot claim a slot twice,
+- * even if another CPU submits new frames while we parse this event.
++/* Verify every slot before changing any ownership bit. bitmap_set and
++ * bitmap_clear also cover odd and word-straddling runs. Keep IDs live
++ * until completion processing has returned every mapping in the event.
+  */
+-bool mt76_token_claim(struct mt76_dev *dev, unsigned int first,
+-		      unsigned int count, struct mt76_txwi_cache **out,
+-		      struct mt76_token_batch *batch)
++static bool
++mt76_token_claim_locked(struct mt76_dev *dev, unsigned int first,
++			unsigned int count, struct mt76_txwi_cache **out,
++			struct mt76_token_batch *batch)
+ {
+ 	struct mt76_token_table *table = dev->tx_tokens;
+-	unsigned int word = BIT_WORD(first), bit = first % BITS_PER_LONG;
+-	unsigned long mask;
+-	int i;
++	unsigned int i;
+ 
+-	if (!table || !count || count > MT76_TOKEN_RUN ||
+-	    first >= MT76_INDEXED_TOKENS || bit + count > BITS_PER_LONG)
++	lockdep_assert_held(&dev->token_lock);
++	if (!count || count > MT76_TOKEN_RUN ||
++	    first > MT76_INDEXED_TOKENS - count)
+ 		return false;
+ 
+-	mask = GENMASK(bit + count - 1, bit);
+-	spin_lock_bh(&dev->token_lock);
+-	if ((table->live[word] & mask) != mask || (table->claimed[word] & mask))
+-		goto miss;
+-
+ 	for (i = 0; i < count; i++) {
+-		out[i] = table->slot[first + i];
++		unsigned int id = first + i;
++
++		if (!test_bit(id, table->live) || test_bit(id, table->claimed))
++			return false;
++		out[i] = table->slot[id];
+ 		if (count > 1 && out[i]->qid == MT_TXQ_PSD)
+-			goto miss;
++			return false;
+ 	}
+ 
+ 	if (out[0]->qid == MT_TXQ_PSD) {
+@@ -1934,22 +2042,66 @@
+ 			wake_up(&dev->tx_wait);
+ 	}
+ 
+-	table->claimed[word] |= mask;
++	bitmap_set(table->claimed, first, count);
+ 	out[0]->next_run = batch->head;
+ 	out[0]->run_len = count;
+ 	batch->head = first + 1;
+-	spin_unlock_bh(&dev->token_lock);
+-
+-	for (i = 0; i < count; i++)
+-		list_add(&out[i]->list, &batch->cache);
+ 	return true;
++}
++
++bool mt76_token_claim(struct mt76_dev *dev, unsigned int first,
++		      unsigned int count, struct mt76_txwi_cache **out,
++		      struct mt76_token_batch *batch)
++{
++	unsigned int i;
++	bool ok;
+ 
+-miss:
++	if (!dev->tx_tokens)
++		return false;
++	spin_lock_bh(&dev->token_lock);
++	ok = mt76_token_claim_locked(dev, first, count, out, batch);
+ 	spin_unlock_bh(&dev->token_lock);
+-	return false;
++	if (ok)
++		for (i = 0; i < count; i++)
++			list_add(&out[i]->list, &batch->cache);
++	return ok;
+ }
+ EXPORT_SYMBOL_GPL(mt76_token_claim);
+ 
++/* One acquisition for a bounded group of explicit IDs. Never hold this
++ * lock for parsing, DMA unmapping, TX status, or the descriptor cache.
++ * A run containing a hole, duplicate or management ID is tried singly.
++ */
++void mt76_token_claim_ids(struct mt76_dev *dev, const u16 *ids, unsigned int n,
++			  struct mt76_txwi_cache **out, struct mt76_token_batch *batch)
++{
++	unsigned int i = 0;
++
++	if (WARN_ON_ONCE(!dev->tx_tokens || n > MT76_TOKEN_CHUNK))
++		return;
++	spin_lock_bh(&dev->token_lock);
++	while (i < n) {
++		unsigned int first = ids[i] & ~MT76_TOKEN_BOUNDARY;
++		unsigned int len = 1;
++
++		while (len < MT76_TOKEN_RUN && i + len < n &&
++		       ids[i + len] == first + len)
++			len++;
++		if (len > 1 && mt76_token_claim_locked(dev, first, len, out + i, batch)) {
++			i += len;
++			continue;
++		}
++		if (!mt76_token_claim_locked(dev, first, 1, out + i, batch))
++			out[i] = NULL;
++		i++;
++	}
++	spin_unlock_bh(&dev->token_lock);
++	for (i = 0; i < n; i++)
++		if (out[i])
++			list_add(&out[i]->list, &batch->cache);
++}
++EXPORT_SYMBOL_GPL(mt76_token_claim_ids);
++
+ /* One pass over the runs, then one splice for all the returned TXWIs.
+  * The cache is published last. Never nest the token and cache locks.
+  */
+@@ -1963,13 +2115,14 @@
+ 	spin_lock_bh(&dev->token_lock);
+ 	while (batch->head) {
+ 		unsigned int first = batch->head - 1;
+-		unsigned int word = BIT_WORD(first), bit = first % BITS_PER_LONG;
+ 		struct mt76_txwi_cache *t = table->slot[first];
+-		unsigned long mask = GENMASK(bit + t->run_len - 1, bit);
++		unsigned int last = first + t->run_len - 1;
+ 
+-		table->claimed[word] &= ~mask;
+-		table->live[word] &= ~mask;
+-		__clear_bit(word, table->full);
++		bitmap_clear(table->claimed, first, t->run_len);
++		bitmap_clear(table->live, first, t->run_len);
++		__clear_bit(BIT_WORD(first), table->full);
++		if (BIT_WORD(first) != BIT_WORD(last))
++			__clear_bit(BIT_WORD(last), table->full);
+ 		dev->token_count -= t->run_len;
+ 		batch->head = t->next_run;
+ 	}

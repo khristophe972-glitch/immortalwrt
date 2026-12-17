@@ -1,0 +1,584 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] net: pass one software segmentation list to mac80211
+
+Allow an opt-in noqueue handler for the exact 802.3 AP operations. Keep
+taps, tracing, egress policy and individual fallback. Pack same-flow
+batches only within both fair queue limits. Combine the start of a
+scheduler round with its first selection. Fold repeated byte credits for
+a single old flow in the wireless backport.
+
+---
+--- a/include/net/fq_impl.h
++++ b/include/net/fq_impl.h
+@@ -108,10 +108,26 @@
+ 	flow = list_first_entry(head, struct fq_flow, flowchain);
+ 
+ 	if (flow->deficit <= 0) {
+-		flow->deficit += fq->quantum;
+-		list_move_tail(&flow->flowchain,
+-			       &tin->old_flows);
+-		goto begin;
++		u32 quantum = fq->quantum;
++
++		/* No new flows and one old flow: rotating it cannot change
++		 * order or invoke CoDel. The loop stops at strictly positive
++		 * credit, even for an exact multiple. Negate in u32 for INT_MIN.
++		 */
++		if (head == &tin->old_flows && list_is_singular(head) &&
++		    quantum && quantum <= INT_MAX && flow->deficit <= -(int)quantum) {
++			u32 debt = 0U - (u32)flow->deficit;
++
++			/* Let the compiler use a reciprocal for the normal
++			 * quantum. A runtime update cannot stale a cached value.
++			 */
++			flow->deficit = quantum == 300 ? 300 - debt % 300 :
++							quantum - debt % quantum;
++		} else {
++			flow->deficit += quantum;
++			list_move_tail(&flow->flowchain, &tin->old_flows);
++			goto begin;
++		}
+ 	}
+ 
+ 	skb = dequeue_func(fq, tin, flow);
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -8044,6 +8044,13 @@
+  */
+ void ieee80211_txq_schedule_start(struct ieee80211_hw *hw, u8 ac);
+ 
++/* Start the scheduling round and select the first queue under one lock.
++ * The caller still ends the round even when NULL is returned.
++ */
++#define IEEE80211_TXQ_START_AND_NEXT 1
++struct ieee80211_txq *
++ieee80211_txq_schedule_start_and_next(struct ieee80211_hw *hw, u8 ac);
++
+ /* (deprecated) */
+ static inline void ieee80211_txq_schedule_end(struct ieee80211_hw *hw, u8 ac)
+ {
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -2334,6 +2334,7 @@
+ 					 struct net_device *dev);
+ netdev_tx_t ieee80211_subif_start_xmit(struct sk_buff *skb,
+ 				       struct net_device *dev);
++bool ieee80211_tx_segments(struct sk_buff *skb, struct net_device *dev, bool plain);
+ netdev_tx_t ieee80211_subif_start_xmit_8023(struct sk_buff *skb,
+ 					    struct net_device *dev);
+ void __ieee80211_subif_start_xmit(struct sk_buff *skb,
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -14,6 +14,7 @@
+ #include <linux/kernel.h>
+ #include <linux/if_arp.h>
+ #include <linux/netdevice.h>
++#include <net/tx_segments.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/kcov.h>
+ #include <net/mac80211.h>
+@@ -2597,13 +2598,64 @@
+ 	.notifier_call = netdev_notify,
+ };
+ 
++static const struct netdev_segment_ops ieee80211_segment_ops = {
++	.ops = &ieee80211_dataif_8023_ops,
++	.xmit = ieee80211_tx_segments,
++};
++
++static DEFINE_MUTEX(segment_mutex);
++static bool tx_segments, segment_ready;
++
++static int set_tx_segments(const char *val, const struct kernel_param *kp)
++{
++	bool enable;
++	int ret = kstrtobool(val, &enable);
++
++	if (ret)
++		return ret;
++	mutex_lock(&segment_mutex);
++	if (segment_ready && enable != tx_segments) {
++		if (enable)
++			ret = netdev_register_segments(&ieee80211_segment_ops);
++		else
++			netdev_unregister_segments(&ieee80211_segment_ops);
++	}
++	if (!ret)
++		tx_segments = enable;
++	mutex_unlock(&segment_mutex);
++	return ret;
++}
++
++static const struct kernel_param_ops segment_param_ops = {
++	.set = set_tx_segments,
++	.get = param_get_bool,
++};
++module_param_cb(tx_segments, &segment_param_ops, &tx_segments, 0644);
++MODULE_PARM_DESC(tx_segments, "Enqueue one validated unicast GSO group per AP wake");
++
+ int ieee80211_iface_init(void)
+ {
+-	return register_netdevice_notifier(&mac80211_netdev_notifier);
++	int ret = register_netdevice_notifier(&mac80211_netdev_notifier);
++
++	if (ret)
++		return ret;
++	mutex_lock(&segment_mutex);
++	if (tx_segments)
++		ret = netdev_register_segments(&ieee80211_segment_ops);
++	segment_ready = !ret;
++	mutex_unlock(&segment_mutex);
++	if (ret)
++		unregister_netdevice_notifier(&mac80211_netdev_notifier);
++	return ret;
+ }
+ 
+ void ieee80211_iface_exit(void)
+ {
++	mutex_lock(&segment_mutex);
++	segment_ready = false;
++	if (tx_segments)
++		netdev_unregister_segments(&ieee80211_segment_ops);
++	mutex_unlock(&segment_mutex);
+ 	unregister_netdevice_notifier(&mac80211_netdev_notifier);
+ }
+ 
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -14,6 +14,8 @@
+ #include <linux/slab.h>
+ #include <linux/skbuff.h>
+ #include <linux/if_vlan.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
+ #include <linux/etherdevice.h>
+ #include <linux/bitmap.h>
+ #include <linux/rcupdate.h>
+@@ -1379,13 +1381,22 @@
+ 	return to_txq_info(txq);
+ }
+ 
+-static void ieee80211_set_skb_enqueue_time(struct sk_buff *skb)
++struct ieee80211_fq_size {
++	u64 memory;
++	u32 packets;
++};
++
++static struct ieee80211_fq_size ieee80211_set_skb_enqueue_time(struct sk_buff *skb)
+ {
+-	struct sk_buff *next;
++	struct ieee80211_fq_size size = {};
+ 	codel_time_t now = codel_get_time();
+ 
+-	skb_list_walk_safe(skb, skb, next)
++	for (; skb; skb = skb->next) {
+ 		IEEE80211_SKB_CB(skb)->control.enqueue_time = now;
++		size.memory += skb->truesize;
++		size.packets++;
++	}
++	return size;
+ }
+ 
+ static u32 codel_skb_len_func(const struct sk_buff *skb)
+@@ -1483,9 +1494,10 @@
+ {
+ 	struct fq *fq = &local->fq;
+ 	struct fq_tin *tin = &txqi->tin;
++	struct ieee80211_fq_size size;
+ 	u32 flow_idx;
+ 
+-	ieee80211_set_skb_enqueue_time(skb);
++	size = ieee80211_set_skb_enqueue_time(skb);
+ 
+ 	spin_lock_bh(&fq->lock);
+ 	/*
+@@ -1499,9 +1511,23 @@
+ 			IEEE80211_TX_INTCFL_NEED_TXPROCESSING;
+ 		__skb_queue_tail(&txqi->frags, skb);
+ 	} else {
++		struct sk_buff *next;
++
+ 		flow_idx = fq_flow_idx(fq, skb);
+-		fq_tin_enqueue(fq, tin, flow_idx, skb,
+-			       fq_skb_free_func);
++		/* Match per-packet collision accounting and the exact limit
++		 * boundary. Widen both sums before comparing with the caps.
++		 */
++		if (!skb->next ||
++		    ((u64)fq->backlog + size.packets <= fq->limit &&
++		     (u64)fq->memory_usage + size.memory <= fq->memory_limit &&
++		     (!fq->flows[flow_idx].tin || fq->flows[flow_idx].tin == tin))) {
++			fq_tin_enqueue(fq, tin, flow_idx, skb, fq_skb_free_func);
++		} else {
++			skb_list_walk_safe(skb, skb, next) {
++				skb_mark_not_on_list(skb);
++				fq_tin_enqueue(fq, tin, flow_idx, skb, fq_skb_free_func);
++			}
++		}
+ 	}
+ 	spin_unlock_bh(&fq->lock);
+ }
+@@ -4136,8 +4162,17 @@
+ 	hdr = (struct ieee80211_hdr *)skb->data;
+ 	info = IEEE80211_SKB_CB(skb);
+ 
+-	memset(&tx, 0, sizeof(tx));
+-	__skb_queue_head_init(&tx.skbs);
++	/* These are all the inputs to the 802.3 authorization and key
++	 * checks. Initialize again after each dropped packet.
++	 */
++	if ((info->flags & IEEE80211_TX_CTL_HW_80211_ENCAP) &&
++	    ieee80211_hw_check(hw, HAS_RATE_CONTROL)) {
++		tx.sta = NULL;
++		tx.key = NULL;
++	} else {
++		memset(&tx, 0, sizeof(tx));
++		__skb_queue_head_init(&tx.skbs);
++	}
+ 	tx.local = local;
+ 	tx.skb = skb;
+ 	tx.sdata = vif_to_sdata(info->control.vif);
+@@ -4318,7 +4353,8 @@
+ 	return ieee80211_sta_keep_active(sta, txqi->txq.ac);
+ }
+ 
+-struct ieee80211_txq *ieee80211_next_txq(struct ieee80211_hw *hw, u8 ac)
++static struct ieee80211_txq *
++ieee80211_next_txq_locked(struct ieee80211_hw *hw, u8 ac)
+ {
+ 	struct ieee80211_local *local = hw_to_local(hw);
+ 	struct ieee80211_txq *ret = NULL;
+@@ -4326,7 +4362,7 @@
+ 	bool found_eligible_txq = false;
+ 	bool aql_check;
+ 
+-	spin_lock_bh(&local->active_txq_lock[ac]);
++	lockdep_assert_held(&local->active_txq_lock[ac]);
+ 
+ 	if (!local->schedule_open[ac])
+ 		goto out;
+@@ -4376,6 +4412,16 @@
+ 	ret = &txqi->txq;
+ 
+ out:
++	return ret;
++}
++
++struct ieee80211_txq *ieee80211_next_txq(struct ieee80211_hw *hw, u8 ac)
++{
++	struct ieee80211_local *local = hw_to_local(hw);
++	struct ieee80211_txq *ret;
++
++	spin_lock_bh(&local->active_txq_lock[ac]);
++	ret = ieee80211_next_txq_locked(hw, ac);
+ 	spin_unlock_bh(&local->active_txq_lock[ac]);
+ 	return ret;
+ }
+@@ -4560,11 +4606,9 @@
+ }
+ EXPORT_SYMBOL(ieee80211_txq_may_transmit);
+ 
+-void ieee80211_txq_schedule_start(struct ieee80211_hw *hw, u8 ac)
++static void ieee80211_start_round(struct ieee80211_local *local, u8 ac)
+ {
+-	struct ieee80211_local *local = hw_to_local(hw);
+-
+-	spin_lock_bh(&local->active_txq_lock[ac]);
++	lockdep_assert_held(&local->active_txq_lock[ac]);
+ 
+ 	local->schedule_open[ac] =
+ 		ieee80211_txq_schedule_airtime_check(local, ac);
+@@ -4573,11 +4617,32 @@
+ 		if (!local->schedule_round[ac])
+ 			local->schedule_round[ac]++;
+ 	}
++}
++
++void ieee80211_txq_schedule_start(struct ieee80211_hw *hw, u8 ac)
++{
++	struct ieee80211_local *local = hw_to_local(hw);
+ 
++	spin_lock_bh(&local->active_txq_lock[ac]);
++	ieee80211_start_round(local, ac);
+ 	spin_unlock_bh(&local->active_txq_lock[ac]);
+ }
+ EXPORT_SYMBOL(ieee80211_txq_schedule_start);
+ 
++struct ieee80211_txq *
++ieee80211_txq_schedule_start_and_next(struct ieee80211_hw *hw, u8 ac)
++{
++	struct ieee80211_local *local = hw_to_local(hw);
++	struct ieee80211_txq *txq;
++
++	spin_lock_bh(&local->active_txq_lock[ac]);
++	ieee80211_start_round(local, ac);
++	txq = ieee80211_next_txq_locked(hw, ac);
++	spin_unlock_bh(&local->active_txq_lock[ac]);
++	return txq;
++}
++EXPORT_SYMBOL_GPL(ieee80211_txq_schedule_start_and_next);
++
+ void __ieee80211_subif_start_xmit(struct sk_buff *skb,
+ 				  struct net_device *dev,
+ 				  u32 info_flags,
+@@ -4930,16 +4995,77 @@
+ 	return ret;
+ }
+ 
++static void ieee80211_8023_submit(struct ieee80211_sub_if_data *sdata,
++				  struct net_device *dev, struct sta_info *sta,
++				  struct ieee80211_key *key, struct sk_buff *skb,
++				  u16 queue, u32 ctrl_flags)
++{
++	struct ieee80211_local *local = sdata->local;
++	struct ieee80211_chanctx_conf *chanctx_conf;
++	struct ieee80211_tx_info *info;
++	unsigned int skbs = 0, len = 0;
++	struct sk_buff *seg, *next;
++
++	info = IEEE80211_SKB_CB(skb);
++	memset(info, 0, sizeof(*info));
++
++	info->hw_queue = sdata->vif.hw_queue[queue];
++
++	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN)
++		sdata = container_of(sdata->bss,
++				     struct ieee80211_sub_if_data, u.ap);
++
++	/* MLD transmissions must not rely on the band */
++	if (!ieee80211_vif_is_mld(&sdata->vif)) {
++		chanctx_conf = rcu_dereference(sdata->vif.bss_conf.chanctx_conf);
++		if (unlikely(!chanctx_conf)) {
++			kfree_skb_list(skb);
++			return;
++		}
++		info->band = chanctx_conf->def.chan->band;
++	}
++
++	info->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
++	info->control.vif = &sdata->vif;
++	info->control.flags |= ctrl_flags;
++
++	if (key)
++		info->control.hw_key = &key->conf;
++
++	skb_list_walk_safe(skb, seg, next) {
++		skbs++;
++		len += seg->len;
++		seg->priority = skb->priority;
++		skb_set_queue_mapping(seg, queue);
++		if (seg != skb)
++			memcpy(IEEE80211_SKB_CB(seg), info, sizeof(*info));
++	}
++
++	if (unlikely(sk_requests_wifi_status(skb->sk))) {
++		info->status_data = ieee80211_store_ack_skb(local, skb,
++							    &info->flags, NULL);
++		if (info->status_data)
++			info->status_data_idr = 1;
++	}
++
++	dev_sw_netstats_tx_add(dev, skbs, len);
++
++	if (sta) {
++		sta->deflink.tx_stats.packets[queue] += skbs;
++		sta->deflink.tx_stats.bytes[queue] += len;
++	}
++
++	ieee80211_tpt_led_trig_tx(local, len);
++
++	ieee80211_tx_8023(sdata, skb, sta, false);
++}
++
+ static void ieee80211_8023_xmit(struct ieee80211_sub_if_data *sdata,
+ 				struct net_device *dev, struct sta_info *sta,
+ 				struct ieee80211_key *key, struct sk_buff *skb)
+ {
+-	struct ieee80211_tx_info *info;
+ 	struct ieee80211_local *local = sdata->local;
+-	struct ieee80211_chanctx_conf *chanctx_conf;
+ 	struct tid_ampdu_tx *tid_tx = NULL;
+-	struct sk_buff *seg, *next;
+-	unsigned int skbs = 0, len = 0;
+ 	u32 priority = skb->priority;
+ 	u32 ctrl_flags = 0;
+ 	u16 queue;
+@@ -4983,61 +5109,138 @@
+ 	if (!skb)
+ 		return;
+ 
+-	info = IEEE80211_SKB_CB(skb);
+-	memset(info, 0, sizeof(*info));
++	ieee80211_8023_submit(sdata, dev, sta, key, skb, queue, ctrl_flags);
+ 
+-	info->hw_queue = sdata->vif.hw_queue[queue];
++	return;
+ 
+-	if (sdata->vif.type == NL80211_IFTYPE_AP_VLAN)
+-		sdata = container_of(sdata->bss,
+-				     struct ieee80211_sub_if_data, u.ap);
++out_free:
++	kfree_skb(skb);
++}
+ 
+-	/* MLD transmissions must not rely on the band */
+-	if (!ieee80211_vif_is_mld(&sdata->vif)) {
+-		chanctx_conf = rcu_dereference(sdata->vif.bss_conf.chanctx_conf);
+-		if (unlikely(!chanctx_conf)) {
+-			kfree_skb_list(skb);
+-			return;
+-		}
+-		info->band = chanctx_conf->def.chan->band;
+-	}
++/* Only the network core may establish sibling provenance. Reject mixed
++ * policy inputs even within that group. No classification or mutation
++ * until the last member has passed. All headers read here are linear.
++ */
++static bool ieee80211_segment_group(struct sk_buff *first, struct net_device *dev,
++				    bool plain)
++{
++	struct sk_buff *skb;
++	unsigned int n = 0;
++	unsigned int hlen;
+ 
+-	info->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
+-	info->control.vif = &sdata->vif;
+-	info->control.flags |= ctrl_flags;
++	if (!first->next)
++		return false;
++	if (first->protocol == htons(ETH_P_IP))
++		hlen = sizeof(struct iphdr);
++	else if (first->protocol == htons(ETH_P_IPV6))
++		hlen = sizeof(struct ipv6hdr);
++	else
++		return false;
+ 
+-	if (key)
+-		info->control.hw_key = &key->conf;
++	for (skb = first; skb; skb = skb->next) {
++		const u8 *ip = skb->data + ETH_HLEN;
++		const u8 *ref = first->data + ETH_HLEN;
++		u8 proto;
++
++		if (++n > 16 || skb->dev != dev || skb->sk || skb_shared(skb) ||
++		    skb_is_gso(skb) || skb_is_nonlinear(skb) ||
++		    skb->ip_summed == CHECKSUM_PARTIAL || skb->encapsulation ||
++		    skb_vlan_tag_present(skb) || skb->protocol != first->protocol ||
++		    skb->len < ETH_HLEN + hlen + 4 ||
++		    skb_network_offset(skb) != ETH_HLEN ||
++		    skb->priority != first->priority || skb->mark != first->mark ||
++		    skb->hash != first->hash || skb->l4_hash != first->l4_hash ||
++		    skb->sw_hash != first->sw_hash || skb_shinfo(skb)->tx_flags ||
++		    ((struct ethhdr *)skb->data)->h_proto != first->protocol)
++			return false;
+ 
+-	skb_list_walk_safe(skb, seg, next) {
+-		skbs++;
+-		len += seg->len;
+-		if (seg != skb)
+-			memcpy(IEEE80211_SKB_CB(seg), info, sizeof(*info));
+-	}
++		/* Non-fraglist software GSO copies the parent headers. Keep
++		 * ownership, control-port and classification checks above.
++		 * Fraglist members can retain individual network headers.
++		 */
++		if (plain && skb != first)
++			continue;
++		if (memcmp(skb->data, first->data, ETH_HLEN))
++			return false;
+ 
+-	if (unlikely(sk_requests_wifi_status(skb->sk))) {
+-		info->status_data = ieee80211_store_ack_skb(local, skb,
+-							    &info->flags, NULL);
+-		if (info->status_data)
+-			info->status_data_idr = 1;
++		if (hlen == sizeof(struct iphdr)) {
++			proto = ip[9];
++			if (ip[0] != 0x45 || ip[1] != ref[1] || proto != ref[9] ||
++			    (get_unaligned_be16(ip + 6) & 0x3fff) ||
++			    memcmp(ip + 12, ref + 12, 8))
++				return false;
++		} else {
++			proto = ip[6];
++			if (ip[0] >> 4 != 6 || memcmp(ip, ref, 4) ||
++			    proto != ref[6] || memcmp(ip + 8, ref + 8, 32))
++				return false;
++		}
++		if ((proto != IPPROTO_TCP && proto != IPPROTO_UDP) ||
++		    memcmp(ip + hlen, ref + hlen, 4))
++			return false;
+ 	}
++	return !is_multicast_ether_addr(first->data);
++}
+ 
+-	dev_sw_netstats_tx_add(dev, skbs, len);
++static bool ieee80211_submit_segments(struct ieee80211_sub_if_data *sdata,
++				       struct net_device *dev, struct sta_info *sta,
++				       struct sk_buff *skb)
++{
++	struct tid_ampdu_tx *tid_tx;
++	struct ieee80211_key *key;
++	u32 priority = skb->priority;
++	u32 ctrl_flags = 0;
++	u16 queue;
++	u8 tid;
+ 
+-	if (sta) {
+-		sta->deflink.tx_stats.packets[queue] += skbs;
+-		sta->deflink.tx_stats.bytes[queue] += len;
++	if (!sta->uploaded || !sta->sta.wme ||
++	    !test_sta_flag(sta, WLAN_STA_AUTHORIZED))
++		return false;
++
++	key = rcu_dereference(sta->ptk[sta->ptk_idx]);
++	if (!key || !(key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE) ||
++	    (key->flags & KEY_FLAG_TAINTED) ||
++	    key->conf.cipher == WLAN_CIPHER_SUITE_TKIP)
++		return false;
++
++	queue = ieee80211_select_queue(sdata, sta, skb, &ctrl_flags);
++	tid = skb->priority & IEEE80211_QOS_CTL_TAG1D_MASK;
++	tid_tx = rcu_dereference(sta->ampdu_mlme.tid_tx[tid]);
++	if (!sta->sta.txq[tid] || !tid_tx ||
++	    !test_bit(HT_AGG_STATE_OPERATIONAL, &tid_tx->state)) {
++		skb->priority = priority;
++		return false;
+ 	}
+ 
+-	ieee80211_tpt_led_trig_tx(local, len);
++	if (tid_tx->timeout)
++		tid_tx->last_tx = jiffies;
++	ieee80211_8023_submit(sdata, dev, sta, key, skb, queue, ctrl_flags);
++	return true;
++}
+ 
+-	ieee80211_tx_8023(sdata, skb, sta, false);
++bool ieee80211_tx_segments(struct sk_buff *skb, struct net_device *dev, bool plain)
++{
++	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
++	struct sta_info *sta;
++	bool consumed = false;
+ 
+-	return;
++	if (sdata->vif.type != NL80211_IFTYPE_AP ||
++	    !ieee80211_sdata_running(sdata) || ieee80211_vif_is_mld(&sdata->vif) ||
++	    skb->protocol == sdata->control_port_protocol ||
++	    !ieee80211_segment_group(skb, dev, plain))
++		return false;
+ 
+-out_free:
+-	kfree_skb(skb);
++	/* The core's BH protection covers the hook. mac80211 also needs
++	 * its ordinary RCU section, from lookup through the queue handoff.
++	 * Dequeue still checks authorization and the current key per skb.
++	 */
++	rcu_read_lock();
++	if (!ieee80211_lookup_ra_sta(sdata, skb, &sta) &&
++	    !IS_ERR_OR_NULL(sta))
++		consumed = ieee80211_submit_segments(sdata, dev, sta, skb);
++	rcu_read_unlock();
++
++	return consumed;
+ }
+ 
+ static bool ieee80211_check_mcast_offload(struct ieee80211_sub_if_data *sdata,

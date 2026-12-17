@@ -1,0 +1,527 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] bridge: defer eligible UDP groups to wireless ports and cache learned entries
+
+Opt in to deferred UDP segmentation on a policy-free unicast path.
+Recognize the exact bridge tracking hooks, preserve policy fallbacks,
+and check the destination FDB before bypassing redundant local tracking.
+Add an RCU FDB cache with an independent switch.
+
+Ported to 6.18: KUnit dropped; the nf_flow_table_bridge.c policy guard is
+not ported (our bridge flowtable is flowtable_bridge in nf_flow_table_inet.c),
+so nf_ct_bridge_routed() stays an inert safe fallback.
+
+---
+--- a/include/linux/netfilter.h
++++ b/include/linux/netfilter.h
+@@ -101,6 +101,9 @@
+ 	NF_HOOK_OP_BPF,
+ 	NF_HOOK_OP_NFT_FT,
+ 	NF_HOOK_OP_NAT,
++	NF_HOOK_OP_BRIDGE_CT,
++	NF_HOOK_OP_BRIDGE_FLOW,
++	NF_HOOK_OP_INET_FLOW,
+ };
+ 
+ struct nf_hook_ops {
+--- a/net/bridge/br_device.c
++++ b/net/bridge/br_device.c
+@@ -14,11 +14,15 @@
+ #include <linux/ethtool.h>
+ #include <linux/list.h>
+ #include <linux/netfilter_bridge.h>
++#include <linux/if_vlan.h>
++#include <linux/moduleparam.h>
++#include <net/sch_generic.h>
+ 
+ #include <linux/uaccess.h>
+ #include <net/netdev_lock.h>
+ 
+ #include "br_private.h"
++#include "br_flow_guard.h"
+ 
+ #define COMMON_FEATURES (NETIF_F_SG | NETIF_F_FRAGLIST | NETIF_F_HIGHDMA | \
+ 			 NETIF_F_GSO_MASK | NETIF_F_HW_CSUM)
+@@ -281,12 +285,142 @@
+ 	return 0;
+ }
+ 
++/* This only defers software segmentation. Never change a lower device's
++ * features. Recompute under RTNL on a runtime change. The early boot
++ * parameter takes effect at device creation. Retain the ethtool mask.
++ */
++static bool defer_udp __read_mostly;
++
++static int br_defer_set(const char *val, const struct kernel_param *kp)
++{
++	struct net_device *dev;
++	bool enable;
++	int err;
++
++	err = kstrtobool(val, &enable);
++	if (err)
++		return err;
++	if (system_state < SYSTEM_RUNNING) {
++		defer_udp = enable;
++		return 0;
++	}
++
++	rtnl_lock();
++	defer_udp = enable;
++	for_each_netdev(&init_net, dev)
++		if (netif_is_bridge_master(dev))
++			netdev_update_features(dev);
++	rtnl_unlock();
++	return 0;
++}
++
++static const struct kernel_param_ops br_defer_ops = {
++	.set = br_defer_set,
++	.get = param_get_bool,
++};
++
++module_param_cb(defer_udp, &br_defer_ops, &defer_udp, 0644);
++MODULE_PARM_DESC(defer_udp, "Keep small UDP GSO groups for plain wireless unicast");
++
++static bool br_udp_plain_dev(struct net_device *dev)
++{
++#ifdef CONFIG_NET_XGRESS
++	if (rcu_access_pointer(dev->tcx_egress))
++		return false;
++#endif
++#ifdef CONFIG_NETFILTER_EGRESS
++	if (rcu_access_pointer(dev->nf_hooks_egress))
++		return false;
++#endif
++	return !dev_nit_active(dev) && !rcu_dereference(dev->qdisc)->enqueue;
++}
++
++static bool br_udp_eligible(struct net_bridge *br, struct sk_buff *skb)
++{
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	struct net_bridge_fdb_entry *f;
++	struct net_bridge_port *p;
++	struct net_device *out;
++	const struct skb_shared_info *sh = skb_shinfo(skb);
++
++	if (skb->sk || !skb->skb_iif || skb->encapsulation ||
++	    skb_vlan_tagged(skb) || skb_headlen(skb) < ETH_HLEN ||
++	    (skb->protocol != htons(ETH_P_IP) && skb->protocol != htons(ETH_P_IPV6)) ||
++	    skb_network_offset(skb) != ETH_HLEN ||
++	    ((struct ethhdr *)skb->data)->h_proto != skb->protocol ||
++	    is_multicast_ether_addr(skb->data) ||
++	    sh->gso_segs < 2 || sh->gso_segs > 16 ||
++	    skb->len > SZ_16K + ETH_HLEN ||
++	    (sh->gso_type & ~SKB_GSO_FRAGLIST) != SKB_GSO_UDP_L4 ||
++	    br_opt_get(br, BROPT_VLAN_ENABLED) || netpoll_tx_running(br->dev) ||
++	    rcu_access_pointer(nf_br_ops) || !br_udp_plain_dev(br->dev))
++		return false;
++#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++	{
++		struct net *net = dev_net(br->dev);
++		const struct nf_hook_entries *post;
++
++		/* br_dev_xmit resets frag_max_size. On a routed, ct-free
++		 * packet the sole confirm hook has no per-segment work.
++		 * The hook itself still runs on the normal bridge path.
++		 */
++		post = rcu_dereference(net->nf.hooks_bridge[NF_BR_POST_ROUTING]);
++		if (rcu_access_pointer(net->nf.hooks_bridge[NF_BR_LOCAL_OUT]) ||
++		    !br_flow_only_confirm(post))
++			return false;
++#if IS_ENABLED(CONFIG_NF_CONNTRACK)
++		if (post && skb_get_nfct(skb))
++			return false;
++#endif
++	}
++#endif
++
++	/* This is a prediction, never a route. br_dev_xmit() looks up the
++	 * live entry again and applies the ordinary forwarding checks.
++	 */
++	f = br_fdb_find_rcu(br, skb->data, 0);
++	if (!f || !test_bit(BR_FDB_DYNAMIC_LEARNED, &f->flags))
++		return false;
++	p = READ_ONCE(f->dst);
++	if (!p || READ_ONCE(p->state) != BR_STATE_FORWARDING ||
++	    rcu_access_pointer(p->backup_port))
++		return false;
++
++	out = p->dev;
++	return out->ieee80211_ptr && netif_running(out) &&
++	       out->mtu >= br->dev->mtu && br_udp_plain_dev(out);
++#else
++	return false;
++#endif
++}
++
++static netdev_features_t br_features_check(struct sk_buff *skb, struct net_device *dev,
++					   netdev_features_t features)
++{
++	struct net_bridge *br = netdev_priv(dev);
++
++	if ((features & NETIF_F_GSO_UDP_L4) &&
++	    (skb_shinfo(skb)->gso_type & SKB_GSO_UDP_L4) &&
++	    READ_ONCE(br->udp_deferred)) {
++		rcu_read_lock();
++		if (!br_udp_eligible(br, skb))
++			features &= ~NETIF_F_GSO_UDP_L4;
++		rcu_read_unlock();
++	}
++
++	return features;
++}
++
+ static netdev_features_t br_fix_features(struct net_device *dev,
+ 	netdev_features_t features)
+ {
+ 	struct net_bridge *br = netdev_priv(dev);
++	netdev_features_t lower = br_features_recompute(br, features);
++	bool defer = defer_udp && net_eq(dev_net(dev), &init_net) &&
++		     (features & NETIF_F_GSO_UDP_L4) && !(lower & NETIF_F_GSO_UDP_L4);
+ 
+-	return br_features_recompute(br, features);
++	WRITE_ONCE(br->udp_deferred, defer);
++	return defer ? lower | NETIF_F_GSO_UDP_L4 : lower;
+ }
+ 
+ #ifdef CONFIG_NET_POLL_CONTROLLER
+@@ -479,7 +613,7 @@
+ 	.ndo_bridge_getlink	 = br_getlink,
+ 	.ndo_bridge_setlink	 = br_setlink,
+ 	.ndo_bridge_dellink	 = br_dellink,
+-	.ndo_features_check	 = passthru_features_check,
++	.ndo_features_check	 = br_features_check,
+ 	.ndo_fill_forward_path	 = br_fill_forward_path,
+ };
+ 
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -33,6 +33,47 @@
+ 
+ static struct kmem_cache *br_fdb_cache __read_mostly;
+ 
++static bool wifi_fdb __read_mostly;
++module_param(wifi_fdb, bool, 0644);
++MODULE_PARM_DESC(wifi_fdb, "Accelerate lookups of learned wireless destinations");
++
++/* Cache the immutable key's FDB object, never its mutable destination port.
++ * Writers run under hash_lock. A reader must never republish its result:
++ * the entry may already have been deleted while the reader holds RCU.
++ */
++static unsigned int br_wifi_slot(struct net_bridge *br, const unsigned char *addr)
++{
++	return hash_32(get_unaligned_le32(addr + 2),
++		       ilog2(ARRAY_SIZE(br->wifi_fdb)));
++}
++
++static void __maybe_unused br_wifi_learn(struct net_bridge *br, struct net_bridge_fdb_entry *f)
++{
++	unsigned int slot = br_wifi_slot(br, f->key.addr.addr);
++
++	lockdep_assert_held(&br->hash_lock);
++	WRITE_ONCE(br->wifi_stamp[slot], jiffies);
++	rcu_assign_pointer(br->wifi_fdb[slot], f);
++}
++
++static void br_wifi_forget(struct net_bridge *br, struct net_bridge_fdb_entry *f)
++{
++	unsigned int slot = br_wifi_slot(br, f->key.addr.addr);
++
++	lockdep_assert_held(&br->hash_lock);
++	if (rcu_access_pointer(br->wifi_fdb[slot]) == f)
++		RCU_INIT_POINTER(br->wifi_fdb[slot], NULL);
++}
++
++static struct net_bridge_fdb_entry *
++br_wifi_lookup(struct net_bridge *br, const unsigned char *addr)
++{
++	struct net_bridge_fdb_entry *f;
++
++	f = rcu_dereference(br->wifi_fdb[br_wifi_slot(br, addr)]);
++	return f && ether_addr_equal_unaligned(f->key.addr.addr, addr) ? f : NULL;
++}
++
+ int __init br_fdb_init(void)
+ {
+ 	br_fdb_cache = KMEM_CACHE(net_bridge_fdb_entry, SLAB_HWCACHE_ALIGN);
+@@ -264,6 +305,13 @@
+ 					     const unsigned char *addr,
+ 					     __u16 vid)
+ {
++	if (!vid && READ_ONCE(wifi_fdb)) {
++		struct net_bridge_fdb_entry *f = br_wifi_lookup(br, addr);
++
++		if (f)
++			return f;
++	}
++
+ 	return fdb_find_rcu(&br->fdb_hash_tbl, addr, vid);
+ }
+ 
+@@ -317,6 +365,10 @@
+ {
+ 	trace_fdb_delete(br, f);
+ 
++	/* Withdraw before removal even if the option has since been disabled. */
++	if (!f->key.vlan_id)
++		br_wifi_forget(br, f);
++
+ 	if (test_bit(BR_FDB_STATIC, &f->flags))
+ 		fdb_del_hw_addr(br, f->key.addr.addr);
+ 
+@@ -423,6 +475,10 @@
+ 		atomic_inc(&br->fdb_n_learned);
+ 
+ 	hlist_add_head_rcu(&fdb->fdb_node, &br->fdb_list);
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	if (!vid && learned && source && source->dev->ieee80211_ptr)
++		br_wifi_learn(br, fdb);
++#endif
+ 
+ 	return fdb;
+ }
+@@ -1018,6 +1074,7 @@
+ 		} else {
+ 			unsigned long now = jiffies;
+ 			bool fdb_modified = false;
++			bool moved __maybe_unused = false;
+ 
+ 			if (now != READ_ONCE(fdb->updated)) {
+ 				WRITE_ONCE(fdb->updated, now);
+@@ -1029,6 +1086,7 @@
+ 				     !test_bit(BR_FDB_STICKY, &fdb->flags))) {
+ 				br_switchdev_fdb_notify(br, fdb, RTM_DELNEIGH);
+ 				WRITE_ONCE(fdb->dst, source);
++				moved = true;
+ 				fdb_modified = true;
+ 				/* Take over HW learned entry */
+ 				if (unlikely(test_bit(BR_FDB_ADDED_BY_EXT_LEARN,
+@@ -1048,6 +1106,32 @@
+ 						       &fdb->flags))
+ 					atomic_dec(&br->fdb_n_learned);
+ 			}
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++			/* A move can introduce a wireless destination. Retry a
++			 * displaced key once per second at most per slot. Always
++			 * recheck identity under the writer lock before publishing.
++			 */
++			if (!vid && READ_ONCE(wifi_fdb) &&
++			    (moved || source->dev->ieee80211_ptr) &&
++			    test_bit(BR_FDB_DYNAMIC_LEARNED, &fdb->flags)) {
++				unsigned int slot = br_wifi_slot(br, addr);
++				struct net_bridge_fdb_entry *old;
++
++				old = rcu_access_pointer(br->wifi_fdb[slot]);
++				if (moved || !old ||
++				    (old != fdb && time_after(now, READ_ONCE(br->wifi_stamp[slot]) + HZ))) {
++					spin_lock(&br->hash_lock);
++					if (fdb_find_rcu(&br->fdb_hash_tbl, addr, vid) == fdb &&
++					    READ_ONCE(fdb->dst) == source) {
++						if (source->dev->ieee80211_ptr)
++							br_wifi_learn(br, fdb);
++						else
++							br_wifi_forget(br, fdb);
++					}
++					spin_unlock(&br->hash_lock);
++				}
++			}
++#endif
+ 			if (unlikely(fdb_modified)) {
+ 				trace_br_fdb_update(br, source, addr, vid, flags);
+ 				fdb_notify(br, fdb, RTM_NEWNEIGH, true);
+@@ -1667,3 +1751,4 @@
+ 	spin_unlock_bh(&p->br->hash_lock);
+ }
+ EXPORT_SYMBOL_GPL(br_fdb_clear_offload);
++
+--- /dev/null
++++ b/net/bridge/br_flow_guard.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef BR_FLOW_GUARD_H
++#define BR_FLOW_GUARD_H
++
++#include <linux/netfilter_ipv4.h>
++
++/* Only our bridge conntrack module sets this type. Priority alone does
++ * not identify a callback. The caller holds RCU over the hook array.
++ */
++static inline bool br_flow_only_confirm(const struct nf_hook_entries *e)
++{
++	const struct nf_hook_ops *op;
++
++	if (!e || !e->num_hook_entries)
++		return true;
++	if (e->num_hook_entries != 1)
++		return false;
++
++	op = READ_ONCE(nf_hook_entries_get_hook_ops(e)[0]);
++	return op->hook_ops_type == NF_HOOK_OP_BRIDGE_CT &&
++	       op->priority == NF_IP_PRI_CONNTRACK_CONFIRM;
++}
++#endif
+--- a/net/bridge/br_private.h
++++ b/net/bridge/br_private.h
+@@ -587,6 +587,12 @@
+ #if IS_ENABLED(CONFIG_BRIDGE_CFM)
+ 	struct hlist_head		mep_list;
+ #endif
++
++	bool udp_deferred;
++
++	/* Untagged wireless destinations, protected like fdb_hash_tbl. */
++	struct net_bridge_fdb_entry __rcu *wifi_fdb[64];
++	unsigned long wifi_stamp[64];
+ };
+ 
+ struct br_input_skb_cb {
+--- a/net/bridge/netfilter/nf_conntrack_bridge.c
++++ b/net/bridge/netfilter/nf_conntrack_bridge.c
+@@ -320,6 +320,60 @@
+ 	return 0;
+ }
+ 
++/* A router-MAC shortcut must never hide conntrack state from an
++ * independent bridge rule. Limit this to the standard two prerouting
++ * callbacks and the sole conntrack input hook. Only untagged local IP
++ * traffic can defer lookup to the normal L3 path on the bridge master.
++ */
++static bool nf_ct_bridge_routed(const struct sk_buff *skb,
++				const struct nf_hook_state *state)
++{
++	struct net_bridge_port *p;
++	struct net_bridge_fdb_entry *dst;
++	struct nf_hook_ops **ops;
++	const struct nf_hook_entries *e;
++	const struct net_device *master;
++	struct net *net = state->net;
++
++	if (skb->pkt_type != PACKET_HOST || skb_vlan_tag_present(skb) ||
++	    skb_network_offset(skb) || skb_get_nfct(skb) ||
++	    !netif_is_bridge_port(state->in))
++		return false;
++
++	p = br_port_get_rcu(state->in);
++	if (!p || READ_ONCE(p->state) != BR_STATE_FORWARDING ||
++	    (p->flags & (BR_PORT_LOCKED | BR_PORT_MAB)) ||
++	    br_opt_get(p->br, BROPT_VLAN_ENABLED) || rcu_access_pointer(nf_br_ops))
++		return false;
++	master = p->br->dev;
++	if (!ether_addr_equal(eth_hdr(skb)->h_dest, master->dev_addr))
++		return false;
++#ifdef CONFIG_NET_XGRESS
++	if (rcu_access_pointer(master->tcx_ingress))
++		return false;
++#endif
++#ifdef CONFIG_NETFILTER_INGRESS
++	e = rcu_dereference(master->nf_hooks_ingress);
++	if (e && (e->num_hook_entries != 1 ||
++		  nf_hook_entries_get_hook_ops(e)[0]->hook_ops_type != NF_HOOK_OP_INET_FLOW))
++		return false;
++#endif
++	e = rcu_dereference(net->nf.hooks_bridge[NF_BR_PRE_ROUTING]);
++	if (!e || e->num_hook_entries != 2)
++		return false;
++	ops = nf_hook_entries_get_hook_ops(e);
++	if (ops[0]->hook_ops_type != NF_HOOK_OP_BRIDGE_FLOW ||
++	    ops[1]->hook_ops_type != NF_HOOK_OP_BRIDGE_CT)
++		return false;
++	e = rcu_dereference(net->nf.hooks_bridge[NF_BR_LOCAL_IN]);
++	if (!e || e->num_hook_entries != 1 ||
++	    nf_hook_entries_get_hook_ops(e)[0]->hook_ops_type != NF_HOOK_OP_BRIDGE_CT)
++		return false;
++
++	dst = br_fdb_find_rcu(p->br, eth_hdr(skb)->h_dest, 0);
++	return dst && test_bit(BR_FDB_LOCAL, &dst->flags);
++}
++
+ static unsigned int nf_ct_bridge_pre(void *priv, struct sk_buff *skb,
+ 				     const struct nf_hook_state *state)
+ {
+@@ -358,6 +412,11 @@
+ 		if (nf_ct_br_ip_check(skb))
+ 			goto do_not_track;
+ 
++		if (ip_hdr(skb)->ihl == 5 && !ip_is_fragment(ip_hdr(skb)) &&
++		    (ip_hdr(skb)->protocol == IPPROTO_TCP ||
++		     ip_hdr(skb)->protocol == IPPROTO_UDP) &&
++		    nf_ct_bridge_routed(skb, state))
++			return NF_ACCEPT;
+ 		bridge_state.pf = NFPROTO_IPV4;
+ 		ret = nf_ct_br_defrag4(skb, &bridge_state, offset);
+ 		break;
+@@ -374,6 +433,10 @@
+ 		if (nf_ct_br_ipv6_check(skb))
+ 			goto do_not_track;
+ 
++		if ((ipv6_hdr(skb)->nexthdr == IPPROTO_TCP ||
++		     ipv6_hdr(skb)->nexthdr == IPPROTO_UDP) &&
++		    nf_ct_bridge_routed(skb, state))
++			return NF_ACCEPT;
+ 		bridge_state.pf = NFPROTO_IPV6;
+ 		ret = nf_ct_br_defrag6(skb, &bridge_state, offset);
+ 		break;
+@@ -555,6 +618,9 @@
+ {
+ 	int ret;
+ 
++	if (!skb_get_nfct(skb) && !BR_INPUT_SKB_CB(skb)->frag_max_size)
++		return NF_ACCEPT;
++
+ 	ret = nf_confirm(priv, skb, state);
+ 	if (ret != NF_ACCEPT)
+ 		return ret;
+@@ -566,18 +632,21 @@
+ 	{
+ 		.hook		= nf_ct_bridge_pre,
+ 		.pf		= NFPROTO_BRIDGE,
++		.hook_ops_type	= NF_HOOK_OP_BRIDGE_CT,
+ 		.hooknum	= NF_BR_PRE_ROUTING,
+ 		.priority	= NF_IP_PRI_CONNTRACK,
+ 	},
+ 	{
+ 		.hook		= nf_ct_bridge_in,
+ 		.pf		= NFPROTO_BRIDGE,
++		.hook_ops_type	= NF_HOOK_OP_BRIDGE_CT,
+ 		.hooknum	= NF_BR_LOCAL_IN,
+ 		.priority	= NF_IP_PRI_CONNTRACK_CONFIRM,
+ 	},
+ 	{
+ 		.hook		= nf_ct_bridge_post,
+ 		.pf		= NFPROTO_BRIDGE,
++		.hook_ops_type	= NF_HOOK_OP_BRIDGE_CT,
+ 		.hooknum	= NF_BR_POST_ROUTING,
+ 		.priority	= NF_IP_PRI_CONNTRACK_CONFIRM,
+ 	},
+--- a/net/netfilter/nf_tables_api.c
++++ b/net/netfilter/nf_tables_api.c
+@@ -8923,6 +8923,8 @@
+ 			ops->priv		= &flowtable->data;
+ 			ops->hook		= flowtable->data.type->hook;
+ 			ops->hook_ops_type	= NF_HOOK_OP_NFT_FT;
++			if (flowtable->data.type->family == NFPROTO_INET)
++				ops->hook_ops_type = NF_HOOK_OP_INET_FLOW;
+ 		}
+ 	}
+ 
+@@ -9792,6 +9794,8 @@
+ 			ops->priv		= &flowtable->data;
+ 			ops->hook		= flowtable->data.type->hook;
+ 			ops->hook_ops_type	= NF_HOOK_OP_NFT_FT;
++			if (flowtable->data.type->family == NFPROTO_INET)
++				ops->hook_ops_type = NF_HOOK_OP_INET_FLOW;
+ 			ops->dev		= dev;
+ 			if (nft_register_flowtable_ops(dev_net(dev),
+ 						       flowtable, ops)) {
+--- a/net/netfilter/nfnetlink_hook.c
++++ b/net/netfilter/nfnetlink_hook.c
+@@ -257,6 +257,9 @@
+ 	case NF_HOOK_OP_NFT_FT:
+ 		ret = nfnl_hook_put_nft_ft_info(nlskb, ctx, seq, ops->priv);
+ 		break;
++	case NF_HOOK_OP_BRIDGE_CT:
++	case NF_HOOK_OP_BRIDGE_FLOW:
++	case NF_HOOK_OP_INET_FLOW:
+ 	case NF_HOOK_OP_UNDEFINED:
+ 		break;
+ 	default:

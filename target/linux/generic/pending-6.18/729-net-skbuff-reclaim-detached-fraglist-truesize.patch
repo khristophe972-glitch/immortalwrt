@@ -1,0 +1,78 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] net: skbuff: reclaim detached fraglist truesize on exact unowned split
+
+skb_gro_receive_list() adds each child's truesize onto the head skb.
+After the CVE-2026-22979 fix removed unconditional delta_truesize
+subtraction from skb_segment_list(), detached fraglist members carry
+their own truesize while the head retains the combined charge, inflating
+downstream queue memory accounting (such as mac80211 FQ and split-GSO
+CAKE) by ~1.7x on TCP fraglists and ~1.9x on UDP fraglists.
+
+For ordinary, unowned, linear, unshared, uncloned, non-zerocopy GRO
+fraglists, sum the detached members' truesize during the existing walk
+and subtract it from the head after the last fallible step only when
+detached + SKB_TRUESIZE(skb_end_offset(skb)) matches skb->truesize
+exactly. Socket-owned (skb->sk), destructor-bearing, cloned, shared,
+nonlinear, zero-copy, and non-matching buffers keep the original
+truesize untouched, preserving the CVE-2026-22979 fix.
+
+KUnit cases (net/core/gro_test.c) are not present in this kernel tree and
+are not ported.
+
+---
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -4675,6 +4675,8 @@
+ 	struct sk_buff *list_skb = skb_shinfo(skb)->frag_list;
+ 	unsigned int tnl_hlen = skb_tnl_header_len(skb);
+ 	unsigned int delta_len = 0;
++	u64 detached = 0;
++	bool exact;
+ 	struct sk_buff *tail = NULL;
+ 	struct sk_buff *nskb, *tmp;
+ 	int len_diff, err;
+@@ -4684,6 +4686,13 @@
+ 
+ 	skb_push(skb, -skb_network_offset(skb) + offset);
+ 
++	/* Restrict the correction to ordinary unowned GRO buffers.
++	 * A copy, socket charge, or linearization can change the amount
++	 * originally charged to the head skb.
++	 */
++	exact = !skb->sk && !skb->destructor && !skb_shared(skb) &&
++		!skb_cloned(skb) && !skb_shinfo(skb)->nr_frags && !skb_zcopy(skb);
++
+ 	/* Ensure the head is writeable before touching the shared info */
+ 	err = skb_unclone(skb, GFP_ATOMIC);
+ 	if (err)
+@@ -4697,6 +4706,15 @@
+ 
+ 		DEBUG_NET_WARN_ON_ONCE(nskb->sk);
+ 
++		if (exact) {
++			if (skb_shared(nskb) || skb_cloned(nskb) ||
++			    skb_is_nonlinear(nskb) || nskb->sk ||
++			    nskb->destructor || skb_zcopy(nskb))
++				exact = false;
++			else
++				detached += nskb->truesize;
++		}
++
+ 		err = 0;
+ 		if (skb_shared(nskb)) {
+ 			tmp = skb_clone(nskb, GFP_ATOMIC);
+@@ -4754,6 +4772,14 @@
+ 	    __skb_linearize(skb))
+ 		goto err_linearize;
+ 
++	/* skb_gro_receive_list() charged each member to the head.
++	 * They now carry their own charges. Only undo an exact match
++	 * after the last operation that can fail.
++	 */
++	if (exact && !skb_is_nonlinear(skb) &&
++	    detached + SKB_TRUESIZE(skb_end_offset(skb)) == skb->truesize)
++		skb->truesize -= (unsigned int)detached;
++
+ 	skb_get(skb);
+ 
+ 	return skb;

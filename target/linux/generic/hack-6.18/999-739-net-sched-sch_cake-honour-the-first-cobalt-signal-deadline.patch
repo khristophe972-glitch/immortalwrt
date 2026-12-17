@@ -1,0 +1,52 @@
+net/sched: sch_cake: honour the first COBALT signal deadline
+
+A flow over target starts dropping with its next signalling deadline one
+interval ahead (cobalt_control(now, interval, rec_inv_sqrt)); the schedule
+variable still held the value computed against the previous deadline, so
+the first decision was judged on a stale schedule. Refresh schedule right
+after the new deadline is set; initialise rec_inv_sqrt to the 0 entry of
+inv_sqrt_cache (0xFFFFFFFF, close to 1.0) instead of zero; make cobalt_ecn()
+take a const skb.
+
+From MilkFlint (OddBlueDog/openwrt, milkflint-25.12) patch 760-01 b9,
+commit 81b7464549d6 "net/sched: sch_cake: honour the first COBALT signal
+deadline"; the rwnd_clamp/rtt_track changes of the same commit are not
+ported (they apply to MilkFlint's receive-window clamp, which this fork
+does not carry: cake-wnd 999-723 is mindwolf80's).
+
+Observable: a flow first exceeding target gets its marking/drop judged on
+the fresh deadline (no immediate mark on a stale negative schedule), and
+rec_inv_sqrt starts at the 0 entry rather than 0. Depends on 999-728 for
+inv_sqrt_cache and 999-729 for cobalt_ecn().
+
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -565,6 +565,7 @@
+ static void cobalt_vars_init(struct cobalt_vars *vars)
+ {
+ 	memset(vars, 0, sizeof(*vars));
++	vars->rec_inv_sqrt = inv_sqrt_cache[0];
+ }
+ 
+ /* COBALT marks ECN-capable packets instead of dropping them. Some senders
+@@ -627,7 +628,7 @@
+ 	return max_t(u64, div_u64(target * ramp, 100), 2 * own);
+ }
+ 
+-static u8 cobalt_ecn(struct sk_buff *skb)
++static u8 cobalt_ecn(const struct sk_buff *skb)
+ {
+ 	switch (skb_protocol(skb, true)) {
+ 	case cpu_to_be16(ETH_P_IP):
+@@ -838,6 +839,10 @@
+ 			vars->drop_next = cobalt_control(now,
+ 							 p->interval,
+ 							 vars->rec_inv_sqrt);
++			/* Keep next_due, but don't let an expired idle timeout
++			 * pull this new deadline back to now below.
++			 */
++			schedule = ktime_sub(now, vars->drop_next);
+ 		}
+ 		if (!vars->count)
+ 			vars->count = 1;
