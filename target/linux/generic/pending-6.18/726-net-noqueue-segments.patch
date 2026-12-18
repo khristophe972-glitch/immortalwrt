@@ -9,7 +9,7 @@ Linux 6.18 (netif_tx_owned, IS_ERR_OR_NULL, txq_trans_update(dev, txq)).
 ---
 --- /dev/null
 +++ b/include/net/tx_segments.h
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,24 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +#ifndef _NET_TX_SEGMENTS_H
 +#define _NET_TX_SEGMENTS_H
