@@ -1,0 +1,815 @@
+net/sched: sch_cake: make the cake_mq shared split coherent
+
+The cake_mq rebalance/tin_share series mixed per-instance stale shares,
+a sampling window anchored on the global tick, and a v2 formula that
+could both oscillate and double-reserve the share of light instances.
+
+This patch makes one tick coherent:
+
+ - each instance samples its own served rate and saturation outside the
+   sync lock, with its own interval (rb_last_sample), so rb_rate is not
+   overestimated when an instance misses ticks, and the saturation state
+   of every peer is fresh;
+
+ - the tick winner takes a single activity snapshot into rb_plan_state,
+   classifies all active instances from it (heavy: shaper refusal or
+   served rate above the equal share; light otherwise), bounds the light
+   instances to their own served share + headroom, and publishes a
+   per-instance target (rb_target) for the whole device. num_heavy +
+   num_light equals the raw active count by construction, and the sum of
+   the targets is bounded by the shared rate (v1 no longer collapses to
+   floor when light_sum overflows; v2 no longer keeps light instances at
+   eq while handing their unused share to the heavy ones). An inactive
+   instance gets target 0 and falls back to the equal share when it
+   wakes. A sole active instance keeps the whole line;
+
+ - targets, shared_active_queues and shared_tin_active are published
+   before shared_last_checked with smp_store_release; each instance reads
+   generation, target, active count and tin vector under sync_lock (the
+   same lock as the publisher), so a tick cannot overwrite a target while
+   it is being read, and applies a coherent snapshot. Application remains
+   asynchronous (each instance at its next dequeue), so two instances may
+   briefly apply adjacent ticks; each applied target is a complete
+   snapshot;
+
+ - shared_tin_active and tin_nact_sum both count the winner on a tin
+   only if it actually dequeued from it in the hold window;
+
+ - sync counters sample the winner's own per-instance state (demand row
+   still present), cake_reset/cake_config_replace clear the per-instance
+   sync state, and writing cake_mq/stats also clears demand and the
+   overcommit counters.
+
+Observable fact: with the pre-patch series, overcommit was reported in
+about 20-32 % of ticks during an upload (excess 130-245 Mbit/s depending
+on the capture window) while saturated == demand and the average target
+was the equal share (spare deduced from rate_kbs_sum vs weighted eq was
+~0.7 %). With this patch, overcommit (read in deltas) must stay 0 and
+targets of active instances sum to <= rate_bps; light targets stay below
+eq when a heavy instance exists. The rb_rate sampling no longer depends
+on the tick winner.
+
+No upstream equivalent: fork-only cake_mq rebalance series (999-718..722,
+724). Not built, not flashed.
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -75,6 +75,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/atomic.h>
+ #include <linux/seq_file.h>
++#include <linux/math64.h>
+ #include <linux/netfilter.h>
+ 
+ #if IS_ENABLED(CONFIG_NF_CONNTRACK)
+@@ -391,12 +392,18 @@
+ 	u32		active_queues;
+ 
+ 	/* mesure cake_mq (999-714, lecture seule) */
+-	u64		rb_bytes;	/* octets charges au shaper depuis le dernier tick */
++	u64		rb_bytes;	/* octets charges au shaper depuis le dernier echantillon propre */
+ 	u64		rb_rate;	/* debit servi lisse, octets/s (publie) */
+ 	u64		rb_cap;		/* debit local applique au dernier tick, octets/s */
+-	u32		rb_overlimits;	/* overlimits au dernier tick */
+-	u8		rb_saturated;	/* bridage shaper pendant le dernier intervalle */
++	u64		rb_target;	/* part ciblee publiee par le gagnant du tick */
++	u64		rb_last_sample;	/* date du dernier echantillon propre, ns */
++	u32		rb_overlimits;	/* overlimits au dernier echantillon propre */
++	u8		rb_saturated;	/* bridage shaper au dernier echantillon propre */
+ 	u8		rb_demand;	/* shaper en tete, avec du backlog en file */
++	u8		rb_sampled_demand; /* rb_demand echantillonne au dernier tick propre */
++	u64		rb_plan_light;	/* cap d'une instance legere (plan du tick) */
++	u32		rb_plan_weight;	/* poids d'une instance lourde (plan du tick) */
++	u8		rb_plan_state;	/* 0 inactive, 1 legere, 2 lourde */
+ 
+ 	/* partage des tins (999-715) */
+ 	u64		tin_last_active[CAKE_MAX_TINS];	/* dernier dequeue par tin */
+@@ -2181,6 +2188,78 @@
+ 	return n ? n : 1;
+ }
+ 
++/* Vrai si cette sous-file cake_mq est active au tick courant : backlog en
++ * file, ou activite dans la fenetre (hold ou active_window_ns).
++ */
++static bool cake_mq_queue_active(const struct Qdisc *other_sch,
++				 const struct cake_sched_data *other_priv,
++				 u64 now_ns, u64 active_since, u64 hold)
++{
++	u64 last_active = READ_ONCE(other_priv->last_active);
++
++	if (READ_ONCE(other_sch->q.qlen))
++		return true;
++	if (hold)
++		return last_active && last_active + hold >= now_ns;
++	return last_active > active_since;
++}
++
++/* Echantillonnage propre a chaque instance cake_mq : son debit servi et son
++ * etat de saturation sont calcules a partir de ses propres compteurs et de
++ * son propre intervalle (plus de dt ancre sur le tick global, ni de mesure
++ * reservee au seul gagnant du tick).
++ */
++static void cake_mq_sample_own(struct cake_sched_data *q, struct Qdisc *sch,
++			       ktime_t now)
++{
++	struct cake_sched_config *cfg = q->config;
++	u64 now_ns = ktime_to_ns(now);
++	u64 last = READ_ONCE(q->rb_last_sample);
++	u32 ol = READ_ONCE(sch->qstats.overlimits);
++	u32 mode, ewma_shift, sat_shift;
++	u64 dt, r = 0, cap;
++	bool throttled;
++	u8 demand, sat;
++
++	if (!cfg->is_shared || !q->rate_ns)
++		return;
++
++	if (!last) {
++		WRITE_ONCE(q->rb_last_sample, now_ns);
++		WRITE_ONCE(q->rb_overlimits, ol);
++		q->rb_bytes = 0;
++		WRITE_ONCE(q->rb_demand, 0);
++		WRITE_ONCE(q->rb_sampled_demand, 0);
++		WRITE_ONCE(q->rb_saturated, 0);
++		return;
++	}
++	if (now_ns <= last || now_ns - last < READ_ONCE(g_sync_time_ns))
++		return;
++
++	dt = now_ns - last;
++	mode = READ_ONCE(g_mq_rebalance);
++	ewma_shift = clamp_t(u32, READ_ONCE(g_mq_ewma_shift), 1, 8);
++	sat_shift = clamp_t(u32, READ_ONCE(g_mq_v1_sat_shift), 1, 8);
++	r = mul_u64_u64_div_u64(q->rb_bytes, NSEC_PER_SEC, dt);
++	cap = READ_ONCE(q->rb_cap);
++	if (!cap)
++		cap = READ_ONCE(cfg->rate_bps);
++	throttled = ol != READ_ONCE(q->rb_overlimits);
++	demand = READ_ONCE(q->rb_demand);
++	if (mode == 1)
++		sat = throttled && r >= cap - (cap >> sat_shift);
++	else
++		sat = demand;
++
++	WRITE_ONCE(q->rb_demand, 0);
++	WRITE_ONCE(q->rb_sampled_demand, demand);
++	WRITE_ONCE(q->rb_overlimits, ol);
++	WRITE_ONCE(q->rb_rate, cake_ewma(READ_ONCE(q->rb_rate), r, ewma_shift));
++	WRITE_ONCE(q->rb_saturated, sat);
++	q->rb_bytes = 0;
++	WRITE_ONCE(q->rb_last_sample, now_ns);
++}
++
+ static u32 cake_calc_overhead(struct cake_sched_data *qd, u32 len, u32 off)
+ {
+ 	struct cake_sched_config *q = qd->config;
+@@ -3294,350 +3373,317 @@
+ 	now = ktime_get();
+ 
+ 	if (cfg->is_shared && q->rate_ns) {
+-		u64 last_checked = READ_ONCE(cfg->shared_last_checked);
++		u64 now_ns = ktime_to_ns(now);
++		u64 last_checked_ns = READ_ONCE(cfg->shared_last_checked);
+ 		u32 active_queues = READ_ONCE(cfg->shared_active_queues);
+ 		u32 tin_share = READ_ONCE(g_mq_tin_share);
+-		u64 now_ns = ktime_to_ns(now);
+-		u64 active_since = now_ns - min(now_ns, g_active_window_ns);
++		u64 active_since = now_ns - min(now_ns, READ_ONCE(g_active_window_ns));
+ 		bool won_tick = false;
+ 
+-		if (now - last_checked >= g_sync_time_ns &&
++		cake_mq_sample_own(q, sch, now);
++
++		if (last_checked_ns <= now_ns &&
++		    now_ns - last_checked_ns >= READ_ONCE(g_sync_time_ns) &&
+ 		    spin_trylock(&cfg->sync_lock)) {
+ 			struct net_device *dev = qdisc_dev(sch);
+ 			struct cake_sched_data *other_priv;
+ 			struct Qdisc *other_sch;
++			struct cake_mq_stats *st;
+ 			unsigned int ntx;
+ 			u32 num_active_qs = 1;
+-			u64 other_qlen, other_last_active;
+-			u64 tin_hold = (u64)max_t(u32, READ_ONCE(g_mq_tin_hold), 1) *
+-				       g_sync_time_ns;
+ 			u32 tin_others[CAKE_MAX_TINS] = { 0 };
+ 			u32 mode = READ_ONCE(g_mq_rebalance);
+-			u64 hold = (u64)READ_ONCE(g_mq_active_hold) * g_sync_time_ns;
+-			u32 ewma_shift = clamp_t(u32, READ_ONCE(g_mq_ewma_shift), 1, 8);
++			u64 hold = (u64)READ_ONCE(g_mq_active_hold) *
++				   READ_ONCE(g_sync_time_ns);
++			u64 tin_hold = (u64)max_t(u32, READ_ONCE(g_mq_tin_hold), 1) *
++				       READ_ONCE(g_sync_time_ns);
+ 			u32 head_shift = clamp_t(u32, READ_ONCE(g_mq_v1_headroom_shift), 1, 8);
+-			u32 sat_shift = clamp_t(u32, READ_ONCE(g_mq_v1_sat_shift), 1, 8);
+ 			u32 spare_pct = min_t(u32, READ_ONCE(g_mq_v2_spare_pct), 100);
+ 			u32 flow_weight = READ_ONCE(g_mq_flow_weight);
+-			u32 sum_sat_w = 0;	/* poids cumule des instances saturees */
+-			u64 rate = cfg->rate_bps;
++			u64 rate = READ_ONCE(cfg->rate_bps);
+ 			u64 floor = rate >> 5;
+-			u64 light_sum = 0;	/* v1 : caps reserves par les autres non saturees */
+-			u64 light_rate = 0;	/* v2 : debit servi des autres non saturees */
+-			u64 caps_sum = 0;	/* stats : caps des autres instances actives */
+-			u32 num_light = 0;	/* v2 : autres non saturees */
+-			u32 num_sat = 0;	/* instances saturees, soi comprise */
+-			u64 new_rate = rate;	/* part de cette instance, calculee une fois */
+-			u32 self_w = 1;		/* poids de cette instance quand elle est saturee */
++			u64 eq = rate;
++			u64 spare = 0;
++			u64 light_cap_sum = 0;
++			u64 caps_sum = 0;
++			u64 self_target = rate;
++			u64 sum_heavy_w = 0;
++			u32 num_heavy = 0, num_light = 0;
++			u32 raw_active_qs;
++			u32 i;
+ 
+-			last_checked = cfg->shared_last_checked;
+-			active_queues = cfg->shared_active_queues;
++			last_checked_ns = READ_ONCE(cfg->shared_last_checked);
++			active_queues = READ_ONCE(cfg->shared_active_queues);
+ 
+-			if (now - last_checked >= g_sync_time_ns) {
++			if (last_checked_ns <= now_ns &&
++			    now_ns - last_checked_ns >= READ_ONCE(g_sync_time_ns)) {
+ 				/* Gagnant du tick : seule cette instance incremente
+ 				 * les compteurs par-tick (dont tin_capped).
+ 				 */
+ 				won_tick = true;
++
++				/* Passe 1 : un seul instantane d'activite. L'etat
++				 * est ecrit dans rb_plan_state (0/1) et servira aux
++				 * passes 2 et 3 sans relire qlen/last_active, qui
++				 * peuvent changer sur un autre CPU.
++				 */
++				num_active_qs = 0;
+ 				for (ntx = 0; ntx < cake_mq_queue_count(dev); ntx++) {
+ 					bool active;
+ 
+ 					other_sch = rcu_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
+ 					other_priv = qdisc_priv(other_sch);
+ 
+-					if (other_priv == q)
+-						continue;
+-
+-					other_qlen = READ_ONCE(other_sch->q.qlen);
+-					other_last_active = READ_ONCE(other_priv->last_active);
+-
+-					if (tin_share) {
+-						u32 i;
+-
++					if (other_priv != q && tin_share) {
+ 						for (i = 0; i < q->tin_cnt; i++)
+ 							if (READ_ONCE(other_priv->tin_last_active[i]) +
+-							    tin_hold >= now)
++							    tin_hold >= now_ns)
+ 								tin_others[i]++;
+ 					}
+ 
+-					if (hold)
+-						active = other_qlen ||
+-							 other_last_active + hold >= now;
+-					else
+-						active = other_qlen ||
+-							 other_last_active > active_since;
+-					if (!active)
+-						continue;
+-
+-					num_active_qs++;
+-					caps_sum += READ_ONCE(other_priv->rb_cap);
+-					if (!mode)
+-						continue;
+-
+-					if (READ_ONCE(other_priv->rb_saturated)) {
+-						num_sat++;
+-						sum_sat_w += flow_weight ?
+-							     cake_mq_bulk_flows(other_priv) : 1;
+-					} else {
+-						u64 r = READ_ONCE(other_priv->rb_rate);
+-
+-						num_light++;
+-						light_rate += r;
+-						light_sum += cake_mq_light_cap(r, floor,
+-									       head_shift);
+-					}
++					active = other_priv == q ||
++						 cake_mq_queue_active(other_sch, other_priv,
++								      now_ns, active_since, hold);
++					WRITE_ONCE(other_priv->rb_plan_state, active ? 1 : 0);
++					if (active)
++						num_active_qs++;
+ 				}
+ 
++				raw_active_qs = num_active_qs;
+ 				/* Hysteresis : montee immediate, descente d'au plus
+-				 * g_active_release par tick. active_queues porte ici la
+-				 * derniere valeur publiee. g_active_release = 0 desactive
+-				 * l'hysteresis (valeur instantanee), ce qui donne le bras
+-				 * temoin d'un A/B live.
++				 * g_active_release par tick. Une seule instance
++				 * active garde toujours la ligne entiere.
+ 				 */
+-				if (g_active_release && num_active_qs < active_queues) {
++				if (raw_active_qs == 1)
++					num_active_qs = 1;
++				else if (g_active_release && num_active_qs < active_queues) {
+ 					u32 drop = active_queues - num_active_qs;
+ 
+ 					num_active_qs = active_queues - min(drop, g_active_release);
+ 				}
+ 
+-				/* Mesure servie par cette instance depuis son dernier
+-				 * tick gagne, necessaire au compteur saturated.
+-				 * dt s'ancre sur l'intervalle de tick publie, relu
+-				 * sous le verrou : q->last_checked_active n'a plus
+-				 * d'ecrivain depuis 999-711 et vaut toujours 0, on ne
+-				 * s'y ancre pas. Mesure faite par le seul gagnant du
+-				 * verrou, donc une instance sur 16 par tick.
+-				 */
+-				{
+-					u64 dt = now_ns - last_checked;
+-					u64 cap = q->rb_cap ? q->rb_cap : rate;
+-					u32 ol = sch->qstats.overlimits;
+-					bool throttled = ol != q->rb_overlimits;
+-					u8 demand = READ_ONCE(q->rb_demand);
+-					u64 r = 0;
+-					u8 sat;
+-
+-					if (dt)
+-						r = div64_u64(q->rb_bytes * NSEC_PER_SEC, dt);
+-					if (mode == 1)
+-						/* v1 : bride en servant au plus
+-						 * pres de son cap
+-						 */
+-						sat = throttled &&
+-						      r >= cap - (cap >> sat_shift);
+-					else
+-						/* v2 et amont : le drapeau pose
+-						 * par le refus du shaper, pas
+-						 * l'ancien test sur qlen qui
+-						 * valait toujours vrai ici.
+-						 */
+-						sat = demand;
+-					WRITE_ONCE(q->rb_demand, 0);
+-					if (demand)
+-						atomic64_inc(&g_mq_stats[
+-							!!(cfg->rate_flags & CAKE_FLAG_INGRESS)].demand);
+-					q->rb_bytes = 0;
+-					q->rb_overlimits = ol;
+-					WRITE_ONCE(q->rb_rate, cake_ewma(q->rb_rate, r, ewma_shift));
+-					WRITE_ONCE(q->rb_saturated, sat);
+-				}
++				if (num_active_qs > 1)
++					eq = div64_u64(rate, num_active_qs);
+ 
+-				/* Compteurs (lecture seule). nact compte la valeur
+-				 * publiee APRES hysteresis, pas le bruit brut.
++				/* Passe 2 : classement lourd/leger sur l'etat propre
++				 * de chaque instance active. L'activite vient de
++				 * rb_plan_state, pose par la passe 1 : aucun second
++				 * test qlen/last_active, donc num_heavy + num_light
++				 * == raw_active_qs par construction.
+ 				 */
+-				{
+-					struct cake_mq_stats *st = &g_mq_stats[
+-						!!(cfg->rate_flags & CAKE_FLAG_INGRESS)];
+-
+-					atomic64_inc(&st->syncs);
+-					atomic64_inc(&st->nact[
+-						min_t(u32, num_active_qs, CAKE_MQ_NACT_BINS) - 1]);
+-					if (num_active_qs != q->active_queues)
+-						atomic64_inc(&st->nact_changes);
+-					if (q->rb_saturated)
+-						atomic64_inc(&st->saturated);
+-
+-					/* Part de cette instance, calculee une seule
+-					 * fois : c'est le debit applique plus bas ET la
+-					 * reference de saturation du prochain tick. Les
+-					 * deux sites d'origine de notre 999-714 la
+-					 * recalculaient separement, et le premier la
+-					 * derivait de active_queues relu AVANT
+-					 * l'hysteresis : rb_cap y decrivait alors un tick
+-					 * de retard sur le debit reellement pose.
+-					 */
+-					if (q->rb_saturated) {
+-						u32 w = flow_weight ?
+-							cake_mq_bulk_flows(q) : 1;
+-
+-						num_sat++;
+-						sum_sat_w += w;
+-						self_w = w;
+-					}
+-					new_rate = num_active_qs > 1 ?
+-						div64_u64(rate, num_active_qs) : rate;
+-					if (mode == 1 && num_active_qs > 1) {
+-						if (q->rb_saturated)
+-							/* ce que les non saturees
+-							 * laissent
+-							 */
+-							new_rate = light_sum + floor < rate ?
+-								   div64_u64((rate - light_sum) * self_w,
+-									     sum_sat_w) : floor;
+-						else
+-							new_rate = cake_mq_light_cap(
+-								q->rb_rate, floor,
+-								head_shift);
+-						new_rate = clamp_t(u64, new_rate,
+-								   floor, rate);
+-					} else if (mode == 2 && num_active_qs > 1 &&
+-						   q->rb_saturated) {
+-						/* jamais sous la part egale ;
+-						 * les saturees prennent en plus
+-						 * la part egale que les non
+-						 * saturees n'utilisent pas
++				if (mode && num_active_qs > 1) {
++					for (ntx = 0; ntx < cake_mq_queue_count(dev); ntx++) {
++						bool heavy, sat;
++						u8 state;
++						u64 served, lc;
++
++						other_sch = rcu_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
++						other_priv = qdisc_priv(other_sch);
++						state = READ_ONCE(other_priv->rb_plan_state);
++						if (!state)
++							continue;
++
++						served = READ_ONCE(other_priv->rb_rate);
++						sat = READ_ONCE(other_priv->rb_saturated);
++						/* Une instance qui sert plus que la part
++						 * egale reste lourde meme si le shaper ne
++						 * la refuse plus (pas d'oscillation
++						 * eq -> boost -> eq).
+ 						 */
+-						u64 eq = new_rate;
+-						u64 spare = num_light * eq > light_rate ?
+-							    num_light * eq - light_rate : 0;
+-
+-						spare = div64_u64(spare * spare_pct, 100);
+-						new_rate = min_t(u64,
+-								 eq + div64_u64(spare * self_w, sum_sat_w),
+-								 rate);
+-					}
+-					atomic64_add(new_rate >> 10, &st->rate_kbs_sum);
+-					caps_sum += new_rate;
+-					if (caps_sum > rate) {
+-						atomic64_inc(&st->overcommit);
+-						atomic64_add((caps_sum - rate) >> 10,
+-							     &st->overcommit_kbs_sum);
++						heavy = sat || served > eq;
++						if (heavy) {
++							u32 w = flow_weight ?
++								cake_mq_bulk_flows(other_priv) : 1;
++
++							WRITE_ONCE(other_priv->rb_plan_state, 2);
++							WRITE_ONCE(other_priv->rb_plan_weight, w);
++							num_heavy++;
++							sum_heavy_w += w;
++						} else {
++							lc = cake_mq_light_cap(served, floor,
++									       head_shift);
++							if (lc > eq)
++								lc = eq;
++							WRITE_ONCE(other_priv->rb_plan_light, lc);
++							num_light++;
++							light_cap_sum += lc;
++						}
+ 					}
+-					WRITE_ONCE(q->rb_cap, new_rate);
+ 
+-					if (tin_share) {
+-						u32 i;
++					/* Ce que les legeres n'utilisent pas de leur
++					 * part egale, borne par leurs propres caps.
++					 */
++					if (num_light && num_heavy &&
++					    num_light * eq > light_cap_sum)
++						spare = num_light * eq - light_cap_sum;
++					if (mode == 2)
++						spare = mul_u64_u64_div_u64(spare, spare_pct, 100);
++				}
+ 
+-						for (i = 0; i < q->tin_cnt; i++) {
+-							u32 n = tin_others[i];
++				/* Passe 3 : publication d'une cible par instance
++				 * (0 pour une instance inactive : au reveil, le
++				 * repli applique la part egale courante).
++				 */
++				for (ntx = 0; ntx < cake_mq_queue_count(dev); ntx++) {
++					u8 state;
++					u64 target = 0;
+ 
+-							if (READ_ONCE(q->tin_last_active[i]) +
+-							    tin_hold >= now)
+-								n++;
+-							atomic64_add(n, &st->tin_nact_sum[i]);
++					other_sch = rcu_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
++					other_priv = qdisc_priv(other_sch);
++					state = READ_ONCE(other_priv->rb_plan_state);
++					if (state) {
++						if (!mode || num_active_qs <= 1) {
++							target = eq;
++						} else if (state == 1) {
++							target = READ_ONCE(other_priv->rb_plan_light);
++						} else {
++							u64 w = READ_ONCE(other_priv->rb_plan_weight);
++
++							target = eq;
++							if (sum_heavy_w && w)
++								target += mul_u64_u64_div_u64(
++									spare, w, sum_heavy_w);
++							if (target > rate)
++								target = rate;
+ 						}
+ 					}
++					WRITE_ONCE(other_priv->rb_target, target);
++					caps_sum += target;
++					if (other_priv == q)
++						self_target = target;
++				}
++
++				/* Compteurs (lecture seule). */
++				st = &g_mq_stats[!!(cfg->rate_flags & CAKE_FLAG_INGRESS)];
++				atomic64_inc(&st->syncs);
++				atomic64_inc(&st->nact[
++					min_t(u32, num_active_qs, CAKE_MQ_NACT_BINS) - 1]);
++				if (num_active_qs != q->active_queues)
++					atomic64_inc(&st->nact_changes);
++				if (READ_ONCE(q->rb_saturated))
++					atomic64_inc(&st->saturated);
++				if (READ_ONCE(q->rb_sampled_demand))
++					atomic64_inc(&st->demand);
++				atomic64_add(self_target >> 10, &st->rate_kbs_sum);
++				if (caps_sum > rate) {
++					atomic64_inc(&st->overcommit);
++					atomic64_add((caps_sum - rate) >> 10,
++						     &st->overcommit_kbs_sum);
+ 				}
+ 
+-				WRITE_ONCE(cfg->shared_last_checked, now);
+ 				WRITE_ONCE(cfg->shared_active_queues, num_active_qs);
+ 				if (tin_share) {
+-					u32 i;
++					for (i = 0; i < q->tin_cnt; i++) {
++						u32 n = tin_others[i];
+ 
+-					for (i = 0; i < q->tin_cnt; i++)
+-						WRITE_ONCE(cfg->shared_tin_active[i],
+-							   tin_others[i] + 1);
++						if (READ_ONCE(q->tin_last_active[i]) +
++						    tin_hold >= now_ns)
++							n++;
++						atomic64_add(n, &st->tin_nact_sum[i]);
++						WRITE_ONCE(cfg->shared_tin_active[i], n);
++					}
+ 				}
+-				active_queues = num_active_qs;
++				/* Publication : les donnees ci-dessus sont visibles
++				 * avant l'horodatage (acquire cote lecteurs).
++				 */
++				smp_store_release(&cfg->shared_last_checked, now_ns);
+ 			}
+ 
+ 			spin_unlock(&cfg->sync_lock);
+ 		}
+ 
+-		/* Rebalance : la part par instance change a chaque tick, meme a
+-		 * compte d'instances constant, alors que la garde "le compte a
+-		 * change" (999-714) ne republierait le debit qu'aux transitions
+-		 * du compte -- le water-filling resterait alors inerte entre
+-		 * deux transitions. En mode rebalance on repasse donc une fois
+-		 * par tick, comme le mode tin_share le fait deja.
++		/* Application de la part publiee. La generation, la cible et
++		 * le vecteur de tins sont lus sous sync_lock, le meme verrou
++		 * que la publication : un tick ne peut pas ecraser ces champs
++		 * pendant leur lecture. L'application reste asynchrone (chaque
++		 * instance a son prochain dequeue) : deux instances peuvent
++		 * appliquer deux ticks adjacents pendant un court instant,
++		 * mais chaque cible appliquee est celle d'un instantane
++		 * complet et coherent.
+ 		 */
+-		if ((tin_share || READ_ONCE(g_mq_rebalance)) ?
+-		    q->last_synced_tick != READ_ONCE(cfg->shared_last_checked) :
+-		    q->active_queues != active_queues) {
+-			/* Part de CETTE instance. rb_cap est un champ par
+-			 * instance : le gagnant du tick vient d'y ecrire sa part
+-			 * fraiche, donc pour lui la lecture est a jour ; une
+-			 * instance qui n'a pas gagne le tick y relit le taux
+-			 * calcule lors de SON dernier gain, et l'agregat peut
+-			 * deriver jusqu'a son prochain gain -- limite connue des
+-			 * modes 1 et 2. En mode 0, rb_cap n'est que le partage
+-			 * egal, et le bloc ne se declenche qu'au changement du
+-			 * compte : la valeur peut dater d'un tick anterieur, donc
+-			 * on la recalcule frais, comme avant 999-718, pour rester
+-			 * identique a la serie precedente. rb_cap = 0 (instance
+-			 * qui n'a jamais gagne un tick) tombe dans le meme cas.
+-			 */
+-			u64 new_rate = READ_ONCE(q->rb_cap);
+-
+-			if (!READ_ONCE(g_mq_rebalance) || !new_rate)
+-				new_rate = active_queues > 1 ?
+-					div64_u64(cfg->rate_bps, active_queues) :
+-					cfg->rate_bps;
+-
+-			if (tin_share && new_rate < cfg->rate_bps) {
+-				u32 i, tin_cap = min_t(u32, READ_ONCE(g_mq_tin_cap), 100);
+-				u64 cap = div64_u64(new_rate * (u64)tin_cap, 100);
+-				u32 capped_mask = 0;
+-
+-				/* seuils de tin sur le debit global, chacun divise
+-				 * par le nombre d'instances qui portent ce tin ; le
+-				 * shaper d'instance garde sa part locale, donc le
+-				 * cap agrege est inchange.
+-				 */
+-				cake_configure_rates(sch, cfg->rate_bps, true);
+-				for (i = 0; i < q->tin_cnt; i++) {
+-					struct cake_tin_data *b = &q->tins[i];
+-					u32 n = READ_ONCE(cfg->shared_tin_active[i]);
+-					u64 thr = b->tin_rate_bps;
+-
+-					if (!thr)
+-						continue;
+-					if (n > 1)
+-						thr = div_u64(thr, n);
+-					/* tin_cap : un tin limite (seuil sous le
+-					 * debit plein) ne depasse jamais tin_cap %
+-					 * du debit de l'instance ; le tin plein
+-					 * debit (best effort) est laisse tel quel.
+-					 */
+-					if (tin_cap && b->tin_rate_bps < cfg->rate_bps &&
+-					    thr > cap) {
+-						thr = cap;
+-						capped_mask |= BIT(i);
++		{
++			u64 tick = READ_ONCE(cfg->shared_last_checked);
++			u32 act = READ_ONCE(cfg->shared_active_queues);
++			bool need = (tin_share || READ_ONCE(g_mq_rebalance)) ?
++				q->last_synced_tick != tick : q->active_queues != act;
++
++			if (need && spin_trylock(&cfg->sync_lock)) {
++				u32 tin_vec[CAKE_MAX_TINS];
++				u64 new_rate = 0;
++				u64 rate_bps = READ_ONCE(cfg->rate_bps);
++				u32 j;
++
++				tick = READ_ONCE(cfg->shared_last_checked);
++				act = READ_ONCE(cfg->shared_active_queues);
++				need = (tin_share || READ_ONCE(g_mq_rebalance)) ?
++					q->last_synced_tick != tick :
++					q->active_queues != act;
++				if (need) {
++					new_rate = READ_ONCE(q->rb_target);
++					if (tin_share) {
++						for (j = 0; j < CAKE_MAX_TINS; j++)
++							tin_vec[j] = READ_ONCE(cfg->shared_tin_active[j]);
+ 					}
+-					/* rate 0 = tin non shappe : ne pas y tomber */
+-					if (!thr)
+-						continue;
+-					if (thr != b->tin_rate_bps) {
+-						cake_set_rate(b, thr, 0, 0, 0);
+-						/* the L4S ramp judges at the tin's
+-						 * new rate (cake_l4s_mark())
++				}
++				spin_unlock(&cfg->sync_lock);
++
++				if (need) {
++					if (!READ_ONCE(g_mq_rebalance) || !new_rate)
++						new_rate = act > 1 ?
++							div64_u64(rate_bps, act) : rate_bps;
++
++					if (tin_share && new_rate < rate_bps) {
++						u32 i, tin_cap = min_t(u32, READ_ONCE(g_mq_tin_cap), 100);
++						u64 cap = div64_u64(new_rate * (u64)tin_cap, 100);
++						u32 capped_mask = 0;
++
++						cake_configure_rates(sch, rate_bps, true);
++						for (i = 0; i < q->tin_cnt; i++) {
++							struct cake_tin_data *b = &q->tins[i];
++							u32 n = tin_vec[i];
++							u64 thr = b->tin_rate_bps;
++
++							if (!thr)
++								continue;
++							if (n > 1)
++								thr = div_u64(thr, n);
++							if (tin_cap && b->tin_rate_bps < rate_bps &&
++							    thr > cap) {
++								thr = cap;
++								capped_mask |= BIT(i);
++							}
++							if (!thr)
++								continue;
++							if (thr != b->tin_rate_bps) {
++								cake_set_rate(b, thr, 0, 0, 0);
++								b->cparams.share_mtu_time =
++									((u64)psched_mtu(qdisc_dev(sch)) *
++									 b->tin_rate_ns) >> b->tin_rate_shft;
++							}
++						}
++						cake_mq_set_shaper_rate(q, new_rate);
++
++						/* Compteur de tendance : compte chez le
++						 * gagnant seulement, avec sa propre part ;
++						 * ce n'est pas la somme par instance.
+ 						 */
+-						b->cparams.share_mtu_time =
+-							((u64)psched_mtu(qdisc_dev(sch)) *
+-							 b->tin_rate_ns) >> b->tin_rate_shft;
++						if (won_tick && capped_mask) {
++							struct cake_mq_stats *st2 = &g_mq_stats[
++								!!(cfg->rate_flags & CAKE_FLAG_INGRESS)];
++
++							for (i = 0; i < q->tin_cnt; i++)
++								if (capped_mask & BIT(i))
++									atomic64_inc(&st2->tin_capped[i]);
++						}
++					} else {
++						cake_configure_rates(sch, new_rate, true);
+ 					}
+-				}
+-				cake_mq_set_shaper_rate(q, new_rate);
+ 
+-				/* Un seul incremental par tick. capped_mask est
+-				 * identique sur toutes les instances (meme cap, memes
+-				 * seuils globaux, meme vecteur partage), donc compter
+-				 * chez le seul gagnant du tick donne exactement une
+-				 * incrementation par sync, sans verrou supplementaire.
+-				 */
+-				if (won_tick && capped_mask) {
+-					struct cake_mq_stats *st = &g_mq_stats[
+-						!!(cfg->rate_flags & CAKE_FLAG_INGRESS)];
+-
+-					for (i = 0; i < q->tin_cnt; i++)
+-						if (capped_mask & BIT(i))
+-							atomic64_inc(&st->tin_capped[i]);
++					WRITE_ONCE(q->rb_cap, new_rate);
++					q->active_queues = act;
++					q->last_synced_tick = tick;
+ 				}
+-			} else {
+-				cake_configure_rates(sch, new_rate, true);
+ 			}
+-
+-			q->active_queues = active_queues;
+-			q->last_synced_tick = READ_ONCE(cfg->shared_last_checked);
+ 		}
+ 	}
+ 
+@@ -3955,6 +4001,21 @@
+ 	memset(q->dscp_memo, 0, sizeof(q->dscp_memo));
+ 	q->mq_bulk_due = 0;
+ 	q->mq_bulk_next = 0;
++	for (c = 0; c < CAKE_MAX_TINS; c++)
++		WRITE_ONCE(q->tin_last_active[c], 0);
++	q->rb_bytes = 0;
++	q->rb_rate = 0;
++	q->rb_cap = 0;
++	q->rb_target = 0;
++	q->rb_last_sample = 0;
++	q->rb_overlimits = 0;
++	q->rb_saturated = 0;
++	q->rb_demand = 0;
++	q->rb_sampled_demand = 0;
++	q->rb_plan_light = 0;
++	q->rb_plan_weight = 0;
++	q->rb_plan_state = 0;
++	q->last_synced_tick = READ_ONCE(q->config->shared_last_checked);
+ }
+ 
+ static const struct nla_policy cake_policy[TCA_CAKE_MAX + 1] = {
+@@ -4590,8 +4651,22 @@
+ 	struct cake_sched_data *qd = qdisc_priv(sch);
+ 
+ 	qd->config = cfg;
+-	if (cfg->is_shared)
++	if (cfg->is_shared) {
+ 		qd->active_queues = READ_ONCE(cfg->shared_active_queues);
++		qd->last_synced_tick = READ_ONCE(cfg->shared_last_checked);
++		qd->rb_rate = 0;
++		qd->rb_bytes = 0;
++		qd->rb_cap = 0;
++		qd->rb_target = 0;
++		qd->rb_last_sample = 0;
++		qd->rb_overlimits = 0;
++		qd->rb_demand = 0;
++		qd->rb_sampled_demand = 0;
++		qd->rb_saturated = 0;
++		qd->rb_plan_light = 0;
++		qd->rb_plan_weight = 0;
++		qd->rb_plan_state = 0;
++	}
+ 	cake_reconfigure(sch);
+ }
+ 
+@@ -5103,7 +5178,10 @@
+ 			atomic64_set(&st->nact[i], 0);
+ 		atomic64_set(&st->nact_changes, 0);
+ 		atomic64_set(&st->saturated, 0);
++		atomic64_set(&st->demand, 0);
+ 		atomic64_set(&st->rate_kbs_sum, 0);
++		atomic64_set(&st->overcommit, 0);
++		atomic64_set(&st->overcommit_kbs_sum, 0);
+ 		for (i = 0; i < CAKE_MAX_TINS; i++)
+ 			atomic64_set(&st->tin_nact_sum[i], 0);
+ 		for (i = 0; i < CAKE_MAX_TINS; i++)
