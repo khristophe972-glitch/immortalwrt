@@ -1,0 +1,3669 @@
+net/sched: sch_cake: add MilkFlint rtt_track, rtt_interval and rwnd_clamp
+
+Port the MilkFlint receive-window clamp series and its per-connection RTT
+tracking onto the fork's sch_cake.c (6.18.66 after 999-711..740).
+
+From MilkFlint patch 760-01 b8/b9 (OddBlueDog/openwrt, milkflint-25.12):
+rtt_track (b06bbc9af79f), rtt_interval (a583f643de9c, a24e2ef93cdc) and
+rwnd_clamp (6fe7c557f473, 98b108a268d0, d4c0581aee4c, c6a383a448ad,
+3203a7c711ce, 9d44d918366c), plus the b9 fixes 81b7464549d6 (COBALT part
+already carried by 999-739), a3d3aa6130fb, c02a568a051e, 5a275f5d3ee9 and
+6174485eb28b.
+
+What it does:
+ - rtt_track (default 0): a 4096-slot connection table measures each TCP
+   connection's WAN and LAN round trips from TCP timestamps/handshake and
+   emits them through rtt_conns/rtt_stats. rtt_wan names up to four WAN
+   devices whose CAKEs are measured;
+ - rtt_interval (default 0, 0..1000 percent): each flow's COBALT interval
+   derives from its own loop (WAN + LAN RTT, times the percent, plus the
+   target), never longer than the tin's interval;
+ - rwnd_clamp (default 0, 1..4 ms): at a WAN download CAKE, the ACKs sent
+   back by the upload CAKE get their receive window lowered to what the
+   connection's measured RTT and served rate need, with that standing
+   queue allowance; a sender that ignores CE marks or opens in slow start
+   is bounded the same way. rtt_wan must still name the WAN device.
+
+Adapted to the fork:
+ - cake_rwnd_mq_busy() reads the fork's applied share (q->rb_cap and
+   q->config->rate_bps) instead of MilkFlint's q->synced_rate and
+   cake_mq_share_moved(), keeping the same 1/256 resync band meaning;
+ - cake_tcp_timestamp(), used by the rtt option parser and absent from the
+   fork base, is carried from the same MilkFlint source;
+ - the existing cake-wnd (999-723) and the 999-711..740 series are kept
+   unchanged; no qdisc configuration or live parameter is changed by this
+   patch.
+
+Off by default: rtt_track=0, rtt_interval=0 and rwnd_clamp=0 gate every
+functional branch behind static keys; the packet path only pays the
+unconditional cb marking and zeroing in cake_rtt_mark_skb() and
+flow_queue_add(), with no functional effect until a user enables them.
+Note on coexistence: cake-wnd (999-723) and rwnd_clamp are independent
+mechanisms with separate edge tables (cake_wnd_tbl vs rw_home/right_edge);
+do not enable both at once without review, since cake_wnd_clamp() runs
+before cake_rtt_enqueue_skb() and would change the window rtt_parse()
+sees.
+
+Observable fact: with rtt_track=1 and
+rtt_wan=eth1, rtt_stats reports non-zero conns/slots and rtt_conns lists
+connections with wan_us/lan_us; with rtt_interval=200, rtt_stats adds
+iv_short/iv_long/iv_mean_us; with rwnd_clamp=1, rwnd_stats counts
+acks/rewritten/start/tighten (and clamp in rtt_conns becomes non-zero).
+With all parameters left at 0, rtt_stats/rwnd_stats stay at zero and no
+window is rewritten.
+
+---
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -77,6 +77,13 @@
+ #include <linux/seq_file.h>
+ #include <linux/math64.h>
+ #include <linux/netfilter.h>
++#include <linux/bitfield.h>
++#include <linux/hash.h>
++#include <linux/jump_label.h>
++#include <linux/percpu.h>
++#include <linux/random.h>
++#include <linux/siphash.h>
++#include <linux/sort.h>
+ 
+ #if IS_ENABLED(CONFIG_NF_CONNTRACK)
+ #include <net/netfilter/nf_conntrack_core.h>
+@@ -210,10 +217,11 @@
+ 	ktime_t	drop_next;
+ 	ktime_t	blue_timer;
+ 	u32     p_drop;
+-	bool	dropping;
+-	bool    ecn_marked;
++	bool	dropping:1;
++	bool    ecn_marked:1;
++	bool	ecn_ignored:1;
+ 	u8	ecn_strikes;
+-	bool	ecn_ignored;
++	u16	own_rtt;
+ };
+ 
+ enum {
+@@ -236,7 +244,7 @@
+ 	u16		  dsthost;
+ 	u8		  set;
+ 	u8		  pure_acks; /* queued, for cake_ack_filter() */
+-}; /* please try to keep this structure <= 64 bytes */
++}; /* please try to keep this structure <= 80 bytes */
+ 
+ struct cake_host {
+ 	u32 srchost_tag;
+@@ -333,6 +341,8 @@
+ 	u8		is_shared;
+ };
+ 
++#define CAKE_RTT_WAN_MAX	4	/* rtt_wan's names */
++
+ struct cake_sched_data {
+ 	struct tcf_proto __rcu *filter_list; /* optional external classifier */
+ 	struct tcf_block *block;
+@@ -408,6 +418,12 @@
+ 	/* partage des tins (999-715) */
+ 	u64		tin_last_active[CAKE_MAX_TINS];	/* dernier dequeue par tin */
+ 	u64		last_synced_tick;		/* dernier tick applique */
++
++	/* rtt_wan as resolved for this qdisc: cake_rtt_way() */
++	bool		rtt_up;		/* its device is named: the upload side */
++	u8		rtt_n;
++	u32		rtt_seq;	/* cake_rtt_wan_seq resolved; 0: none */
++	int		rtt_iif[CAKE_RTT_WAN_MAX];	/* the named devices' ifindex */
+ };
+ 
+ enum {
+@@ -427,8 +443,12 @@
+ struct cobalt_skb_cb {
+ 	ktime_t enqueue_time;
+ 	u32     adjusted_len;
+-	bool	pure_ack;	/* counted in its flow's pure_acks */
+-};
++	u8	pure_ack:1;	/* counted in its flow's pure_acks */
++	u8	rtt:7;		/* CAKE_RTT_CB_*: what cake_rtt_dequeue() notes */
++	u8	rtt_gen;	/* the generation of ... */
++	u16	rtt_slot;	/* ... the connection's slot in the table */
++	u32	rtt_token;	/* the TSval, or the SYN's sequence number + 1 */
++} __packed __aligned(4);
+ 
+ static u64 us_to_ns(u64 us)
+ {
+@@ -744,6 +764,35 @@
+ 	cobalt_set_count(vars, to);
+ }
+ 
++/* rtt_interval: a flow's own COBALT interval, from its round trip.
++ * The percent is applied to the connection's WAN and LAN round trips together
++ * (cake_rtt_filter()), plus CAKE's target. At least twice the target and never
++ * longer than the tin's interval. See MilkFlint rtt_interval.
++ */
++#define CAKE_OWN_RTT_SHIFT	12	/* own_rtt's unit, ns: 4.096 us */
++#define CAKE_RTT_IV_MAX		1000	/* rtt_interval's largest, percent */
++static unsigned int rtt_interval __read_mostly;
++/* rtt_interval and rtt_track both on: cake_rtt_iv_sync() */
++static DEFINE_STATIC_KEY_FALSE(cake_rtt_iv_on);
++
++static u64 cobalt_own_interval(u16 own_rtt, u64 interval, u64 target)
++{
++	u64 part = (u64)own_rtt << CAKE_OWN_RTT_SHIFT;
++
++	return min(interval, target + max(part, target));
++}
++
++static u64 cobalt_over_from(const struct cobalt_params *p, u32 bulk_flows)
++{
++	return max3(p->target, p->mtu_time * bulk_flows * 2, p->mtu_time * 4);
++}
++
++static bool cake_tcp_timestamp(const u8 *opt)
++{
++	return get_unaligned_be32(opt) == (TCPOPT_NOP << 24 | TCPOPT_NOP << 16 |
++					   TCPOPT_TIMESTAMP << 8 | TCPOLEN_TIMESTAMP);
++}
++
+ /* Call this when a packet had to be dropped due to queue overflow.  Returns
+  * true if the BLUE state was quiescent before but active after this call.
+  */
+@@ -773,7 +822,7 @@
+  */
+ static bool cobalt_queue_empty(struct cobalt_vars *vars,
+ 			       struct cobalt_params *p,
+-			       ktime_t now)
++			       ktime_t now, u32 bulk_flows)
+ {
+ 	bool down = false;
+ 
+@@ -789,10 +838,16 @@
+ 	vars->dropping = false;
+ 
+ 	if (vars->count && ktime_to_ns(ktime_sub(now, vars->drop_next)) >= 0) {
++		u64 interval = p->interval;
++
++		/* the same as cobalt_should_drop() steps it by */
++		if (static_branch_unlikely(&cake_rtt_iv_on) && vars->own_rtt)
++			interval = cobalt_own_interval(vars->own_rtt, interval,
++						       cobalt_over_from(p, bulk_flows));
+ 		vars->count--;
+ 		cobalt_invsqrt(vars);
+ 		vars->drop_next = cobalt_control(vars->drop_next,
+-						 p->interval,
++						 interval,
+ 						 vars->rec_inv_sqrt);
+ 	}
+ 	if (!vars->count)
+@@ -814,7 +869,7 @@
+ 	enum skb_drop_reason reason = SKB_NOT_DROPPED_YET;
+ 	bool next_due, over_target;
+ 	ktime_t schedule;
+-	u64 sojourn;
++	u64 sojourn, interval = p->interval;
+ 
+ /* The 'schedule' variable records, in its sign, whether 'now' is before or
+  * after 'drop_next'.  This allows 'drop_next' to be updated before the next
+@@ -838,13 +893,18 @@
+ 		      sojourn > p->mtu_time * 4;
+ 	next_due = vars->count && ktime_to_ns(schedule) >= 0;
+ 
++	/* the flow's own, over the least wait that counts as over target */
++	if (static_branch_unlikely(&cake_rtt_iv_on) && vars->own_rtt)
++		interval = cobalt_own_interval(vars->own_rtt, interval,
++					       cobalt_over_from(p, bulk_flows));
++
+ 	vars->ecn_marked = false;
+ 
+ 	if (over_target) {
+ 		if (!vars->dropping) {
+ 			vars->dropping = true;
+ 			vars->drop_next = cobalt_control(now,
+-							 p->interval,
++							 interval,
+ 							 vars->rec_inv_sqrt);
+ 			/* Keep next_due, but don't let an expired idle timeout
+ 			 * pull this new deadline back to now below.
+@@ -898,14 +958,14 @@
+ 			vars->count--;
+ 		cobalt_invsqrt(vars);
+ 		vars->drop_next = cobalt_control(vars->drop_next,
+-						 p->interval,
++						 interval,
+ 						 vars->rec_inv_sqrt);
+ 		schedule = ktime_sub(now, vars->drop_next);
+ 	} else {
+ 		if (next_due && vars->count > 64 &&
+-		    ktime_to_ns(schedule) > 32ULL * reciprocal_scale(p->interval,
++		    ktime_to_ns(schedule) > 32ULL * reciprocal_scale(interval,
+ 								     vars->rec_inv_sqrt)) {
+-			cobalt_decay_jump(vars, p->interval, ktime_to_ns(schedule));
++			cobalt_decay_jump(vars, interval, ktime_to_ns(schedule));
+ 			schedule = ktime_sub(now, vars->drop_next);
+ 			next_due = vars->count && ktime_to_ns(schedule) >= 0;
+ 		}
+@@ -913,7 +973,7 @@
+ 			vars->count--;
+ 			cobalt_invsqrt(vars);
+ 			vars->drop_next = cobalt_control(vars->drop_next,
+-							 p->interval,
++							 interval,
+ 							 vars->rec_inv_sqrt);
+ 			schedule = ktime_sub(now, vars->drop_next);
+ 			next_due = vars->count && ktime_to_ns(schedule) >= 0;
+@@ -1636,6 +1696,8 @@
+ 		flow->tail->next = skb;
+ 	flow->tail = skb;
+ 	skb->next = NULL;
++	get_cobalt_cb(skb)->pure_ack = false;
++	get_cobalt_cb(skb)->rtt = 0;
+ }
+ 
+ static struct iphdr *cake_get_iphdr(const struct sk_buff *skb,
+@@ -2485,6 +2547,8 @@
+ 	cake_heap_build_tins(q, q->tin_cnt);
+ }
+ 
++static void cake_rwnd_dropped(const struct sk_buff *skb);
++
+ static unsigned int cake_drop(struct Qdisc *sch, struct sk_buff **to_free)
+ {
+ 	struct cake_sched_data *q = qdisc_priv(sch);
+@@ -2545,6 +2609,8 @@
+ 	if (q->config->rate_flags & CAKE_FLAG_INGRESS)
+ 		cake_advance_shaper(q, b, skb, now, true);
+ 
++	if (get_cobalt_cb(skb)->rtt)
++		cake_rwnd_dropped(skb);
+ 	qdisc_drop_reason(skb, sch, to_free, SKB_DROP_REASON_QDISC_OVERLIMIT);
+ 	sch->q.qlen--;
+ 
+@@ -2644,6 +2710,3272 @@
+ #endif
+ }
+ 
++#define CAKE_RTT_WAYS		8	/* a bucket's keys: one cache line */
++#define CAKE_RTT_BUCKETS	512
++#define CAKE_RTT_SLOTS		(CAKE_RTT_WAYS * CAKE_RTT_BUCKETS)
++#define CAKE_RTT_SLOT_BITS	12	/* the slot in the cb, the table's epoch above */
++#define CAKE_RTT_FREE		0	/* a key's hash: no connection */
++#define CAKE_RTT_BUSY		1	/* being claimed: cake_rtt_take() */
++#define CAKE_RTT_ECHO_US	1000000	/* an echo later than this is no sample */
++#define CAKE_RTT_BIN_MS		5000	/* the min filter's bins: cake_rtt_filter() */
++#define CAKE_RTT_SHORT_MS	1000	/* idle, one way or closing: may go */
++#define CAKE_RTT_IDLE_MS	10000	/* idle, any other: may go */
++#define CAKE_RTT_NONE		U32_MAX	/* a bin without a sample */
++#define CAKE_RTT_NO_WS		0xff	/* no window scale option */
++#define CAKE_RTT_SKEW_MS	1000	/* a time this far ahead: another CPU's, a moment later */
++#define CAKE_RTT_FRESH_MS	2000	/* an echo whose end said nothing for longer is no sample */
++#define CAKE_RTT_TS_STALE_MS	1000	/* a TSval behind one this old is no overtaking */
++#define CAKE_RTT_TS_SLACK_MS	1000	/* how far ahead a TSval may be: cake_rtt_ts_new() */
++#define CAKE_RTT_HS_DATA	4096	/* how much a SYN's acknowledgement may take with it */
++#define CAKE_RTT_ACK_WIN	(1U << 25)	/* what the far end may have yet to acknowledge */
++
++/* An end's own flags, in its half: the enqueue's (the dequeue has weak) */
++enum {
++	CAKE_RTT_E_TS	= BIT(0),	/* its packets carry timestamps */
++	CAKE_RTT_E_HS	= BIT(1),	/* it has answered the other end's SYN */
++	CAKE_RTT_E_ECHOED = BIT(2),	/* echoed holds a pend it answered */
++	CAKE_RTT_E_ACK	= BIT(3),	/* home: it has sent an ACK, rcv is its */
++};
++
++/* An end's SYN (or SYN-ACK) as its half's syn word keeps it: written once,
++ * from the first, never after (cake_rtt_syn())
++ */
++#define CAKE_RTT_SYN_SEEN	BIT(31)	/* there is one */
++#define CAKE_RTT_SYN_OPEN	BIT(30)	/* a SYN: the end opened the connection */
++#define CAKE_RTT_SYN_SIG	BIT(29)	/* with TCP-MD5 or TCP-AO */
++#define CAKE_RTT_SYN_TS		BIT(28)	/* with a timestamp */
++#define CAKE_RTT_SYN_WS(w)	((w) >> 16 & 0xf)	/* its window scale; 0xf: none */
++#define CAKE_RTT_SYN_MSS(w)	((w) & 0xffff)	/* its MSS; 0: none */
++#define CAKE_RTT_WS_UNKNOWN	(-1)	/* cake_rtt_wscale(): not known */
++
++/* A connection's flags as cake_rtt_flags() gives them (and rtt_conns, in
++ * hex): what later users can rely on
++ */
++enum {
++	CAKE_RTT_F_HOME_SYN	= BIT(0),	/* the home end's SYN or SYN-ACK seen:
++						 * its window scale and MSS known
++						 */
++	CAKE_RTT_F_FAR_SYN	= BIT(1),	/* the far end's, likewise */
++	CAKE_RTT_F_HOME_OPENED	= BIT(2),	/* the home end sent the SYN */
++	CAKE_RTT_F_TS		= BIT(3),	/* both ends send TCP timestamps */
++	CAKE_RTT_F_HS_ONLY	= BIT(4),	/* a handshake seen and no timestamps:
++						 * the round trips are the handshake's
++						 */
++	CAKE_RTT_F_SIG		= BIT(5),	/* TCP-MD5 or TCP-AO: its header can't change */
++	CAKE_RTT_F_CLOSING	= BIT(6),	/* a FIN or a RST seen */
++	CAKE_RTT_F_V6		= BIT(7),	/* IPv6 (or 6in4) */
++	CAKE_RTT_F_FAR_SEEN	= BIT(8),	/* packets both ways */
++	CAKE_RTT_F_MIDWAY	= BIT(9),	/* no handshake seen: found after it */
++	CAKE_RTT_F_NOSIG	= BIT(10),	/* known to have no TCP-MD5 nor TCP-AO:
++						 * both SYNs seen, neither with one
++						 */
++};
++
++/* One end's half of a connection (see above for who writes it). It is the
++ * slot's current connection's while gen is the generation in the slot's
++ * key; until its instance resets it, it is the last one's.
++ */
++struct cake_rtt_end {
++	u64	pend;		/* its SYN, or a TSval, awaiting the other end's
++				 * answer: cake_rtt_stamp()
++				 */
++	u64	last;		/* the latest TSval its packets left CAKE with, the
++				 * generation and when: cake_rtt_last(); 0: none
++				 */
++	u32	echoed;		/* the other end's last pend it answered (E_ECHOED) */
++	u32	cur;		/* the min filter's least sample (us) in at's bin */
++	u32	prev;		/* and in the bin before; CAKE_RTT_NONE: none */
++	u32	at;		/* ms of the newest sample: cake_rtt_when(); 0: none */
++	u32	n;		/* samples taken */
++	u32	seen;		/* ms of its last packet: cake_rtt_when(); 0: none */
++	u32	syn;		/* its SYN or SYN-ACK: CAKE_RTT_SYN_*, written once */
++	union {
++		struct {
++			u32	snd;	/* home: highest sequence + length */
++			u32	rcv;	/* home: highest ACK */
++		};
++		struct {
++			u32	first_ms;    /* far: first WAN echo this interval */
++			u16	excess_min;  /* minimum excess, us, saturated */
++			u8	excess_n;    /* accepted echoes, up to two */
++			u8	wan_marks;   /* CAKE_WAN_* */
++		};
++	};
++	u16	owner;		/* the instance writing this half: cake_rtt_tag() */
++	u8	flags;		/* CAKE_RTT_E_*: the enqueue's */
++	u8	gen;		/* the claim it was last reset for */
++	u8	weak;		/* the dequeue's: its pend is a pure ACK's */
++	u8	fin;		/* it sent a FIN or a RST: set, never cleared */
++	u8	sig;		/* TCP-MD5 (kind 19) or TCP-AO (29): likewise */
++	bool	v6;		/* home: IPv6 (or 6in4) */
++	union {
++		u32	right_edge;	/* home: the highest ACK + window it
++					 * advertised (receive window, later)
++					 */
++		u32	clamp;		/* far: bytes the home end's window is
++					 * held to (receive window, later)
++					 */
++	};
++};
++
++static_assert(sizeof(struct cake_rtt_end) <= 64, "a half is one cache line");
++
++/* A connection's receive-window clamp as the download instance works it out
++ * (rwnd_clamp, below), on a line of its own: written by that instance only
++ */
++struct cake_rwnd {
++	u32	start;		/* us: when the interval began (a dequeue) */
++	u32	last;		/* us: the connection's last dequeue */
++	u32	span;		/* us: how long the interval runs */
++	u32	hit_by;		/* us: the far end at edge0 by then is a hit */
++	u32	bytes;		/* CAKE sent on since start (qdisc_pkt_len) */
++	u32	qmin;		/* the least of its own queue left behind a dequeue */
++	u32	qown;		/* its own packets in CAKE: their lengths */
++	u32	in_len;		/* arrived since start, in the window: lengths, and ... */
++	u32	in_data;	/* ... their TCP payload */
++	u32	hi;		/* the highest sequence + length that arrived */
++	u32	edge0;		/* the home end's right edge as it began */
++	u32	win;		/* the clamp, payload bytes; 0: none */
++	u32	qtarget;	/* the allowance at the last rate: queue bytes */
++	u32	probe_left;	/* queue bytes still to grant in this probe */
++	u16	frac;		/* payload's part of a packet's length, /65536 */
++	u16	mss;		/* the far end's segment */
++	u16	state;		/* CAKE_RWND_S_* including the dry count */
++	u8	gen;		/* the slot's generation these are for */
++	u8	probe_streak;	/* consecutive intervals that armed a probe */
++};
++
++/* The home end's half is LAN round trips, the far end's WAN ones */
++struct cake_rtt_conn {
++	struct cake_rtt_end	home;	/* the upload instance's */
++	struct cake_rtt_end	far ____cacheline_aligned_in_smp; /* the download's */
++	struct cake_rwnd	rw ____cacheline_aligned_in_smp; /* the download's */
++} ____cacheline_aligned_in_smp;
++
++/* What only the readers need of a connection, apart: written as it's claimed */
++struct cake_rtt_id {
++	__be16	home_port;	/* as on the WAN wire */
++	__be16	far_port;
++};
++
++struct cake_rtt_stats {
++	u64	wan, lan, syn, evict, full, late, clash;
++	/* rtt_interval's: cake_rtt_iv_note() */
++	u64	iv_short, iv_long, iv_raised, iv_ns;
++};
++
++/* rwnd_clamp's counters: rwnd_stats */
++struct cake_rwnd_stats {
++	u64	acks;		/* ACKs of connections it may clamp */
++	u64	rewritten;	/* of them, those whose window was lowered */
++	u64	start;		/* clamps set afresh: new, or back from a pause */
++	u64	tighten, grow, probe;	/* intervals ending in each */
++	u64	dry;		/* probes for a queue dry without a hit */
++	u64	gstop;		/* probes a GSO packet's own segments ended */
++	u64	gstall, ggrant;	/* qualifying stalls and bounded grants */
++	u64	gaps, local_gaps;	/* data well behind the high end, after drops */
++	u64	recovery, held, stopped;	/* likely recovery and actions */
++	u64	observed, elevated, spanned, would_hold; /* WAN timing */
++	u64	single, single_high, paired, pair_hold; /* sparse echoes */
++	/* left alone, by why: no round trip yet (data packets), a tin
++	 * without a rate or a CAKE without a queue per flow (data packets);
++	 * no window scale known, TCP-MD5, TCP-AO or MPTCP, closing, a clamp
++	 * not seen to in CAKE_RWND_STALE_MS, an ACK that couldn't be made
++	 * writable or a fraglist one (ACKs)
++	 */
++	u64	est, unshaped, mode, ws, sig, closing, stale, write;
++};
++
++struct cake_rtt_table {
++	/* by bucket of CAKE_RTT_WAYS: each the connection's hash (56 bits)
++	 * above the slot's generation (8): cake_rtt_hash(), cake_rtt_gen()
++	 */
++	u64			keys[CAKE_RTT_SLOTS];
++	struct cake_rtt_conn	conns[CAKE_RTT_SLOTS];
++	struct cake_rtt_id	ids[CAKE_RTT_SLOTS];
++	/* ms: a full bucket has no way that may go before then */
++	u32			full_until[CAKE_RTT_BUCKETS];
++	siphash_key_t		hkey;
++	struct cake_rtt_stats __percpu *stats;	/* per CPU, plain increments */
++	struct cake_rwnd_stats __percpu *rwnd_stats;	/* likewise */
++	/* rwnd_clamp's, the upload instance's (the home half has no room):
++	 * what it knows of each slot's connection (CAKE_RWND_H_*), and how
++	 * long its last clamped ACK waited in CAKE (CAKE_RWND_ACK_US)
++	 */
++	u32			rw_home[CAKE_RTT_SLOTS];
++	u16			rw_ack[CAKE_RTT_SLOTS];
++	u8			epoch;	/* in the cb's slot: tables told apart */
++};
++
++/* What a packet's cb carries to cake_rtt_dequeue() */
++enum {
++	CAKE_RTT_CB_OUT		= BIT(0),	/* towards the internet: the home end's */
++	CAKE_RTT_CB_TS		= BIT(1),	/* token: its TSval */
++	CAKE_RTT_CB_SYN		= BIT(2),	/* token: its SYN's sequence + 1 */
++	CAKE_RTT_CB_STRONG	= BIT(3),	/* data, a SYN or a FIN: to acknowledge */
++	CAKE_RTT_CB_RWND	= BIT(4),	/* far end's data: cake_rwnd_dequeue() */
++};
++
++struct cake_rtt_mark {
++	u8	flags;		/* CAKE_RTT_CB_*, 0: nothing to note */
++	u8	gen;		/* the slot's generation */
++	u16	slot;		/* the slot, the table's epoch above */
++	u32	token;
++};
++
++/* What cake_rtt_parse() reads of a TCP packet */
++struct cake_rtt_pkt {
++	u64	key;		/* its hash, generation 0 */
++	u32	seq, ack, tsval, tsecr;
++	u32	end;		/* seq + data (+ 1 for a SYN, + 1 for a FIN) */
++	u16	thoff;		/* the TCP header's offset from skb->data */
++	u16	thlen;		/* its length */
++	__be16	win;		/* its window field */
++	__be16	home_port, far_port;
++	u16	mss;		/* 0: no MSS option */
++	u8	ws;		/* CAKE_RTT_NO_WS: no window scale option */
++	u8	tcp_flags;	/* TCPHDR_* */
++	bool	ts;		/* a timestamp option */
++	bool	sig;		/* TCP-MD5 or TCP-AO */
++	bool	mptcp;		/* an MPTCP option */
++	bool	strong;		/* data, a SYN or a FIN */
++	bool	v6;
++};
++
++/* A connection as cake_rtt_find() or cake_rtt_enqueue() found it, to read
++ * through and then to check with cake_rtt_ref_ok() that the slot was not
++ * taken for another meanwhile
++ */
++struct cake_rtt_ref {
++	struct cake_rtt_table	*t;
++	u64			word;	/* the slot's key as found */
++	u16			slot;
++};
++
++static DEFINE_STATIC_KEY_FALSE(cake_rtt_on);
++static struct cake_rtt_table __rcu *cake_rtt;
++static bool rtt_track;
++/* the module going: rtt_track can't be turned on again (parameter lock) */
++static bool cake_rtt_gone;
++static u8 cake_rtt_epochs;
++
++static_assert(CAKE_RTT_SLOTS <= BIT(CAKE_RTT_SLOT_BITS));
++static_assert(CAKE_RTT_WAYS * sizeof(u64) <= L1_CACHE_BYTES);
++#ifdef CONFIG_SMP
++static_assert(offsetof(struct cake_rtt_conn, far) >= SMP_CACHE_BYTES);
++static_assert(offsetof(struct cake_rtt_conn, rw) - offsetof(struct cake_rtt_conn, far) >=
++	      SMP_CACHE_BYTES);
++static_assert(sizeof(struct cake_rwnd) <= SMP_CACHE_BYTES);
++#endif
++
++/* rwnd_clamp (see "Receive-window clamp" below): the allowance in ms, 0:
++ * off, and the packet path's static key
++ */
++#define CAKE_RWND_MAX_MS	4
++static unsigned int rwnd_clamp;
++/* rwnd_group_stop: a probe reads a GSO packet that leaves whole as its
++ * segments would have left (cake_rwnd_dequeue())
++ */
++static bool rwnd_group_stop = true;
++static bool rwnd_stall_grant = true;
++static bool rwnd_recovery_hold = true;
++static DEFINE_STATIC_KEY_FALSE(cake_rwnd_on);
++
++/* rw_home: what the upload instance knows of a slot's connection */
++enum {
++	CAKE_RWND_H_GEN		= 0x007,	/* the slot's generation's low bits */
++	CAKE_RWND_H_SET		= 0x008,	/* its first ACK seen: right_edge is its */
++	CAKE_RWND_H_OK		= 0x010,	/* the scale known, no signature in its SYNs */
++	CAKE_RWND_H_NEVER	= 0x020,	/* TCP-MD5, TCP-AO or MPTCP seen: left alone */
++	CAKE_RWND_H_CLAMPED	= 0x040,	/* the window last let out was lowered */
++	CAKE_RWND_H_SHIFT	= 0xf00,	/* the home end's window scale */
++};
++#define CAKE_RWND_H_SHIFT_BIT	8
++
++/* A clamp word (the far half's): the bytes above the generation's low bits */
++#define CAKE_RWND_GEN		0x7f
++
++static u32 cake_rwnd_word(u32 win, u8 gen)
++{
++	return win ? (win & ~CAKE_RWND_GEN) | (gen & CAKE_RWND_GEN) : 0;
++}
++
++/* ... as bytes, or 0: none of @gen's */
++static u32 cake_rwnd_bytes(u32 word, u8 gen)
++{
++	return (word & CAKE_RWND_GEN) == (gen & CAKE_RWND_GEN) ? word & ~CAKE_RWND_GEN : 0;
++}
++
++/* What the upload instance knew of @slot's connection forgotten: its half
++ * taken over, the slot claimed for another, the switch turned on
++ */
++static void cake_rwnd_forget(struct cake_rtt_table *t, int slot)
++{
++	WRITE_ONCE(t->rw_home[slot], 0);
++	WRITE_ONCE(t->rw_ack[slot], 0);
++}
++
++#define cake_rtt_count(st, field) WRITE_ONCE((st)->field, (st)->field + 1)
++
++static u32 cake_rtt_us(u64 now)
++{
++	return (u32)div_u64(now, NSEC_PER_USEC);
++}
++
++static u32 cake_rtt_ms(u64 now)
++{
++	return (u32)div_u64(now, NSEC_PER_MSEC);
++}
++
++static u64 cake_rtt_hash(u64 key)
++{
++	return key >> 8;
++}
++
++static u8 cake_rtt_gen(u64 key)
++{
++	return key;
++}
++
++/* A pend as one word: @token (a TSval, or for a SYN its sequence + 1)
++ * above the time @us it left CAKE, of which the two lowest bits (rounded
++ * down, so no sample is the shorter for it) say: bit 0, it's stamped; bit
++ * 1, it's a SYN. A SYN sent twice keeps its token, unstamped (Karn: which
++ * copy was answered is unknown); 0 is none.
++ */
++static u64 cake_rtt_stamp(u32 token, u32 us, bool syn)
++{
++	return (u64)token << 32 | (us & ~3U) | (syn ? 2 : 0) | 1;
++}
++
++static bool cake_rtt_stamped(u64 stamp)
++{
++	return stamp & 1;
++}
++
++static bool cake_rtt_stamp_syn(u64 stamp)
++{
++	return stamp & 2;
++}
++
++static u32 cake_rtt_stamp_us(u64 stamp)
++{
++	return (u32)stamp & ~3U;
++}
++
++/* Who writes a half: all of a cake_mq's sub-cakes are one instance (their
++ * config is shared), each plain cake another; never 0, an unowned half's
++ */
++static u16 cake_rtt_tag(const struct cake_sched_config *cfg)
++{
++	return hash_ptr(cfg, 16) ?: 1;
++}
++
++static u32 cake_rtt_bucket(u64 key)
++{
++	return ((u32)cake_rtt_hash(key) & (CAKE_RTT_BUCKETS - 1)) * CAKE_RTT_WAYS;
++}
++
++/* The TCP options the sampling needs: the timestamp, and a SYN's window
++ * scale and MSS; TCP-MD5 and TCP-AO, which say a header must not change;
++ * MPTCP, whose windows are the connection's, not the subflow's
++ */
++static void cake_rtt_options(const struct tcphdr *th, struct cake_rtt_pkt *p)
++{
++	int length = __tcp_hdrlen(th) - sizeof(*th);
++	const u8 *ptr = (const u8 *)(th + 1);
++	bool syn = p->tcp_flags & TCPHDR_SYN;
++
++	/* what a stack puts on every packet but a SYN: NOP, NOP, timestamp */
++	if (length >= TCPOLEN_TSTAMP_ALIGNED && cake_tcp_timestamp(ptr)) {
++		p->ts = true;
++		p->tsval = get_unaligned_be32(ptr + 4);
++		p->tsecr = get_unaligned_be32(ptr + 8);
++		/* the rest walked too: a SACK, or TCP-MD5 or TCP-AO after the
++		 * timestamp (as BSD stacks place them)
++		 */
++		if (length == TCPOLEN_TSTAMP_ALIGNED)
++			return;
++		ptr += TCPOLEN_TSTAMP_ALIGNED;
++		length -= TCPOLEN_TSTAMP_ALIGNED;
++	}
++
++	/* inspired by tcp_parse_options in tcp_input.c */
++	while (length > 0) {
++		int opcode = *ptr++;
++		int opsize;
++
++		if (opcode == TCPOPT_EOL)
++			break;
++		if (opcode == TCPOPT_NOP) {
++			length--;
++			continue;
++		}
++		if (length < 2)
++			break;
++		opsize = *ptr++;
++		if (opsize < 2 || opsize > length)
++			break;
++
++		switch (opcode) {
++		case TCPOPT_TIMESTAMP:
++			if (opsize == TCPOLEN_TIMESTAMP) {
++				p->ts = true;
++				p->tsval = get_unaligned_be32(ptr);
++				p->tsecr = get_unaligned_be32(ptr + 4);
++			}
++			break;
++		case TCPOPT_MSS:
++			if (syn && opsize == TCPOLEN_MSS)
++				p->mss = get_unaligned_be16(ptr);
++			break;
++		case TCPOPT_WINDOW:
++			if (syn && opsize == TCPOLEN_WINDOW)
++				p->ws = min_t(u8, *ptr, TCP_MAX_WSCALE);
++			break;
++		case TCPOPT_MD5SIG:
++		case TCPOPT_AO:
++			p->sig = true;
++			break;
++		case TCPOPT_MPTCP:
++			p->mptcp = true;
++			break;
++		}
++		ptr += opsize - 2;
++		length -= opsize;
++	}
++}
++
++/* A TCP packet's connection and what the sampling needs of it, @out if it
++ * leaves for the internet (its source is the home end). IPv4, IPv6 and 6in4
++ * (the inner header, as cake_get_tcphdr()), from the first header on: not a
++ * fragment, nor IPv6 with extension headers, nor what doesn't parse.
++ */
++static bool cake_rtt_parse(const struct sk_buff *skb, bool out,
++			   const siphash_key_t *hkey, struct cake_rtt_pkt *p)
++{
++	struct {
++		struct in6_addr	home, far;
++		__be16		home_port, far_port;
++		u32		family;
++	} __aligned(SIPHASH_ALIGNMENT) v6key;
++	struct {
++		struct tcphdr	th;
++		u8		opts[MAX_TCP_OPTION_SPACE];
++	} _th;
++	unsigned int off = skb_network_offset(skb);
++	__be32 saddr = 0, daddr = 0;
++	const struct ipv6hdr *ip6h;
++	const struct iphdr *iph;
++	const struct tcphdr *th;
++	struct ipv6hdr _ip;
++	u64 hash;
++	int len;
++
++	switch (skb_protocol(skb, true)) {
++	case htons(ETH_P_IP):
++	case htons(ETH_P_IPV6):
++		break;
++	default:
++		return false;
++	}
++
++	iph = skb_header_pointer(skb, off, sizeof(struct iphdr), &_ip);
++	if (!iph)
++		return false;
++	if (iph->version == 4) {
++		if (iph->ihl < 5 || ip_is_fragment(iph))
++			return false;
++		if (iph->protocol == IPPROTO_IPV6) {
++			off += iph->ihl * 4;
++			goto v6;
++		}
++		if (iph->protocol != IPPROTO_TCP)
++			return false;
++		len = (int)iph_totlen(skb, iph) - iph->ihl * 4;
++		saddr = iph->saddr;
++		daddr = iph->daddr;
++		off += iph->ihl * 4;
++		p->v6 = false;
++	} else if (iph->version == 6) {
++v6:
++		ip6h = skb_header_pointer(skb, off, sizeof(_ip), &_ip);
++		if (!ip6h || ip6h->version != 6 || ip6h->nexthdr != IPPROTO_TCP)
++			return false;
++		/* 0 for a jumbogram, which is GSO, and so has data */
++		len = ntohs(ip6h->payload_len);
++		v6key.home = out ? ip6h->saddr : ip6h->daddr;
++		v6key.far = out ? ip6h->daddr : ip6h->saddr;
++		off += sizeof(*ip6h);
++		p->v6 = true;
++	} else {
++		return false;
++	}
++
++	th = skb_header_pointer(skb, off, sizeof(struct tcphdr), &_th);
++	if (!th || th->doff < 5)
++		return false;
++	if (th->doff > 5) {
++		th = skb_header_pointer(skb, off, __tcp_hdrlen(th), &_th);
++		if (!th)
++			return false;
++	}
++
++	p->tcp_flags = tcp_flag_byte(th);
++	p->seq = ntohl(th->seq);
++	p->ack = ntohl(th->ack_seq);
++	p->win = th->window;
++	p->thoff = off;
++	p->thlen = __tcp_hdrlen(th);
++	p->ts = false;
++	p->sig = false;
++	p->mptcp = false;
++	p->mss = 0;
++	p->ws = CAKE_RTT_NO_WS;
++	cake_rtt_options(th, p);
++	/* the data: by the IP header's length, but for a GSO packet (whose
++	 * length field may be 0) by its own
++	 */
++	if (skb_is_gso(skb))
++		len = skb->len - off;
++	len = max_t(int, len - (int)__tcp_hdrlen(th), 0);
++	p->strong = (p->tcp_flags & (TCPHDR_SYN | TCPHDR_FIN)) || len;
++	p->end = p->seq + len + !!(p->tcp_flags & TCPHDR_SYN) + !!(p->tcp_flags & TCPHDR_FIN);
++	p->home_port = out ? th->source : th->dest;
++	p->far_port = out ? th->dest : th->source;
++
++	if (p->v6) {
++		v6key.home_port = p->home_port;
++		v6key.far_port = p->far_port;
++		v6key.family = AF_INET6;
++		hash = siphash(&v6key, sizeof(v6key), hkey);
++	} else {
++		hash = siphash_3u32((__force u32)(out ? saddr : daddr),
++				    (__force u32)(out ? daddr : saddr),
++				    (__force u32)p->home_port << 16 |
++				    (__force u16)p->far_port, hkey);
++	}
++	/* 56 bits of it, above a generation of 0; 0 and 1 are FREE and BUSY */
++	hash >>= 8;
++	if (hash <= CAKE_RTT_BUSY)
++		hash += 2;
++	p->key = hash << 8;
++	return true;
++}
++
++/* The slot holding @key's connection, its key (the generation in it) in
++ * *@word; -1 if none. One load gives both: the generation is that of the
++ * connection the hash names.
++ */
++static int cake_rtt_lookup(const struct cake_rtt_table *t, u64 key, u64 *word)
++{
++	u32 base = cake_rtt_bucket(key);
++	int i;
++
++	for (i = 0; i < CAKE_RTT_WAYS; i++) {
++		u64 w = READ_ONCE(t->keys[base + i]);
++
++		if (cake_rtt_hash(w) != cake_rtt_hash(key))
++			continue;
++		/* pairs with cake_rtt_take()'s release: the home half reset */
++		w = smp_load_acquire(&t->keys[base + i]);
++		if (cake_rtt_hash(w) != cake_rtt_hash(key))
++			return -1;
++		*word = w;
++		return base + i;
++	}
++	return -1;
++}
++
++/* A time in ms as a half keeps it, 0 being none: as it is, but 0 as 1 */
++static u32 cake_rtt_when(u32 now_ms)
++{
++	return now_ms ?: 1;
++}
++
++/* Half @e reset for generation @gen, its writer @owner's; gen last, so that
++ * whoever reads gen first and finds it @gen finds the rest reset
++ */
++static void cake_rtt_end_init(struct cake_rtt_end *e, u16 owner, u8 gen, u32 now_ms)
++{
++	WRITE_ONCE(e->pend, 0);
++	WRITE_ONCE(e->last, 0);
++	WRITE_ONCE(e->echoed, 0);
++	WRITE_ONCE(e->cur, CAKE_RTT_NONE);
++	WRITE_ONCE(e->prev, CAKE_RTT_NONE);
++	WRITE_ONCE(e->at, 0);
++	WRITE_ONCE(e->n, 0);
++	WRITE_ONCE(e->seen, cake_rtt_when(now_ms));
++	WRITE_ONCE(e->flags, 0);
++	WRITE_ONCE(e->owner, owner);
++	WRITE_ONCE(e->syn, 0);
++	WRITE_ONCE(e->snd, 0);
++	WRITE_ONCE(e->rcv, 0);
++	WRITE_ONCE(e->weak, 0);
++	WRITE_ONCE(e->fin, 0);
++	WRITE_ONCE(e->sig, 0);
++	WRITE_ONCE(e->right_edge, 0);
++	/* the half's fields before its generation: cake_rtt_end_ok() */
++	smp_wmb();
++	WRITE_ONCE(e->gen, gen);
++}
++
++/* Whether @e is the current connection's, of generation @gen; then what
++ * is read of it after this is too
++ */
++static bool cake_rtt_end_ok(const struct cake_rtt_end *e, u8 gen)
++{
++	bool ok = READ_ONCE(e->gen) == gen;
++
++	/* its generation before its fields: cake_rtt_end_init() */
++	smp_rmb();
++	return ok;
++}
++
++/* Slot @slot, its key @old, for @p's connection, its home half @tag's:
++ * one cmpxchg to BUSY (with the next generation), so a claim at a time;
++ * the home half reset, and the key published, in *@word. The far half is
++ * the download instance's to reset, as it next finds the slot
++ * (cake_rtt_own()). False: another got there first.
++ */
++static bool cake_rtt_take(struct cake_rtt_table *t, int slot, u64 old,
++			  const struct cake_rtt_pkt *p, u32 now_ms, u16 tag, u64 *word)
++{
++	struct cake_rtt_conn *c = &t->conns[slot];
++	u8 gen = cake_rtt_gen(old) + 1;
++
++	if (cmpxchg64(&t->keys[slot], old, (u64)CAKE_RTT_BUSY << 8 | gen) != old)
++		return false;
++	cake_rtt_end_init(&c->home, tag, gen, now_ms);
++	cake_rwnd_forget(t, slot);
++	WRITE_ONCE(c->home.v6, p->v6);
++	WRITE_ONCE(c->home.snd, p->end);
++	WRITE_ONCE(t->ids[slot].home_port, p->home_port);
++	WRITE_ONCE(t->ids[slot].far_port, p->far_port);
++	*word = p->key | gen;
++	/* the entry before the key: cake_rtt_lookup()'s acquire */
++	smp_store_release(&t->keys[slot], *word);
++	return true;
++}
++
++/* ms from @then to @now_ms; 0 for a @then another CPU wrote a moment after
++ * @now_ms was read (the clocks are 32-bit ms: a gap past 49.7 days aliases)
++ */
++static u32 cake_rtt_since(u32 now_ms, u32 then)
++{
++	u32 d = now_ms - then;
++
++	return d > (u32)-CAKE_RTT_SKEW_MS ? 0 : d;
++}
++
++/* The same on the 24-bit ms clock of cake_rtt_last() (4.66 hours round) */
++static u32 cake_rtt_since24(u32 now_ms, u32 then)
++{
++	u32 d = (now_ms - then) & 0xffffff;
++
++	return d > 0xffffff - CAKE_RTT_SKEW_MS ? 0 : d;
++}
++
++/* An end's latest TSval out of CAKE, the slot's generation and when (ms, 24
++ * bits), as one word so that they change together, by cmpxchg; the lowest
++ * bit set, so 0 is none. One of another generation is none too: a packet
++ * of the slot's last connection that wrote it late leaves nothing.
++ */
++static u64 cake_rtt_last(u32 tsval, u8 gen, u32 now_ms)
++{
++	return (u64)tsval << 32 | (u32)gen << 24 | (now_ms & 0xffffff) | 1;
++}
++
++/* Whether the far half is the current connection's and has sent */
++static bool cake_rtt_far_seen(const struct cake_rtt_conn *c, u8 gen)
++{
++	return cake_rtt_end_ok(&c->far, gen) && READ_ONCE(c->far.seen);
++}
++
++/* ms since @c's last packet, either way */
++static u32 cake_rtt_quiet(const struct cake_rtt_conn *c, u8 gen, u32 now_ms)
++{
++	u32 idle = cake_rtt_since(now_ms, READ_ONCE(c->home.seen));
++
++	if (cake_rtt_far_seen(c, gen))
++		idle = min(idle, cake_rtt_since(now_ms, READ_ONCE(c->far.seen)));
++	return idle;
++}
++
++/* Whether a FIN or a RST was seen on @c */
++static bool cake_rtt_closing(const struct cake_rtt_conn *c, u8 gen)
++{
++	return READ_ONCE(c->home.fin) ||
++	       (cake_rtt_end_ok(&c->far, gen) && READ_ONCE(c->far.fin));
++}
++
++/* How long @c has been idle (in *@idle), and how much longer it must be
++ * before it may make way for a new connection: 0, it may now
++ */
++static u32 cake_rtt_wait(const struct cake_rtt_conn *c, u8 gen, u32 now_ms, u32 *idle)
++{
++	u32 limit = CAKE_RTT_IDLE_MS;
++
++	*idle = cake_rtt_quiet(c, gen, now_ms);
++	if (!cake_rtt_far_seen(c, gen) || cake_rtt_closing(c, gen))
++		limit = CAKE_RTT_SHORT_MS;
++	return *idle >= limit ? 0 : limit - *idle;
++}
++
++/* Whether @c was added by the home end's SYN-ACK (a connection opened from
++ * outside) and the far end hasn't answered: anyone may send a SYN to an
++ * open port, and its SYN-ACK adds an entry, so these make way first, and
++ * are all another SYN-ACK may take
++ */
++static bool cake_rtt_unanswered(const struct cake_rtt_conn *c, u8 gen)
++{
++	u32 syn = READ_ONCE(c->home.syn);
++
++	return (syn & CAKE_RTT_SYN_SEEN) && !(syn & CAKE_RTT_SYN_OPEN) &&
++	       !cake_rtt_far_seen(c, gen);
++}
++
++/* A slot for @p's new connection: a free one in its bucket, or the longest
++ * idle of those that may go; -1 if there is none. One opened from outside
++ * and not yet answered goes first, whatever its idle; and a home SYN-ACK
++ * (@p's, for a connection opened from outside) may take only those and free
++ * ways, so that SYNs sent from anywhere to an open port can't fill the
++ * table. None either while a way of the bucket is being claimed: it may be
++ * this connection's, by another sub-cake (a second way for it would never
++ * be found). A connection left out tries again with each packet, so a full
++ * bucket notes when its first way may go, and until then none is looked at.
++ */
++static int cake_rtt_claim(struct cake_rtt_table *t, const struct cake_rtt_pkt *p,
++			  u32 now_ms, u16 tag, struct cake_rtt_stats *st, u64 *word)
++{
++	bool passive = (p->tcp_flags & (TCPHDR_SYN | TCPHDR_ACK)) == (TCPHDR_SYN | TCPHDR_ACK);
++	u32 base = cake_rtt_bucket(p->key), most = 0, soonest = CAKE_RTT_IDLE_MS;
++	u32 *until = &t->full_until[base / CAKE_RTT_WAYS], quiet_most = 0;
++	int i, way = -1, free = -1, quiet = -1;
++	s32 left = READ_ONCE(*until) - now_ms;
++	u64 old = 0, free_old = 0, quiet_old = 0;
++
++	if (!passive && left > 0 && left <= CAKE_RTT_IDLE_MS) {
++		cake_rtt_count(st, full);
++		return -1;
++	}
++	for (i = 0; i < CAKE_RTT_WAYS; i++) {
++		u64 k = READ_ONCE(t->keys[base + i]);
++		u32 idle, wait;
++
++		if (cake_rtt_hash(k) == CAKE_RTT_BUSY)
++			return -1;
++		if (cake_rtt_hash(k) == CAKE_RTT_FREE) {
++			if (free < 0) {
++				free = i;
++				free_old = k;
++			}
++			continue;
++		}
++		wait = cake_rtt_wait(&t->conns[base + i], cake_rtt_gen(k), now_ms, &idle);
++		if (cake_rtt_unanswered(&t->conns[base + i], cake_rtt_gen(k))) {
++			if (quiet < 0 || idle > quiet_most) {
++				quiet_most = idle;
++				quiet = i;
++				quiet_old = k;
++			}
++		} else if (wait) {
++			soonest = min(soonest, wait);
++		} else if (way < 0 || idle > most) {
++			most = idle;
++			way = i;
++			old = k;
++		}
++	}
++	if (passive)
++		way = -1;
++	if (quiet >= 0) {
++		way = quiet;
++		old = quiet_old;
++	}
++	if (free >= 0) {
++		way = free;
++		old = free_old;
++	}
++	if (way < 0) {
++		if (!passive)
++			WRITE_ONCE(*until, now_ms + soonest);
++		cake_rtt_count(st, full);
++		return -1;
++	}
++	if (!cake_rtt_take(t, base + way, old, p, now_ms, tag, word))
++		return -1;
++	if (cake_rtt_hash(old) != CAKE_RTT_FREE)
++		cake_rtt_count(st, evict);
++	return base + way;
++}
++
++/* Whether the instance @tag may write half @e of generation @gen. The last
++ * connection's (the far half, after a claim) it resets, and takes; its
++ * owner's it writes; one whose owner has gone quiet (a CAKE replaced) it
++ * takes over.
++ */
++static bool cake_rtt_own(struct cake_rtt_end *e, u8 gen, u16 tag, u32 now_ms,
++			 struct cake_rtt_stats *st)
++{
++	u16 owner = READ_ONCE(e->owner);
++
++	if (!cake_rtt_end_ok(e, gen)) {
++		cake_rtt_end_init(e, tag, gen, now_ms);
++		return true;
++	}
++	if (likely(owner == tag))
++		return true;
++	if (owner && cake_rtt_since(now_ms, READ_ONCE(e->seen)) < CAKE_RTT_SHORT_MS) {
++		cake_rtt_count(st, clash);
++		return false;
++	}
++	/* what the last owner noted of this end's TSvals isn't ours to time
++	 * from: our own packets may have left unnoted meanwhile; nor is the
++	 * edge it noted (rwnd_clamp's), nor the clamp it set
++	 */
++	WRITE_ONCE(e->owner, tag);
++	WRITE_ONCE(e->last, 0);
++	WRITE_ONCE(e->right_edge, 0);
++	return true;
++}
++
++/* The windowed minimum: the least sample of the current CAKE_RTT_BIN_MS of
++ * the clock and of the one before (bins are fixed, now_ms / CAKE_RTT_BIN_MS,
++ * the current one that of the newest sample): the last 5 to 10 s of
++ * samples, as of the newest
++ */
++static void cake_rtt_filter(struct cake_rtt_end *e, u32 us, u32 now_ms)
++{
++	u32 cur = READ_ONCE(e->cur), at = READ_ONCE(e->at), d = 1, bins = 2;
++
++	/* bins on from at's: by the time since, so across the clock's wrap
++	 * too; a moment back (another CPU's time) is none
++	 */
++	if (at && cur != CAKE_RTT_NONE) {
++		d = cake_rtt_since(now_ms, at);
++		if (d < 2 * CAKE_RTT_BIN_MS)
++			bins = (at % CAKE_RTT_BIN_MS + d) / CAKE_RTT_BIN_MS;
++	}
++	if (bins >= 2) {
++		WRITE_ONCE(e->prev, CAKE_RTT_NONE);
++		WRITE_ONCE(e->cur, us);
++	} else if (bins == 1) {
++		WRITE_ONCE(e->prev, cur);
++		WRITE_ONCE(e->cur, us);
++	} else if (us < cur) {
++		WRITE_ONCE(e->cur, us);
++	}
++	/* never back: a sample of a moment back is in the newest's bin */
++	if (d)
++		WRITE_ONCE(e->at, cake_rtt_when(now_ms));
++	WRITE_ONCE(e->n, READ_ONCE(e->n) + 1);
++}
++
++enum {
++	CAKE_RTT_TS_OLD,	/* not new: the same, overtaken, or too far ahead */
++	CAKE_RTT_TS_SEED,	/* noted, starts nothing: the first, or a restart */
++	CAKE_RTT_TS_NEW,	/* new: may start a sample */
++};
++
++/* Whether @token, the TSval of an end's packet leaving CAKE at @now_ms, is
++ * new against @last (cake_rtt_last(), of generation @gen): after it, and not
++ * further ahead than a clock of a tick a microsecond gets in the time since
++ * (and CAKE_RTT_TS_SLACK_MS): one past that is no clock's (a packet from
++ * outside with the tuple, say) and is left out. Behind it is a packet
++ * overtaken on its way to CAKE, unless last is CAKE_RTT_TS_STALE_MS old: no
++ * overtaking is that slow, so the end's clock went back, or last wasn't its
++ * own, and the TSvals start again from this one. Both bounds are in time,
++ * not ticks, whatever a tick is.
++ */
++static int cake_rtt_ts_new(u64 last, u8 gen, u32 token, u32 now_ms)
++{
++	u32 d = token - (u32)(last >> 32), age;
++
++	if (!last || (u8)(last >> 24) != gen)
++		return CAKE_RTT_TS_SEED;
++	if (!d)
++		return CAKE_RTT_TS_OLD;
++	age = min_t(u32, cake_rtt_since24(now_ms, (u32)last & 0xffffff), 1U << 22);
++	if ((s32)d < 0)
++		return age < CAKE_RTT_TS_STALE_MS ? CAKE_RTT_TS_OLD : CAKE_RTT_TS_SEED;
++	if ((u64)d > (u64)(age + CAKE_RTT_TS_SLACK_MS) * USEC_PER_MSEC)
++		return CAKE_RTT_TS_OLD;
++	return CAKE_RTT_TS_NEW;
++}
++
++/* Passive WAN timing. The minimum includes the new sample, so a route
++ * change ages out with the normal filter. A single large echo proves
++ * nothing about persistent delay, and neither does the handshake.
++ */
++static_assert(2 * CAKE_RWND_MAX_MS * USEC_PER_MSEC < U16_MAX);
++
++enum {
++	CAKE_WAN_SPREAD	= BIT(0), /* within this interval */
++	CAKE_WAN_HIGH	= BIT(1), /* one high echo in the last sampled interval */
++	CAKE_WAN_PAIR	= BIT(2), /* a second echo in the time window */
++};
++
++/* One echo outstanding can mean one or fewer per clamp interval once
++ * the RTT rises. Bound the gap even across empty intervals. The lower
++ * bound rejects echoes clustered on opposite sides of a boundary.
++ */
++static bool cake_rwnd_echo_pair(u32 now_ms, u32 first_ms, u32 span)
++{
++	u32 age = cake_rtt_since(now_ms, first_ms);
++
++	return span && age >= DIV_ROUND_UP(span, 2 * USEC_PER_MSEC) &&
++	       age <= min_t(u32, CAKE_RTT_FRESH_MS, 4 * span / USEC_PER_MSEC);
++}
++
++static void cake_rwnd_observe_wan(struct cake_rtt_end *far, u32 us, u32 now_ms, u32 span)
++{
++	u32 base = min(READ_ONCE(far->cur), READ_ONCE(far->prev));
++	u16 excess = min_t(u32, us - min(us, base), U16_MAX);
++	u8 n = READ_ONCE(far->excess_n);
++
++	if (!n) {
++		u8 marks = 0;
++
++		if ((READ_ONCE(far->wan_marks) & CAKE_WAN_HIGH) &&
++		    cake_rwnd_echo_pair(now_ms, READ_ONCE(far->first_ms), span))
++			marks = CAKE_WAN_PAIR;
++		WRITE_ONCE(far->first_ms, now_ms);
++		WRITE_ONCE(far->wan_marks, marks);
++	} else if (span && !(READ_ONCE(far->wan_marks) & CAKE_WAN_SPREAD) &&
++		   cake_rtt_since(now_ms, READ_ONCE(far->first_ms)) >=
++		   DIV_ROUND_UP(span, 2 * USEC_PER_MSEC)) {
++		WRITE_ONCE(far->wan_marks, CAKE_WAN_SPREAD);
++	}
++	if (!n || excess < READ_ONCE(far->excess_min))
++		WRITE_ONCE(far->excess_min, excess);
++	if (n < 2)
++		WRITE_ONCE(far->excess_n, n + 1);
++}
++
++/* A sample of @us into @me's filter: the LAN side's in the home half, the
++ * WAN side's in the far half; @word the slot's key as found
++ */
++static void cake_rtt_sample(struct cake_rtt_table *t, int slot, u64 word,
++			    struct cake_rtt_end *me, const struct cake_rtt_end *peer,
++			    u32 us, u32 now_ms, bool lan, bool syn,
++			    struct cake_rtt_stats *st)
++{
++	/* The stamps are 32-bit us, round every 71.6 minutes: one echoed
++	 * that much later reads as recent. A pend is never older than
++	 * CAKE_RTT_ECHO_US (and a tick) while its end sends, so an end silent
++	 * longer than CAKE_RTT_FRESH_MS may have one of any age.
++	 */
++	if (us > CAKE_RTT_ECHO_US ||
++	    cake_rtt_since(now_ms, READ_ONCE(peer->seen)) > CAKE_RTT_FRESH_MS) {
++		cake_rtt_count(st, late);
++		return;
++	}
++	/* the slot taken for another connection since the lookup */
++	if (READ_ONCE(t->keys[slot]) != word)
++		return;
++	cake_rtt_filter(me, max(us, 1U), now_ms);
++	if (!lan && !syn && static_branch_unlikely(&cake_rwnd_on))
++		cake_rwnd_observe_wan(me, us, now_ms, READ_ONCE(t->conns[slot].rw.span));
++	if (lan)
++		cake_rtt_count(st, lan);
++	else
++		cake_rtt_count(st, wan);
++	if (syn)
++		cake_rtt_count(st, syn);
++}
++
++/* The SYN word of @p's end (cake_rtt_syn()) */
++static u32 cake_rtt_syn_word(const struct cake_rtt_pkt *p)
++{
++	u32 ws = p->ws == CAKE_RTT_NO_WS ? 0xf : p->ws;
++
++	return CAKE_RTT_SYN_SEEN | (p->tcp_flags & TCPHDR_ACK ? 0 : CAKE_RTT_SYN_OPEN) |
++	       (p->sig ? CAKE_RTT_SYN_SIG : 0) | (p->ts ? CAKE_RTT_SYN_TS : 0) |
++	       ws << 16 | p->mss;
++}
++
++/* @p, an end's SYN or SYN-ACK, into its half @e: the first only, so that a
++ * copy sent again, or one from outside, can't change what the handshake
++ * settled; and its TSval starts the noting (nothing of the end's left
++ * before it)
++ */
++static void cake_rtt_syn(struct cake_rtt_end *e, const struct cake_rtt_pkt *p, u8 gen,
++			 u32 now_ms)
++{
++	u64 last = READ_ONCE(e->last);
++
++	if (!READ_ONCE(e->syn))
++		WRITE_ONCE(e->syn, cake_rtt_syn_word(p));
++	if (p->ts && cake_rtt_ts_new(last, gen, p->tsval, now_ms) == CAKE_RTT_TS_SEED)
++		cmpxchg64(&e->last, last, cake_rtt_last(p->tsval, gen, now_ms));
++}
++
++/* A packet from outside (@p) acknowledges what the home end has sent: up to
++ * its highest sequence, and no further back than CAKE_RTT_ACK_WIN. A RST
++ * without ACK (the answer to a segment with one) has for its sequence the
++ * acknowledgement of the home packet it answers: up to the home end's
++ * highest, as far back. One that doesn't, anyone could have sent with the
++ * tuple (CAKE's download is ahead of conntrack): it's left out, the far
++ * end's options, timestamps, closing and echoes all.
++ */
++static bool cake_rtt_acks_home(const struct cake_rtt_conn *c, const struct cake_rtt_pkt *p)
++{
++	if (p->tcp_flags & TCPHDR_ACK)
++		return READ_ONCE(c->home.snd) - p->ack <= CAKE_RTT_ACK_WIN;
++	return (p->tcp_flags & TCPHDR_RST) && (READ_ONCE(c->home.flags) & CAKE_RTT_E_ACK) &&
++	       READ_ONCE(c->home.rcv) - p->seq <= CAKE_RTT_ACK_WIN;
++}
++
++/* A packet as it reaches CAKE (@out: leaving for the internet, at the upload
++ * instance @tag; else just in, at the download one): its connection found,
++ * or added if it is leaving; what it shows of its end noted; the other end's
++ * pend timed if it answers it; and in @m what cake_rtt_dequeue() is to note
++ * as it leaves. Its connection, or NULL; and in @ref, if not NULL, what to
++ * check it by; in @pkt, if not NULL, what was read of the packet.
++ */
++static struct cake_rtt_conn *__cake_rtt_enqueue(struct cake_rtt_table *t,
++						const struct sk_buff *skb, bool out,
++						u64 now, u16 tag,
++						struct cake_rtt_mark *m,
++						struct cake_rtt_ref *ref,
++						struct cake_rtt_pkt *pkt)
++{
++	struct cake_rtt_stats *st = this_cpu_ptr(t->stats);
++	struct cake_rtt_end *me, *peer;
++	struct cake_rtt_conn *c;
++	struct cake_rtt_pkt p;
++	u32 now_ms, now_us;
++	bool peer_ok, syn, note = true;
++	u64 word = 0;
++	u8 f, nf, gen;
++	u16 owner;
++	int slot;
++
++	if (!cake_rtt_parse(skb, out, &t->hkey, &p))
++		return NULL;
++	if (pkt)
++		*pkt = p;
++	now_ms = cake_rtt_ms(now);
++	slot = cake_rtt_lookup(t, p.key, &word);
++	syn = (p.tcp_flags & (TCPHDR_SYN | TCPHDR_RST)) == TCPHDR_SYN;
++
++	if (out && !(p.tcp_flags & TCPHDR_RST)) {
++		if (slot < 0) {
++			slot = cake_rtt_claim(t, &p, now_ms, tag, st, &word);
++		} else if (syn) {
++			u64 pend = READ_ONCE(t->conns[slot].home.pend);
++
++			/* a SYN not sent before: a new connection on the tuple */
++			if ((!cake_rtt_stamp_syn(pend) || (u32)(pend >> 32) != p.seq + 1) &&
++			    !cake_rtt_take(t, slot, word, &p, now_ms, tag, &word))
++				slot = -1;
++		}
++	}
++	if (slot < 0)
++		return NULL;
++
++	c = &t->conns[slot];
++	gen = cake_rtt_gen(word);
++	if (!out && !cake_rtt_acks_home(c, &p))
++		return NULL;
++	me = out ? &c->home : &c->far;
++	peer = out ? &c->far : &c->home;
++	owner = READ_ONCE(me->owner);
++	if (!cake_rtt_own(me, gen, tag, now_ms, st))
++		return NULL;
++	/* the home half taken over: ACKs left unseen meanwhile */
++	if (unlikely(owner != tag) && out)
++		cake_rwnd_forget(t, slot);
++	peer_ok = cake_rtt_end_ok(peer, gen);
++
++	f = READ_ONCE(me->flags);
++	nf = f;
++	if (p.ts)
++		nf |= CAKE_RTT_E_TS;
++	if (p.sig && !READ_ONCE(me->sig))
++		WRITE_ONCE(me->sig, 1);
++	if ((p.tcp_flags & (TCPHDR_FIN | TCPHDR_RST)) && !READ_ONCE(me->fin))
++		WRITE_ONCE(me->fin, 1);
++	if (out) {
++		if (after(p.end, READ_ONCE(me->snd)))
++			WRITE_ONCE(me->snd, p.end);
++		if ((p.tcp_flags & TCPHDR_ACK) &&
++		    (!(f & CAKE_RTT_E_ACK) || after(p.ack, READ_ONCE(me->rcv)))) {
++			WRITE_ONCE(me->rcv, p.ack);
++			nf |= CAKE_RTT_E_ACK;
++		}
++		if (syn)
++			cake_rtt_syn(me, &p, gen, now_ms);
++	} else if (syn) {
++		u64 hp = READ_ONCE(peer->pend);
++
++		/* the far end's options from the SYN-ACK to the home end's SYN;
++		 * another (in the window, but not answering the SYN) is noted
++		 * neither, nor timed from: it would take the real one's place
++		 */
++		if (cake_rtt_stamp_syn(hp) && (u32)(hp >> 32) == p.ack)
++			cake_rtt_syn(me, &p, gen, now_ms);
++		else
++			note = false;
++	}
++	if (READ_ONCE(me->seen) != cake_rtt_when(now_ms))
++		WRITE_ONCE(me->seen, cake_rtt_when(now_ms));
++
++	if ((p.tcp_flags & (TCPHDR_ACK | TCPHDR_RST)) == TCPHDR_ACK && peer_ok) {
++		u64 pend = READ_ONCE(peer->pend);
++		u32 tok = pend >> 32;
++
++		now_us = cake_rtt_us(now);
++		if (!cake_rtt_stamped(pend)) {
++			/* none, or a SYN sent twice */
++		} else if (cake_rtt_stamp_syn(pend)) {
++			/* the first acknowledgement of the other end's SYN */
++			if (!(f & CAKE_RTT_E_HS) && !before(p.ack, tok) &&
++			    p.ack - tok <= CAKE_RTT_HS_DATA) {
++				nf |= CAKE_RTT_E_HS;
++				cake_rtt_sample(t, slot, word, me, peer,
++						now_us - cake_rtt_stamp_us(pend), now_ms, out,
++						true, st);
++			}
++		} else if (p.ts && !(p.tcp_flags & TCPHDR_SYN) &&
++			   (!(f & CAKE_RTT_E_ECHOED) || tok != READ_ONCE(me->echoed))) {
++			/* the first echo of the other end's pend, or of a later
++			 * TSval
++			 */
++			if (p.tsecr == tok) {
++				WRITE_ONCE(me->echoed, tok);
++				nf |= CAKE_RTT_E_ECHOED;
++				cake_rtt_sample(t, slot, word, me, peer,
++						now_us - cake_rtt_stamp_us(pend), now_ms, out,
++						false, st);
++			} else if (after(p.tsecr, tok)) {
++				WRITE_ONCE(me->echoed, tok);
++				nf |= CAKE_RTT_E_ECHOED;
++			}
++		}
++	}
++	if (nf != f)
++		WRITE_ONCE(me->flags, nf);
++	if (ref) {
++		ref->t = t;
++		ref->word = word;
++		ref->slot = slot;
++	}
++
++	/* to note as it leaves: its SYN, or its TSval */
++	if (!note) {
++		return c;
++	} else if (syn) {
++		m->flags = CAKE_RTT_CB_SYN;
++		m->token = p.seq + 1;
++	} else if (p.ts && !(p.tcp_flags & TCPHDR_RST)) {
++		m->flags = CAKE_RTT_CB_TS;
++		m->token = p.tsval;
++	} else {
++		return c;
++	}
++	if (out)
++		m->flags |= CAKE_RTT_CB_OUT;
++	if (p.strong)
++		m->flags |= CAKE_RTT_CB_STRONG;
++	m->slot = slot | (u16)t->epoch << CAKE_RTT_SLOT_BITS;
++	m->gen = gen;
++	return c;
++}
++
++static __maybe_unused struct cake_rtt_conn *cake_rtt_enqueue(struct cake_rtt_table *t,
++							      const struct sk_buff *skb,
++							      bool out, u64 now, u16 tag,
++							      struct cake_rtt_mark *m,
++							      struct cake_rtt_ref *ref)
++{
++	return __cake_rtt_enqueue(t, skb, out, now, tag, m, ref, NULL);
++}
++
++/* The packet's mark for cake_rtt_dequeue(), on it or on each of its segments */
++static void cake_rtt_mark_skb(struct sk_buff *skb, const struct cake_rtt_mark *m)
++{
++	struct cobalt_skb_cb *cb = get_cobalt_cb(skb);
++
++	cb->rtt = m->flags;
++	cb->rtt_gen = m->gen;
++	cb->rtt_slot = m->slot;
++	cb->rtt_token = m->token;
++}
++
++/* A marked packet as it leaves CAKE at instance @tag: its end's SYN noted,
++ * or its TSval if new, as the end's pend unless one is out still
++ */
++static void cake_rtt_dequeue(struct cake_rtt_table *t, const struct sk_buff *skb,
++			     u64 now, u16 tag)
++{
++	const struct cobalt_skb_cb *cb = get_cobalt_cb(skb);
++	int slot = cb->rtt_slot & (BIT(CAKE_RTT_SLOT_BITS) - 1);
++	struct cake_rtt_conn *c = &t->conns[slot];
++	bool out = cb->rtt & CAKE_RTT_CB_OUT;
++	struct cake_rtt_end *me = out ? &c->home : &c->far;
++	struct cake_rtt_end *peer = out ? &c->far : &c->home;
++	u32 token = cb->rtt_token, now_us, now_ms;
++	u64 word, pend, last, next;
++	u8 gen = cb->rtt_gen;
++	bool strong;
++
++	/* marked for rwnd_clamp only: nothing to note here */
++	if (!(cb->rtt & (CAKE_RTT_CB_TS | CAKE_RTT_CB_SYN)))
++		return;
++	/* the mark of another table (rtt_track off and on while it waited),
++	 * or the slot taken for another connection
++	 */
++	if (cb->rtt_slot >> CAKE_RTT_SLOT_BITS != t->epoch)
++		return;
++	word = READ_ONCE(t->keys[slot]);
++	if (cake_rtt_hash(word) <= CAKE_RTT_BUSY || cake_rtt_gen(word) != gen ||
++	    !cake_rtt_end_ok(me, gen) || READ_ONCE(me->owner) != tag)
++		return;
++	now_us = cake_rtt_us(now);
++	now_ms = cake_rtt_ms(now);
++
++	if (cb->rtt & CAKE_RTT_CB_SYN) {
++		pend = READ_ONCE(me->pend);
++		if (!pend) {
++			WRITE_ONCE(me->pend, cake_rtt_stamp(token, now_us, true));
++			WRITE_ONCE(me->weak, 0);
++		} else if (cake_rtt_stamp_syn(pend) && cake_rtt_stamped(pend) &&
++			   (u32)(pend >> 32) == token) {
++			/* sent again: whichever is answered, it's no sample */
++			WRITE_ONCE(me->pend, (u64)token << 32 | 2);
++		}
++		return;
++	}
++
++	/* A new TSval: after all this end's packets left with so far, so a
++	 * sample always counts from the first packet out with its TSval
++	 * (cake_rtt_ts_new()); none until one has been noted, as packets of
++	 * the end's may have left unnoted before it (queued before rtt_track
++	 * was on, before the connection was added or while its bucket was
++	 * full, or another instance's). last moves by cmpxchg: two sub-cakes
++	 * of a cake_mq with the end's packets can't move it back, and only
++	 * the one that moved it may make the pend.
++	 */
++	last = READ_ONCE(me->last);
++	next = cake_rtt_last(token, gen, now_ms);
++	switch (cake_rtt_ts_new(last, gen, token, now_ms)) {
++	case CAKE_RTT_TS_OLD:
++		return;
++	case CAKE_RTT_TS_SEED:
++		cmpxchg64(&me->last, last, next);
++		return;
++	}
++	if (cmpxchg64(&me->last, last, next) != last)
++		return;
++	pend = READ_ONCE(me->pend);
++	strong = cb->rtt & CAKE_RTT_CB_STRONG;
++	/* the new pend, unless one is out still: neither answered (a SYN by
++	 * its acknowledgement, a TSval by its echo) nor timed out, nor a pure
++	 * ACK's with this one to acknowledge
++	 */
++	if (cake_rtt_stamped(pend) && cake_rtt_end_ok(peer, gen)) {
++		u8 pf = READ_ONCE(peer->flags);
++
++		if (cake_rtt_stamp_syn(pend) ? (pf & CAKE_RTT_E_HS) :
++		    ((pf & CAKE_RTT_E_ECHOED) &&
++		     (u32)(pend >> 32) == READ_ONCE(peer->echoed)))
++			pend = 0;
++	}
++	if (!cake_rtt_stamped(pend) || now_us - cake_rtt_stamp_us(pend) > CAKE_RTT_ECHO_US ||
++	    (READ_ONCE(me->weak) && strong)) {
++		WRITE_ONCE(me->pend, cake_rtt_stamp(token, now_us, false));
++		if (READ_ONCE(me->weak) != !strong)
++			WRITE_ONCE(me->weak, !strong);
++	}
++}
++
++/* rtt_wan: the WAN devices' names, comma-separated, CAKE_RTT_WAN_MAX at
++ * most; empty (the default), none. See "Which CAKEs" above. The CAKEs
++ * resolve them when cake_rtt_wan_seq moves (cake_rtt_way()).
++ */
++struct cake_rtt_wan {
++	struct rcu_head	rcu;
++	u8		n;
++	char		name[CAKE_RTT_WAN_MAX][IFNAMSIZ];
++};
++
++static struct cake_rtt_wan __rcu *cake_rtt_wan;
++static u32 cake_rtt_wan_seq = 1;	/* odd: a qdisc's 0 is none resolved */
++
++/* rtt_wan's names for qdisc @sch: whether its own device is one, and the
++ * ifindex of those in its network namespace
++ */
++static void cake_rtt_resolve(struct Qdisc *sch, struct cake_sched_data *q)
++{
++	/* the count before the names: cake_rtt_wan_set()'s release */
++	u32 seq = smp_load_acquire(&cake_rtt_wan_seq);
++	struct net_device *dev = qdisc_dev(sch), *d;
++	const struct cake_rtt_wan *w;
++	int i;
++
++	rcu_read_lock();
++	w = rcu_dereference(cake_rtt_wan);
++	q->rtt_up = false;
++	q->rtt_n = 0;
++	for (i = 0; w && i < w->n; i++) {
++		if (!strncmp(dev->name, w->name[i], IFNAMSIZ))
++			q->rtt_up = true;
++		d = dev_get_by_name_rcu(dev_net(dev), w->name[i]);
++		if (d)
++			q->rtt_iif[q->rtt_n++] = d->ifindex;
++	}
++	rcu_read_unlock();
++	q->rtt_seq = seq;
++}
++
++/* Which way @skb goes at CAKE @sch, by rtt_wan: 1, leaving for the internet
++ * (through a WAN device's own CAKE, not redirected from an ingress); 0, in
++ * from it (redirected from a WAN device's ingress); -1, neither, not
++ * measured. Under the qdisc's lock.
++ */
++static int cake_rtt_way(struct Qdisc *sch, const struct sk_buff *skb)
++{
++	struct cake_sched_data *q = qdisc_priv(sch);
++	int i;
++
++	if (unlikely(q->rtt_seq != READ_ONCE(cake_rtt_wan_seq)))
++		cake_rtt_resolve(sch, q);
++	if (!cake_redirected_from_ingress(skb))
++		return q->rtt_up ? 1 : -1;
++	for (i = 0; i < q->rtt_n; i++)
++		if (skb->skb_iif == q->rtt_iif[i])
++			return 0;
++	return -1;
++}
++
++/* The estimate of a half's filter, us; 0: none yet (or not generation @gen's) */
++static u32 cake_rtt_est(const struct cake_rtt_end *e, u8 gen)
++{
++	u32 us;
++
++	if (!cake_rtt_end_ok(e, gen))
++		return 0;
++	us = min(READ_ONCE(e->cur), READ_ONCE(e->prev));
++	return us == CAKE_RTT_NONE ? 0 : us;
++}
++
++/* The WAN side's round trip, us (0: none yet) */
++static u32 cake_rtt_wan_us(const struct cake_rtt_conn *c, u8 gen)
++{
++	return cake_rtt_est(&c->far, gen);
++}
++
++/* The LAN side's round trip, us (0: none yet) */
++static u32 cake_rtt_lan_us(const struct cake_rtt_conn *c, u8 gen)
++{
++	return cake_rtt_est(&c->home, gen);
++}
++
++/* The SYN words of @c's ends, of generation @gen (0: none seen) */
++static void cake_rtt_syns(const struct cake_rtt_conn *c, u8 gen, u32 *home, u32 *far)
++{
++	*home = cake_rtt_end_ok(&c->home, gen) ? READ_ONCE(c->home.syn) : 0;
++	*far = cake_rtt_end_ok(&c->far, gen) ? READ_ONCE(c->far.syn) : 0;
++}
++
++/* The window scale in effect for each end, as the handshake settled it:
++ * the shift its window field is read with, or CAKE_RTT_WS_UNKNOWN. Scaling
++ * applies only if both the SYN and the SYN-ACK carried the option. Opened
++ * from home: known once the far end's SYN-ACK is seen. Opened from outside
++ * (the far end's SYN never seen): the home end's SYN-ACK carries the option
++ * only if the SYN did, so with it, the home end's shift is its own and the
++ * far end's unknown; without, neither scales. Both words are written once,
++ * from the first SYN and SYN-ACK: nothing after the handshake changes this.
++ */
++static void cake_rtt_wscale(const struct cake_rtt_conn *c, u8 gen, s8 *home, s8 *far)
++{
++	u32 h, f;
++
++	cake_rtt_syns(c, gen, &h, &f);
++	*home = CAKE_RTT_WS_UNKNOWN;
++	*far = CAKE_RTT_WS_UNKNOWN;
++	if (!(h & CAKE_RTT_SYN_SEEN))
++		return;
++	if (h & CAKE_RTT_SYN_OPEN) {
++		if (!(f & CAKE_RTT_SYN_SEEN))
++			return;
++		if (CAKE_RTT_SYN_WS(h) != 0xf && CAKE_RTT_SYN_WS(f) != 0xf) {
++			*home = CAKE_RTT_SYN_WS(h);
++			*far = CAKE_RTT_SYN_WS(f);
++		} else {
++			*home = 0;
++			*far = 0;
++		}
++	} else if (CAKE_RTT_SYN_WS(h) != 0xf) {
++		*home = CAKE_RTT_SYN_WS(h);
++	} else {
++		*home = 0;
++		*far = 0;
++	}
++}
++
++/* CAKE_RTT_F_*, of generation @gen */
++static u16 cake_rtt_flags(const struct cake_rtt_conn *c, u8 gen)
++{
++	bool far_ok = cake_rtt_end_ok(&c->far, gen);
++	u8 home = READ_ONCE(c->home.flags), far = far_ok ? READ_ONCE(c->far.flags) : 0;
++	bool sig = READ_ONCE(c->home.sig) || (far_ok && READ_ONCE(c->far.sig));
++	u32 hs, fs;
++	u16 f = 0;
++
++	cake_rtt_syns(c, gen, &hs, &fs);
++	if (hs & CAKE_RTT_SYN_SEEN)
++		f |= CAKE_RTT_F_HOME_SYN;
++	if (fs & CAKE_RTT_SYN_SEEN)
++		f |= CAKE_RTT_F_FAR_SYN;
++	if (hs & CAKE_RTT_SYN_OPEN)
++		f |= CAKE_RTT_F_HOME_OPENED;
++	if (home & far & CAKE_RTT_E_TS)
++		f |= CAKE_RTT_F_TS;
++	else if ((hs | fs) & CAKE_RTT_SYN_SEEN)
++		f |= CAKE_RTT_F_HS_ONLY;
++	if (sig)
++		f |= CAKE_RTT_F_SIG;
++	/* none known only from both SYNs, neither with one: the home end's
++	 * and the far end's SYN-ACK to it. Opened from outside, the far end's
++	 * SYN isn't kept (it came before the entry), and the home end's
++	 * SYN-ACK says nothing of it: a stack that knows nothing of TCP-MD5
++	 * answers a signed SYN without
++	 */
++	else if ((hs & CAKE_RTT_SYN_SEEN) && (fs & CAKE_RTT_SYN_SEEN) &&
++		 !((hs | fs) & CAKE_RTT_SYN_SIG))
++		f |= CAKE_RTT_F_NOSIG;
++	if (cake_rtt_closing(c, gen))
++		f |= CAKE_RTT_F_CLOSING;
++	if (READ_ONCE(c->home.v6))
++		f |= CAKE_RTT_F_V6;
++	if (cake_rtt_far_seen(c, gen))
++		f |= CAKE_RTT_F_FAR_SEEN;
++	if (!((hs | fs) & CAKE_RTT_SYN_SEEN))
++		f |= CAKE_RTT_F_MIDWAY;
++	return f;
++}
++
++/* ms since a half's newest sample; U32_MAX: none */
++static u32 cake_rtt_age(const struct cake_rtt_end *e, u8 gen, u32 now_ms)
++{
++	u32 at = cake_rtt_end_ok(e, gen) ? READ_ONCE(e->at) : 0;
++
++	return at ? cake_rtt_since(now_ms, at) : U32_MAX;
++}
++
++/* All that is known of a connection, as of @now_ms */
++struct cake_rtt_info {
++	u32	wan_us, lan_us;		/* the estimates; 0: none yet */
++	u32	wan_age_ms, lan_age_ms;	/* since each one's newest sample;
++					 * U32_MAX: none
++					 */
++	u32	wan_n, lan_n;		/* samples taken */
++	u32	idle_ms;		/* since its last packet, either way */
++	u32	clamp;			/* rwnd_clamp's window, bytes; 0: none */
++	u16	flags;			/* CAKE_RTT_F_* */
++	u16	home_port, far_port;	/* as on the WAN wire, host order */
++	u16	home_mss, far_mss;	/* from their SYNs; 0: none */
++	s8	home_shift, far_shift;	/* window scale in effect: cake_rtt_wscale() */
++};
++
++/* Slot @slot of @t's connection of generation @gen */
++static void cake_rtt_info(const struct cake_rtt_table *t, int slot, u8 gen, u32 now_ms,
++			  struct cake_rtt_info *i)
++{
++	const struct cake_rtt_conn *c = &t->conns[slot];
++	bool far_ok = cake_rtt_end_ok(&c->far, gen);
++	u32 hs, fs;
++
++	i->flags = cake_rtt_flags(c, gen);
++	i->idle_ms = cake_rtt_quiet(c, gen, now_ms);
++	i->wan_us = cake_rtt_wan_us(c, gen);
++	i->lan_us = cake_rtt_lan_us(c, gen);
++	i->wan_age_ms = cake_rtt_age(&c->far, gen, now_ms);
++	i->lan_age_ms = cake_rtt_age(&c->home, gen, now_ms);
++	i->wan_n = far_ok ? READ_ONCE(c->far.n) : 0;
++	i->lan_n = READ_ONCE(c->home.n);
++	i->clamp = far_ok && READ_ONCE(rwnd_clamp) ? cake_rwnd_bytes(READ_ONCE(c->far.clamp), gen) : 0;
++	i->home_port = ntohs(READ_ONCE(t->ids[slot].home_port));
++	i->far_port = ntohs(READ_ONCE(t->ids[slot].far_port));
++	cake_rtt_syns(c, gen, &hs, &fs);
++	i->home_mss = CAKE_RTT_SYN_MSS(hs);
++	i->far_mss = CAKE_RTT_SYN_MSS(fs);
++	cake_rtt_wscale(c, gen, &i->home_shift, &i->far_shift);
++}
++
++/* Whether @ref's slot still holds the connection it was found holding: to
++ * call after reading through it, so that what was read is that connection's
++ */
++static bool cake_rtt_ref_ok(const struct cake_rtt_ref *ref)
++{
++	/* the entry's fields read before the key is again: a claim's
++	 * cmpxchg of the key comes before its writes to the entry
++	 */
++	smp_rmb();
++	return READ_ONCE(ref->t->keys[ref->slot]) == ref->word;
++}
++
++/* All that is known of @ref's connection, in @i: true if it was all that
++ * connection's (else the slot was taken for another as it was read)
++ */
++static bool __maybe_unused cake_rtt_get(const struct cake_rtt_ref *ref, u32 now_ms,
++					struct cake_rtt_info *i)
++{
++	cake_rtt_info(ref->t, ref->slot, cake_rtt_gen(ref->word), now_ms, i);
++	return cake_rtt_ref_ok(ref);
++}
++
++/* The connection @skb belongs to, at CAKE @sch, either way: NULL if
++ * rtt_track is off, @skb doesn't go through the WAN there (rtt_wan), is no
++ * TCP packet cake_rtt_parse() reads, or its connection isn't tracked; in
++ * @ref what to check it by after reading (cake_rtt_ref_ok()). From
++ * cake_enqueue() or cake_dequeue(), under the qdisc's lock: see "Reading an
++ * entry elsewhere" above.
++ */
++static __maybe_unused struct cake_rtt_conn *cake_rtt_find(struct Qdisc *sch,
++							   const struct sk_buff *skb,
++							   struct cake_rtt_ref *ref)
++{
++	struct cake_rtt_table *t;
++	struct cake_rtt_pkt p;
++	int slot, way;
++
++	if (!static_branch_unlikely(&cake_rtt_on))
++		return NULL;
++	t = rcu_dereference_bh(cake_rtt);
++	way = cake_rtt_way(sch, skb);
++	if (!t || way < 0 || !cake_rtt_parse(skb, way, &t->hkey, &p))
++		return NULL;
++	slot = cake_rtt_lookup(t, p.key, &ref->word);
++	if (slot < 0)
++		return NULL;
++	ref->t = t;
++	ref->slot = slot;
++	return &t->conns[slot];
++}
++
++/* rtt_interval: a figure only from estimates whose newest sample is at most
++ * this old. A busy connection samples each round trip, so this leaves out
++ * only what it has stopped refreshing: an estimate kept from before a pause
++ * (a route or a Wi-Fi link may have changed since), and the handshake's,
++ * all a connection without timestamps has, once the connection is older
++ * than this. The windowed minimum itself covers the 5 to 10 s before its
++ * newest sample.
++ */
++#define CAKE_RTT_IV_AGE_MS	(3 * CAKE_RTT_BIN_MS)
++
++/* rtt_interval: the round trip part of the interval for @c's packets (of
++ * generation @gen) as of @now_ms, in a tin of @target and @interval, in
++ * own_rtt's units, rounded up: @pct percent of its loop, the WAN and LAN
++ * sides' round trips together. 0 (the tin's interval) without a connection,
++ * without an estimate of both sides, with either's newest sample older than
++ * CAKE_RTT_IV_AGE_MS, or if the interval from it is no shorter than the
++ * tin's.
++ */
++static u16 cake_own_rtt(const struct cake_rtt_conn *c, u8 gen, u32 now_ms, u32 pct,
++			u64 target, u64 interval)
++{
++	u32 wan, lan;
++	u64 part;
++
++	if (!c)
++		return 0;
++	wan = cake_rtt_wan_us(c, gen);
++	lan = cake_rtt_lan_us(c, gen);
++	/* an age is U32_MAX without a sample */
++	if (!wan || !lan || cake_rtt_age(&c->far, gen, now_ms) > CAKE_RTT_IV_AGE_MS ||
++	    cake_rtt_age(&c->home, gen, now_ms) > CAKE_RTT_IV_AGE_MS)
++		return 0;
++	/* at most 2 * 10^6 us, times CAKE_RTT_IV_MAX percent */
++	part = div_u64(((u64)wan + lan) * pct * NSEC_PER_USEC, 100);
++	if (target + max(part, target) >= interval)
++		return 0;
++	part = DIV_ROUND_UP_ULL(part, 1ULL << CAKE_OWN_RTT_SHIFT);
++	return part > U16_MAX ? 0 : part;
++}
++
++/* rtt_interval: @flow's figure as a packet comes in whose own is @own (0:
++ * none, or not TCP). Into an empty queue, the packet's; else the longer of
++ * the two (the tin's interval, 0, longer than any), so that no connection
++ * with packets in the queue is judged faster than its own loop.
++ */
++static void cake_rtt_iv_note(const struct cake_tin_data *b, struct cake_flow *flow, u16 own,
++			     struct cake_rtt_stats *st)
++{
++	u16 cur = flow->cvars.own_rtt;
++
++	if (!flow->head) {
++		flow->cvars.own_rtt = own;
++		if (!own) {
++			cake_rtt_count(st, iv_long);
++			return;
++		}
++		cake_rtt_count(st, iv_short);
++		WRITE_ONCE(st->iv_ns, st->iv_ns + cobalt_own_interval(own, b->cparams.interval,
++								      b->cparams.target));
++	} else if (cur && (!own || own > cur)) {
++		flow->cvars.own_rtt = own;
++		cake_rtt_count(st, iv_raised);
++	}
++}
++
++/* Receive-window clamp (rwnd_clamp)
++ *
++ * The download CAKE sits after the narrowest point of a download's path,
++ * the ISP's own rate limit, and controls the far end only by dropping and
++ * marking. Two things get past it: a new connection in slow start doubles
++ * what it has in flight each round trip before any signal reaches it, and
++ * the excess waits in the ISP's queue ahead of this router, with every
++ * other device's packets behind it; and a sender that ignores CE marks
++ * keeps a standing queue in CAKE until drops bite. Every sender keeps to
++ * its peer's receive window, though: so the home end's ACKs leave with a
++ * smaller one when the connection's own measurements say the far end may
++ * have more in flight than it needs.
++ *
++ * The window, W, is what keeps the rate CAKE gives the connection going
++ * over its round trip, plus a standing queue of A, the allowance: rwnd_clamp
++ * ms, but under the tin's own target (COBALT keeps a queue above that down
++ * on its own, and the law below would never see one to act on). The
++ * download instance works it out for each connection on its own, from that
++ * connection's packets there, once an interval of two WAN round trips and a
++ * LAN one plus A (the far end's answer to an edge comes a WAN round trip
++ * after it, the queue shows the change a round trip after that):
++ *  - r: what CAKE sent on of it in the interval, over its length, in
++ *    payload bytes; the rate the scheduler gives it;
++ *  - q: the least of its own packets in CAKE that any of them left behind:
++ *    its standing queue, without the bursts. Its own, counted in and out
++ *    (and dropped), not its flow queue's: another flow hashed to the same
++ *    queue is not this connection's to answer for;
++ *  - hit: the far end sent up to the right edge the home end had let out
++ *    when the interval began, which was W's, by the time it could have: the
++ *    ACK that took the edge there out of the upload CAKE (cake_rwnd_out()
++ *    notes how long such ACKs wait), a WAN round trip (and a little) after
++ *    that. Then W is what limits it.
++ * With q* = r times A:
++ *  - q > q*: more in flight than needed. W loses half the excess, but not
++ *    below r times the round trip and A, where the measured round trip
++ *    says the rate needs it: what doesn't go away with W isn't W's.
++ *  - q = 0, and a hit, or no hit but the queue dry CAKE_RWND_DRY intervals
++ *    running with W under what the connection's share or rate could use:
++ *    CAKE might give it more. Until the sender sees a wider W and its
++ *    answer comes back, one empty queue can let W double. So W grows by
++ *    what CAKE sends on, up to one allowance in the first probe, twice
++ *    that in the next, then four and eight times, then at slow start's
++ *    pace. A queue over q* ends this probe. Only consecutive intervals
++ *    that arm a probe climb the ramp. A transient burst stops growth
++ *    for this interval, but a dry minimum still lets it recover.
++ *    A GSO packet CAKE kept whole (no-split-gso) leaves
++ *    none of itself behind, where the first of its segments would have
++ *    left the rest had CAKE split it: read as it leaves, a connection
++ *    whose packets come grouped would show no queue however many of them
++ *    wait at once, and the probe would run on past q*. So the segments
++ *    after its first count as still queued there (rwnd_group_stop; off:
++ *    the packet as it leaves). If this alone stops the probe before
++ *    it grows W, the same group can stall every probe, even with
++ *    unlimited credit. After two consecutive such intervals with a
++ *    hit, a lone connection gets at most one MSS per interval up to
++ *    its one-flow ceiling (rwnd_stall_grant). The dry probe needs no
++ *    hit, so a deadline missed (an uplink's own queue, a WAN slower
++ *    than its least, a link
++ *    that grants in bursts) can't hold a connection low while the
++ *    scheduler would serve it more; the bound keeps one that doesn't use W
++ *    (an application's pace) from growing it for nothing.
++ *  - a hit, q under q*: W gains half the shortfall.
++ *  - otherwise it is the sender, not W, that holds it back: W stays.
++ * So a connection settles where its own standing queue is A, and the whole
++ * of CAKE's queue at about A whatever the number of connections. The round
++ * trip only bounds a step down and sets the ceiling below; one measured too
++ * short, or a rate measured too low, can at worst hold W where the queue
++ * runs dry, where it can probe again; one measured too
++ * long only makes W wider. So a handshake's round trips (all a connection
++ * without timestamps has) are good enough: W is used as long as the
++ * connection keeps sending, however old they are.
++ *
++ * A new connection starts at a ceiling, as does one back from a pause (its
++ * sender may send its whole old window at once): its tin's rate over its
++ * bulk flows, up to CAKE_RWND_SPARSE_MAX queued new downloads and itself,
++ * times the round trip and A, converted to payload bytes using
++ * the share an MSS-sized packet's payload has of it (not the first packet's:
++ * one tiny packet, the far end's or anyone's with the tuple, would set it
++ * small). Its slow start runs up to that and no further, so it puts no more
++ * than A into the ISP's queue if the share was right, and the probe takes
++ * it on if its share is more. No W is below CAKE_RWND_FLOOR_SEGS segments,
++ * a new connection's first flight: enough for ACKs to keep coming (a
++ * delayed ACK waits for a second segment) and for fast retransmit.
++ *
++ * The ACKs. The upload instance gives each ACK of the home end the lesser
++ * of its own window and W as it reaches CAKE, before the ACK filter (which
++ * compares ACKs by acknowledgement and options, never by window, and drops
++ * the earlier of two: the later one's right edge is never the lower). It
++ * never raises a window (zero stays zero), never moves the right edge back
++ * from the furthest any ACK has left with (so W takes hold only as the ACKs
++ * move on), rounds up to the window scale's unit, and leaves SYNs and
++ * SYN-ACKs alone. That furthest edge, right_edge, only goes forward, by
++ * cmpxchg: two sub-cakes of a cake_mq may each have an ACK of the
++ * connection, and one that finds it moved on works its window out again.
++ * An ACK that might leave other than as noted (one this instance didn't
++ * see: before it took the connection's half over, or while the switch was
++ * off) leaves right_edge meaning nothing, and the next one seen goes as it
++ * is and sets it afresh: so the takeover, a new connection in the slot, and
++ * the switch turned on, all forget what was noted. A fraglist GSO packet
++ * (each of its packets with a header of its own) goes as it is, and its
++ * edge is noted as such.
++ *
++ * What it trusts of the round trips' entry, read as the packet path has it
++ * (cake_rtt_ref_ok() checked before an ACK is written, so a slot taken for
++ * another connection meanwhile can't pair one connection's scale with
++ * another's edge): the home end's window scale in effect, as the handshake
++ * settled it (cake_rtt_wscale()), and CAKE_RTT_F_NOSIG (both SYNs seen,
++ * neither with TCP-MD5 or TCP-AO), both taken once, at the connection's
++ * first ACK, into rw_home; TCP-MD5, TCP-AO or MPTCP (whose window is the
++ * connection's, not this subflow's sequence space) on any of its packets
++ * since, a FIN or a RST; the far half's clamp, if the download instance
++ * has seen the far end in CAKE_RWND_STALE_MS. Left alone (fail open): a
++ * connection whose scale isn't known (found mid-way, again after its entry
++ * was taken for another, or opened from outside), without NOSIG, with a
++ * signature or MPTCP seen, closing; one whose download instance no longer
++ * sees it (the download CAKE gone or its rtt_wan changed), whose tin has
++ * no rate or whose CAKE has no queue per flow (the clamp goes); an ACK
++ * that can't be made writable; anything cake_rtt_parse() doesn't read;
++ * anything not through the WAN as rtt_wan names it (the hooks run only
++ * where the round trips are measured).
++ *
++ * State, by the halves' rule: the upload instance keeps the right edge in
++ * the home half (right_edge), what it knows of the connection in
++ * t->rw_home and how long its clamped ACKs wait in t->rw_ack (the home half
++ * has no room); the download instance its interval in c->rw, a line of its
++ * own, and the clamp in the far half, which the upload instance reads.
++ * Each is tied to the slot's generation; rw_home and the clamp are cleared
++ * with their half, and all of it as the switch is turned on.
++ */
++#define CAKE_RWND_FLOOR_SEGS	10	/* no window under a first flight */
++#define CAKE_RWND_SLACK_SEGS	2	/* this close to the edge is at it */
++#define CAKE_RWND_HIT_US	2000	/* and this late (and a quarter WAN round trip) */
++#define CAKE_RWND_SPAN_MIN_US	10000	/* the shortest interval */
++#define CAKE_RWND_SPAN_MAX_US	2000000	/* and the longest */
++#define CAKE_RWND_IDLE_US	200000	/* a pause from this long: start again */
++#define CAKE_RWND_MIN_SEGS	4	/* the least an interval ends on */
++#define CAKE_RWND_DRY		2	/* intervals dry, unhit, before a probe */
++#define CAKE_RWND_DRY_RATE	4	/* ... while W is under this many times r's */
++#define CAKE_RWND_PROBE_FULL	5	/* probe at slow start's pace from this one */
++#define CAKE_RWND_SPARSE_MAX	16	/* most recent sparse queues to check at a start */
++#define CAKE_RWND_STALE_MS	(2 * CAKE_RWND_SPAN_MAX_US / USEC_PER_MSEC)
++#define CAKE_RWND_ACK_US	256	/* rw_ack's unit */
++#define CAKE_RWND_MSS		1460	/* without an MSS option in the SYN */
++#define CAKE_RWND_MAX_WIN	((u32)U16_MAX << TCP_MAX_WSCALE)
++
++/* c->rw's state */
++enum {
++	CAKE_RWND_S_RUN		= BIT(0),	/* an interval is running */
++	CAKE_RWND_S_EDGE	= BIT(1),	/* edge0 is a right edge of W's */
++	CAKE_RWND_S_HIT		= BIT(2),	/* the far end sent up to it */
++	CAKE_RWND_S_PROBE	= BIT(3),	/* W grows with what CAKE sends on */
++	CAKE_RWND_S_TAIL	= BIT(4),	/* only the group stopped an unspent probe */
++	CAKE_RWND_S_STALL	= BIT(5),	/* previous interval qualified */
++	CAKE_RWND_S_BLOCK	= BIT(6),	/* congestion or competition seen */
++	CAKE_RWND_S_AT_EDGE	= BIT(7),	/* edge already reached as the probe began */
++	CAKE_RWND_S_DROP	= BIT(8),	/* marked data dropped here */
++	CAKE_RWND_S_PREV_DROP	= BIT(9),	/* or in the preceding interval */
++	CAKE_RWND_S_RECOVERY	= BIT(10),	/* possible retransmission, hold growth */
++	CAKE_RWND_S_DRY		= GENMASK(12, 11), /* consecutive dry intervals, saturated */
++};
++
++static_assert(CAKE_RWND_DRY <= (CAKE_RWND_S_DRY >> __bf_shf(CAKE_RWND_S_DRY)));
++
++/* What an interval ends in: cake_rwnd_law() */
++enum {
++	CAKE_RWND_HOLD,
++	CAKE_RWND_TIGHTEN,
++	CAKE_RWND_GROW,
++	CAKE_RWND_PROBE,
++};
++
++/* An interval's measurements, in payload bytes */
++struct cake_rwnd_iv {
++	u64	rate;		/* per second */
++	u32	qmin;		/* its least queue */
++	u32	qtarget;	/* the allowance at that rate */
++	u32	rtt_us;		/* the WAN and LAN round trips */
++	u32	allow_us;	/* A */
++	bool	hit;		/* it sent up to W's right edge in time */
++	bool	dry;		/* dry long enough, W under what it could use */
++};
++
++/* A for tin @b, us: rwnd_clamp's, but at most 4/5 of the tin's target */
++static u32 cake_rwnd_allow(const struct cake_tin_data *b)
++{
++	u64 cap = div_u64(b->cparams.target * 4, 5 * NSEC_PER_USEC);
++
++	return min_t(u64, (u64)READ_ONCE(rwnd_clamp) * USEC_PER_MSEC, cap);
++}
++
++/* What rwnd_clamp reads of @ref's connection (cake_rtt_get()), for the
++ * download instance at a start and an interval's ends: false if the slot
++ * was taken for another as it read. @ok: it may be clamped; @est: both
++ * round trips there.
++ */
++static bool cake_rwnd_look(const struct cake_rtt_ref *ref, u32 now_ms,
++			   struct cake_rtt_info *i, bool *ok, bool *est)
++{
++	if (!cake_rtt_get(ref, now_ms, i))
++		return false;
++	*ok = i->home_shift != CAKE_RTT_WS_UNKNOWN && (i->flags & CAKE_RTT_F_NOSIG) &&
++	      !(i->flags & (CAKE_RTT_F_SIG | CAKE_RTT_F_CLOSING));
++	*est = i->wan_us && i->lan_us;
++	if (!i->home_mss)
++		i->home_mss = CAKE_RWND_MSS;
++	return true;
++}
++
++/* @data's part of @len, /65536 */
++static u16 cake_rwnd_frac(u32 data, u32 len)
++{
++	return len ? min_t(u64, div_u64((u64)data << 16, len), U16_MAX) : U16_MAX;
++}
++
++/* An interval: long enough for the far end to answer an edge (a WAN round
++ * trip) and for the queue to show it (a round trip more)
++ */
++static u32 cake_rwnd_span(u32 wan_us, u32 lan_us, u32 allow_us)
++{
++	return clamp_t(u32, 2 * wan_us + lan_us + allow_us, CAKE_RWND_SPAN_MIN_US,
++		       CAKE_RWND_SPAN_MAX_US);
++}
++
++/* W for a connection starting (again) in tin @b, sharing with @flows,
++ * its own included: the tin's rate shared out, over the round trip and A
++ */
++static u32 cake_rwnd_ceiling(const struct cake_tin_data *b, u32 flows, u16 frac,
++			     u32 rtt_us, u32 allow_us, u32 floor)
++{
++	u64 share = div_u64((b->tin_rate_bps * frac) >> 16, max(flows, 1U));
++	u64 w = div_u64(share * (rtt_us + allow_us), USEC_PER_SEC);
++
++	return clamp_t(u64, w, floor, CAKE_RWND_MAX_WIN);
++}
++
++/* The control law: W after an interval @iv, never under @floor. What it did
++ * (CAKE_RWND_*); CAKE_RWND_PROBE leaves W for the probe to grow.
++ */
++static int cake_rwnd_law(u32 *win, const struct cake_rwnd_iv *iv, u32 floor)
++{
++	int what = CAKE_RWND_HOLD;
++	u64 w = *win;
++
++	if (iv->qmin > iv->qtarget) {
++		u64 need = div_u64(iv->rate * (iv->rtt_us + iv->allow_us), USEC_PER_SEC);
++		u32 cut = (iv->qmin - iv->qtarget) / 2;
++
++		w = max(w > cut ? w - cut : 0, min(w, need));
++		what = CAKE_RWND_TIGHTEN;
++	} else if (!iv->qmin && (iv->hit || iv->dry)) {
++		what = CAKE_RWND_PROBE;
++	} else if (iv->hit) {
++		w += (iv->qtarget - iv->qmin) / 2;
++		what = CAKE_RWND_GROW;
++	}
++	*win = clamp_t(u64, w, floor, CAKE_RWND_MAX_WIN);
++	return what;
++}
++
++/* W into c->rw, and for the upload instance into the far half (@win 0: none) */
++static void cake_rwnd_set(struct cake_rtt_conn *c, u32 win, u8 gen)
++{
++	WRITE_ONCE(c->rw.win, win);
++	WRITE_ONCE(c->far.clamp, cake_rwnd_word(win, gen));
++}
++
++/* @c's clamp, if there is one, gone: where it may not hold */
++static void cake_rwnd_clear(struct cake_rtt_conn *c, u8 gen)
++{
++	if (READ_ONCE(c->rw.gen) == gen && READ_ONCE(c->rw.win)) {
++		cake_rwnd_set(c, 0, gen);
++		WRITE_ONCE(c->rw.state, 0);
++	}
++}
++
++/* A probe can grant credit only below the maximum. A GROW decision can
++ * round down to no change, even before publishing the window on an ACK.
++ */
++static bool cake_rwnd_positive(int action, u32 old, u32 next)
++{
++	return action == CAKE_RWND_PROBE ? old < CAKE_RWND_MAX_WIN :
++	       action == CAKE_RWND_GROW && next > old;
++}
++
++/* The bits of rw_home[@slot] in @clear off and those in @set on, by
++ * cmpxchg: two sub-cakes of a cake_mq may both be at it
++ */
++static void cake_rwnd_home(struct cake_rtt_table *t, int slot, u32 clear, u32 set)
++{
++	u32 old = READ_ONCE(t->rw_home[slot]), new;
++
++	do {
++		new = (old & ~clear) | set;
++		if (new == old)
++			return;
++	} while (!try_cmpxchg(&t->rw_home[slot], &old, new));
++}
++
++/* A connection's W set to @win afresh, as of @gen, its first interval to
++ * begin at its next dequeue, the far end's highest sequence @hi
++ */
++static void cake_rwnd_start(struct cake_rtt_conn *c, u32 win, u16 frac, u32 mss, u8 gen,
++			    u32 hi)
++{
++	struct cake_rwnd *rw = &c->rw;
++
++	WRITE_ONCE(rw->frac, frac);
++	WRITE_ONCE(rw->mss, mss);
++	WRITE_ONCE(rw->qtarget, 0);
++	WRITE_ONCE(rw->qown, 0);
++	WRITE_ONCE(rw->in_len, 0);
++	WRITE_ONCE(rw->in_data, 0);
++	WRITE_ONCE(rw->hi, hi);
++	WRITE_ONCE(rw->probe_left, 0);
++	WRITE_ONCE(rw->probe_streak, 0);
++	WRITE_ONCE(rw->state, 0);
++	WRITE_ONCE(rw->gen, gen);
++	cake_rwnd_set(c, win, gen);
++}
++
++/* An interval's credit in queue bytes, at least an MSS worth even when
++ * the measured allowance rounds to zero. The queue stop still uses the
++ * actual allowance. A zero streak has no credit.
++ */
++static u32 cake_rwnd_budget(u32 target, u32 mss, u8 streak)
++{
++	if (!streak)
++		return 0;
++	if (streak >= CAKE_RWND_PROBE_FULL)
++		return U32_MAX;
++	return min_t(u64, (u64)max(target, mss) << (streak - 1), U32_MAX);
++}
++
++/* An interval begins at @now_us: the edge the far end must reach for W to
++ * be what limits it is the furthest the home end has let out, if that was
++ * W's (lowered), and by when: that edge's ACK out of the upload CAKE (as
++ * long as its last clamped ACKs waited there), a WAN round trip and a
++ * little after. A probe goes on if @state has one.
++ */
++static void cake_rwnd_begin(struct cake_rtt_table *t, int slot, const struct cake_rtt_info *i,
++			    u32 now_us, u32 allow_us, u16 state)
++{
++	struct cake_rtt_conn *c = &t->conns[slot];
++	u32 h = READ_ONCE(t->rw_home[slot]);
++	struct cake_rwnd *rw = &c->rw;
++	u32 gen = READ_ONCE(rw->gen) & CAKE_RWND_H_GEN;
++	u8 streak = 0;
++
++	if (!(state & CAKE_RWND_S_RUN))
++		WRITE_ONCE(c->far.wan_marks, 0);
++	WRITE_ONCE(c->far.excess_n, 0);
++	WRITE_ONCE(rw->start, now_us);
++	WRITE_ONCE(rw->last, now_us);
++	WRITE_ONCE(rw->span, cake_rwnd_span(i->wan_us, i->lan_us, allow_us));
++	WRITE_ONCE(rw->bytes, 0);
++	WRITE_ONCE(rw->qmin, U32_MAX);
++	WRITE_ONCE(rw->in_len, 0);
++	WRITE_ONCE(rw->in_data, 0);
++	state = (state & (CAKE_RWND_S_PROBE | CAKE_RWND_S_STALL | CAKE_RWND_S_DRY)) |
++		CAKE_RWND_S_RUN | (state & CAKE_RWND_S_DROP ? CAKE_RWND_S_PREV_DROP : 0);
++	if (state & CAKE_RWND_S_PROBE)
++		streak = min_t(u32, READ_ONCE(rw->probe_streak) + 1, CAKE_RWND_PROBE_FULL);
++	WRITE_ONCE(rw->probe_left, cake_rwnd_budget(READ_ONCE(rw->qtarget),
++						    READ_ONCE(rw->mss), streak));
++	WRITE_ONCE(rw->probe_streak, streak);
++	if ((h & (CAKE_RWND_H_SET | CAKE_RWND_H_GEN | CAKE_RWND_H_CLAMPED)) ==
++	    (CAKE_RWND_H_SET | gen | CAKE_RWND_H_CLAMPED)) {
++		u32 edge = READ_ONCE(c->home.right_edge);
++
++		WRITE_ONCE(rw->edge0, edge);
++		if ((state & CAKE_RWND_S_PROBE) &&
++		    edge - READ_ONCE(rw->hi) <= CAKE_RWND_SLACK_SEGS * READ_ONCE(rw->mss))
++			state |= CAKE_RWND_S_AT_EDGE;
++		WRITE_ONCE(rw->hit_by, now_us + READ_ONCE(t->rw_ack[slot]) * CAKE_RWND_ACK_US +
++				       i->wan_us + i->wan_us / 4 + CAKE_RWND_HIT_US);
++		state |= CAKE_RWND_S_EDGE;
++	}
++	WRITE_ONCE(rw->state, state);
++}
++
++/* A stopped probe can have credit left even after a real queue has
++ * drained. Require the actual tail-only stop, an edge hit and another
++ * probe decision. Only a second consecutive stall earns a grant.
++ */
++static u32 cake_rwnd_stall_credit(const struct cake_tin_data *b, u16 state, u32 win,
++				  u32 ceiling, u32 mss)
++{
++	if (!(state & (CAKE_RWND_S_HIT | CAKE_RWND_S_AT_EDGE)) || win >= ceiling ||
++	    (state & (CAKE_RWND_S_PROBE | CAKE_RWND_S_BLOCK | CAKE_RWND_S_DROP |
++		      CAKE_RWND_S_RECOVERY)) ||
++	    READ_ONCE(b->bulk_flow_count) + READ_ONCE(b->sparse_flow_count) > 1 ||
++	    !READ_ONCE(rwnd_group_stop) || !READ_ONCE(rwnd_stall_grant))
++		return 0;
++	return min(mss, ceiling - win);
++}
++
++/* Each sampled interval is in exactly one denominator. A low sample,
++ * a burst of multiple samples, a handshake-only interval or a restart
++ * breaks the single-echo chain. An empty interval supplies no evidence.
++ */
++static void cake_rwnd_wan_count(struct cake_rwnd_stats *st, struct cake_rtt_end *far,
++				u32 allow_us, bool hs_only, bool positive)
++{
++	bool high = READ_ONCE(far->excess_min) > max(3000U, 2 * allow_us);
++	u8 marks = READ_ONCE(far->wan_marks);
++	u8 n = READ_ONCE(far->excess_n);
++
++	if (hs_only) {
++		WRITE_ONCE(far->wan_marks, 0);
++		return;
++	}
++	if (!n)
++		return;
++	if (n == 1) {
++		cake_rtt_count(st, single);
++		WRITE_ONCE(far->wan_marks, high ? CAKE_WAN_HIGH : 0);
++		if (!high)
++			return;
++		cake_rtt_count(st, single_high);
++		if (marks & CAKE_WAN_PAIR) {
++			cake_rtt_count(st, paired);
++			if (positive)
++				cake_rtt_count(st, pair_hold);
++		}
++		return;
++	}
++
++	WRITE_ONCE(far->wan_marks, 0);
++	cake_rtt_count(st, observed);
++	if (high) {
++		cake_rtt_count(st, elevated);
++		if (marks & CAKE_WAN_SPREAD)
++			cake_rtt_count(st, spanned);
++		if (positive)
++			cake_rtt_count(st, would_hold);
++	}
++}
++
++/* The interval ends at @now_us, in tin @b: the law, and the next one begins */
++static void cake_rwnd_end(struct cake_rtt_table *t, int slot, const struct cake_rtt_info *i,
++			  const struct cake_tin_data *b, u32 now_us, u32 allow_us, u16 state)
++{
++	struct cake_rwnd_stats *st = this_cpu_ptr(t->rwnd_stats);
++	struct cake_rtt_conn *c = &t->conns[slot];
++	struct cake_rwnd *rw = &c->rw;
++	u32 in_len = READ_ONCE(rw->in_len), floor, ceiling, credit = 0;
++	u16 frac = READ_ONCE(rw->frac);
++	u32 win = READ_ONCE(rw->win);
++	u8 gen = READ_ONCE(rw->gen), dry = FIELD_GET(CAKE_RWND_S_DRY, state);
++	struct cake_rwnd_iv iv;
++	u32 old = win;
++	u64 wire, use;
++	int action;
++
++	/* the payload's part of what arrived in the window, if anything did */
++	if (in_len) {
++		frac = cake_rwnd_frac(READ_ONCE(rw->in_data), in_len);
++		WRITE_ONCE(rw->frac, frac);
++	}
++	wire = div_u64((u64)READ_ONCE(rw->bytes) * USEC_PER_SEC,
++		       max(now_us - READ_ONCE(rw->start), 1U));
++	iv.rate = (wire * frac) >> 16;
++	iv.qmin = ((u64)READ_ONCE(rw->qmin) * frac) >> 16;
++	iv.qtarget = div_u64(iv.rate * allow_us, USEC_PER_SEC);
++	iv.rtt_us = i->wan_us + i->lan_us;
++	iv.allow_us = allow_us;
++	floor = CAKE_RWND_FLOOR_SEGS * READ_ONCE(rw->mss);
++	ceiling = cake_rwnd_ceiling(b, READ_ONCE(b->bulk_flow_count), frac, iv.rtt_us,
++				    allow_us, floor);
++	/* A sender already at the clamped edge can be silent until its
++	 * next ACK. Count that hit only for a qualified tail-only stop.
++	 */
++	if (!iv.qmin && (state & CAKE_RWND_S_TAIL))
++		credit = cake_rwnd_stall_credit(b, state, win, ceiling, READ_ONCE(rw->mss));
++	iv.hit = (state & CAKE_RWND_S_HIT) || credit;
++	/* dry without a hit, the ACKs carrying W: a probe after
++	 * CAKE_RWND_DRY of them, if W is under the share a new connection
++	 * would start at, or a few times what the rate it gets now needs.
++	 * One sending at its application's pace leaves W where it is, and
++	 * one whose ACKs W didn't lower (its own window the smaller) never
++	 * counts.
++	 */
++	dry = !iv.hit && !iv.qmin && (state & CAKE_RWND_S_EDGE) ?
++	      min_t(u32, dry + 1, CAKE_RWND_DRY) : 0;
++	use = max_t(u64, ceiling,
++		    div_u64(CAKE_RWND_DRY_RATE * iv.rate * (iv.rtt_us + allow_us), USEC_PER_SEC));
++	iv.dry = dry >= CAKE_RWND_DRY && win < use;
++
++	/* Evaluate the normal law once. A suspected retransmission can
++	 * withhold growth, but never prevent a local queue tightening.
++	 */
++	action = cake_rwnd_law(&win, &iv, floor);
++	if (state & CAKE_RWND_S_RECOVERY) {
++		if (cake_rwnd_positive(action, old, win))
++			cake_rtt_count(st, held);
++		if (action == CAKE_RWND_PROBE || action == CAKE_RWND_GROW) {
++			action = CAKE_RWND_HOLD;
++			win = old;
++		}
++		dry = 0;
++	}
++
++	if (action == CAKE_RWND_PROBE && credit) {
++		cake_rtt_count(st, gstall);
++		if (state & CAKE_RWND_S_STALL) {
++			win += credit;
++			cake_rtt_count(st, ggrant);
++		}
++	}
++	cake_rwnd_wan_count(st, &c->far, allow_us, i->flags & CAKE_RTT_F_HS_ONLY,
++			    cake_rwnd_positive(action, old, win));
++
++	/* Keep the sample chain and local drop history across intervals. */
++	state = CAKE_RWND_S_RUN | (state & CAKE_RWND_S_DROP) |
++		FIELD_PREP(CAKE_RWND_S_DRY, dry);
++	if (action == CAKE_RWND_PROBE && credit && win < ceiling)
++		state |= CAKE_RWND_S_STALL;
++	switch (action) {
++	case CAKE_RWND_TIGHTEN:
++		cake_rtt_count(st, tighten);
++		break;
++	case CAKE_RWND_GROW:
++		cake_rtt_count(st, grow);
++		break;
++	case CAKE_RWND_PROBE:
++		if (iv.hit)
++			cake_rtt_count(st, probe);
++		else
++			cake_rtt_count(st, dry);
++		state |= CAKE_RWND_S_PROBE;
++		break;
++	}
++	/* where the probe stops: A in queued bytes */
++	WRITE_ONCE(rw->qtarget, div_u64(wire * allow_us, USEC_PER_SEC));
++	cake_rwnd_set(c, win, gen);
++	cake_rwnd_begin(t, slot, i, now_us, allow_us, state);
++}
++
++/* The c->rw of a far end's packet marked by cake_rwnd_data() that is still
++ * that connection's, or NULL
++ */
++static struct cake_rwnd *cake_rwnd_of(struct cake_rtt_table *t, const struct sk_buff *skb)
++{
++	const struct cobalt_skb_cb *cb = get_cobalt_cb(skb);
++	int slot = cb->rtt_slot & (BIT(CAKE_RTT_SLOT_BITS) - 1);
++	struct cake_rwnd *rw = &t->conns[slot].rw;
++
++	if (cb->rtt_slot >> CAKE_RTT_SLOT_BITS != t->epoch || READ_ONCE(rw->gen) != cb->rtt_gen ||
++	    !READ_ONCE(rw->win) || cake_rtt_gen(READ_ONCE(t->keys[slot])) != cb->rtt_gen)
++		return NULL;
++	return rw;
++}
++
++/* Simultaneous starts can all be sparse. At a start only, count the other
++ * new queues with clamped download data waiting. Bound the walk under the
++ * qdisc lock. Empty queues, DNS and pure ACKs don't get a share here.
++ */
++static u32 cake_rwnd_start_flows(const struct cake_tin_data *b, u32 flows,
++				 struct cake_rtt_table *t, const struct cake_rwnd *self)
++{
++	const struct cake_flow *flow;
++	int seen = 0;
++
++	if (!b->sparse_flow_count)
++		return flows;
++	list_for_each_entry_reverse(flow, &b->new_flows, flowchain) {
++		const struct cake_rwnd *rw;
++
++		if (++seen > CAKE_RWND_SPARSE_MAX)
++			break;
++		if (!flow->head || (get_cobalt_cb(flow->tail)->rtt &
++				    (CAKE_RTT_CB_RWND | CAKE_RTT_CB_OUT)) != CAKE_RTT_CB_RWND)
++			continue;
++		rw = cake_rwnd_of(t, flow->tail);
++		if (rw && rw != self)
++			flows++;
++	}
++	return flows;
++}
++
++/* @c's W set afresh for the far end's @data bytes in @len, in @segs
++ * segments (@p): it is new, or back from a pause, or its clamp went.
++ * False: it isn't to be clamped now (and has no clamp).
++ */
++static bool cake_rwnd_restart(const struct cake_rtt_ref *ref, struct cake_rtt_conn *c,
++			      const struct cake_tin_data *b, u32 flows,
++			      const struct cake_rtt_pkt *p, u32 len, u32 data, u32 segs,
++			      u64 now, u32 allow_us, struct cake_rwnd_stats *st)
++{
++	u8 gen = cake_rtt_gen(ref->word);
++	struct cake_rtt_info i;
++	bool ok, est;
++	u16 frac;
++
++	if (!cake_rwnd_look(ref, cake_rtt_ms(now), &i, &ok, &est))
++		return false;
++	if (!ok || !est) {
++		cake_rwnd_clear(c, gen);
++		if (ok)
++			cake_rtt_count(st, est);
++		return false;
++	}
++	/* a segment's payload over its length, as an MSS-sized one of the
++	 * far end's would have it, whatever this one's size: its headers
++	 * (each segment's, for a GSO packet) on an MSS
++	 */
++	frac = cake_rwnd_frac(i.home_mss, i.home_mss + (len - min(len, data)) / max(segs, 1U));
++	flows = cake_rwnd_start_flows(b, flows, ref->t, &c->rw);
++	cake_rwnd_start(c, cake_rwnd_ceiling(b, flows, frac, i.wan_us + i.lan_us, allow_us,
++					     CAKE_RWND_FLOOR_SEGS * i.home_mss),
++			frac, i.home_mss, gen, p->end);
++	cake_rtt_count(st, start);
++	return true;
++}
++
++/* Cancel only the extra grant. Ordinary probing still follows the
++ * measured queue. Another grant needs two fresh, clean intervals.
++ */
++static u16 cake_rwnd_block(struct cake_rwnd *rw, u16 state)
++{
++	if (state & (CAKE_RWND_S_PROBE | CAKE_RWND_S_TAIL)) {
++		state &= ~(CAKE_RWND_S_STALL | CAKE_RWND_S_TAIL);
++		state |= CAKE_RWND_S_BLOCK;
++	}
++	WRITE_ONCE(rw->state, state);
++	return state;
++}
++
++/* A sequence regression on its own is also normal reordering.
++ * Require the missing bytes at the home end's cumulative ACK, a gap
++ * beyond two segments, and a newer sender timestamp than packets already
++ * delivered. A retransmission could also be for a recent drop here.
++ */
++static bool cake_rwnd_recovery(const struct cake_rtt_conn *c, const struct cake_rtt_pkt *p,
++			       u32 behind, u16 state, u8 gen, u64 now)
++{
++	u32 now_ms, ack;
++	u64 last;
++
++	if (!(state & CAKE_RWND_S_RUN) ||
++	    (state & (CAKE_RWND_S_DROP | CAKE_RWND_S_PREV_DROP | CAKE_RWND_S_RECOVERY)) ||
++	    !p->ts || (p->tcp_flags & (TCPHDR_SYN | TCPHDR_FIN | TCPHDR_RST)) ||
++	    behind <= 2 * READ_ONCE(c->rw.mss) || READ_ONCE(c->rw.qown) ||
++	    !cake_rtt_end_ok(&c->home, gen) || !cake_rtt_end_ok(&c->far, gen) ||
++	    !(READ_ONCE(c->home.flags) & CAKE_RTT_E_ACK))
++		return false;
++	ack = READ_ONCE(c->home.rcv);
++	if (ack - p->seq >= p->end - p->seq)
++		return false;
++	last = READ_ONCE(c->far.last);
++	now_ms = cake_rtt_ms(now);
++	return cake_rtt_since24(now_ms, (u32)last & 0xffffff) < CAKE_RTT_TS_STALE_MS &&
++	       cake_rtt_ts_new(last, gen, p->tsval, now_ms) == CAKE_RTT_TS_NEW;
++}
++
++/* The far end's packet @p (in @skb) reaching the download CAKE in tin @b,
++ * the CAKE's flow mode @flow_mode, with @flows bulk flows its own included,
++ * its connection @c found as @ref: W set if there is none, or after a
++ * pause; what arrived counted; whether it reached the edge in time; and
++ * marked for cake_rwnd_dequeue(). Nothing of the round trips' entry is read
++ * here but at a start: what it holds is looked at as each interval ends.
++ */
++static void cake_rwnd_data(const struct cake_rtt_ref *ref, struct cake_rtt_conn *c,
++			   const struct cake_tin_data *b, u8 flow_mode, u32 flows,
++			   const struct sk_buff *skb, const struct cake_rtt_pkt *p,
++			   u64 now, struct cake_rtt_mark *m, struct cake_rwnd_stats *st)
++{
++	u32 len = qdisc_pkt_len(skb), data, now_us, allow_us, hi, w, d;
++	u8 gen = cake_rtt_gen(ref->word);
++	u16 state;
++	struct cake_rwnd *rw = &c->rw;
++
++	/* data only; the upload instance counts what its ACKs leave alone */
++	data = p->end - p->seq - !!(p->tcp_flags & TCPHDR_SYN) - !!(p->tcp_flags & TCPHDR_FIN);
++	if (!data)
++		return;
++	/* no rate to share out, or no queue of its own to measure: no clamp */
++	if (!b->tin_rate_bps || !(flow_mode & CAKE_FLOW_FLOWS)) {
++		cake_rwnd_clear(c, gen);
++		if (b->tin_rate_bps)
++			cake_rtt_count(st, mode);
++		else
++			cake_rtt_count(st, unshaped);
++		return;
++	}
++	allow_us = cake_rwnd_allow(b);
++	if (!allow_us)
++		return;
++	now_us = cake_rtt_us(now);
++	state = READ_ONCE(rw->state);
++	if (!READ_ONCE(rw->win) || READ_ONCE(rw->gen) != gen ||
++	    !(READ_ONCE(c->far.clamp) & ~CAKE_RWND_GEN) ||
++	    ((state & CAKE_RWND_S_RUN) &&
++	     now_us - READ_ONCE(rw->last) > max_t(u32, 2 * READ_ONCE(rw->span),
++						  CAKE_RWND_IDLE_US))) {
++		if (!cake_rwnd_restart(ref, c, b, flows, p, len, data,
++				       skb_is_gso(skb) ? skb_shinfo(skb)->gso_segs : 1, now,
++				       allow_us, st))
++			return;
++		state = 0;
++	}
++	/* the payload's part counts only what is in the window, about the
++	 * highest it sent (a packet from outside with the tuple, far off it,
++	 * neither counts nor moves it)
++	 */
++	w = 2 * READ_ONCE(rw->win) + U16_MAX;
++	hi = READ_ONCE(rw->hi);
++	d = p->end - hi;
++	if (d <= w || -d <= w) {
++		/* A gap, retransmission or reordering makes a grant unsafe. */
++		if (p->seq != hi && (state & (CAKE_RWND_S_PROBE | CAKE_RWND_S_TAIL)))
++			state = cake_rwnd_block(rw, state);
++		if (after(p->end, hi)) {
++			WRITE_ONCE(rw->hi, p->end);
++		} else if (before(p->end, hi) && -d > 2 * READ_ONCE(rw->mss)) {
++			cake_rtt_count(st, gaps);
++			if (state & (CAKE_RWND_S_DROP | CAKE_RWND_S_PREV_DROP))
++				cake_rtt_count(st, local_gaps);
++			if (READ_ONCE(rwnd_recovery_hold) &&
++			    cake_rwnd_recovery(c, p, -d, state, gen, now)) {
++				cake_rtt_count(st, recovery);
++				if ((state & CAKE_RWND_S_PROBE) && READ_ONCE(rw->probe_left))
++					cake_rtt_count(st, stopped);
++				state &= ~(CAKE_RWND_S_PROBE | CAKE_RWND_S_TAIL |
++					   CAKE_RWND_S_STALL);
++				state |= CAKE_RWND_S_RECOVERY;
++				WRITE_ONCE(rw->state, state);
++				WRITE_ONCE(rw->probe_streak, 0);
++				WRITE_ONCE(rw->probe_left, 0);
++			}
++		}
++		WRITE_ONCE(rw->in_len, READ_ONCE(rw->in_len) + len);
++		WRITE_ONCE(rw->in_data, READ_ONCE(rw->in_data) + data);
++	}
++	WRITE_ONCE(rw->qown, READ_ONCE(rw->qown) + len);
++	/* the edge reached as soon as the far end could have: W limits it
++	 * (a TSO sender may hold back a little, waiting for more window)
++	 */
++	if ((state & (CAKE_RWND_S_EDGE | CAKE_RWND_S_HIT)) == CAKE_RWND_S_EDGE &&
++	    !after(now_us, READ_ONCE(rw->hit_by)) &&
++	    !before(p->end + CAKE_RWND_SLACK_SEGS * READ_ONCE(rw->mss), READ_ONCE(rw->edge0)))
++		WRITE_ONCE(rw->state, state | CAKE_RWND_S_HIT);
++
++	if (!m->flags) {
++		m->slot = ref->slot | (u16)ref->t->epoch << CAKE_RTT_SLOT_BITS;
++		m->gen = gen;
++	}
++	m->flags |= CAKE_RTT_CB_RWND;
++}
++
++/* A marked packet dropped by CAKE: if a far end's marked by
++ * cake_rwnd_data(), its own queue the shorter
++ */
++static void cake_rwnd_dropped(const struct sk_buff *skb)
++{
++	u32 len = qdisc_pkt_len(skb), own;
++	struct cake_rtt_table *t;
++	struct cake_rwnd *rw;
++
++	if (!static_branch_unlikely(&cake_rwnd_on) ||
++	    (get_cobalt_cb(skb)->rtt & (CAKE_RTT_CB_RWND | CAKE_RTT_CB_OUT)) != CAKE_RTT_CB_RWND)
++		return;
++	t = rcu_dereference_bh(cake_rtt);
++	if (!t)
++		return;
++	rw = cake_rwnd_of(t, skb);
++	if (!rw)
++		return;
++	own = READ_ONCE(rw->qown);
++	WRITE_ONCE(rw->qown, own > len ? own - len : 0);
++	cake_rwnd_block(rw, READ_ONCE(rw->state) | CAKE_RWND_S_DROP);
++}
++
++/* What of GSO packet @skb would still be queued once the first of its
++ * segments had left, had cake_enqueue() split it. @len is its
++ * qdisc_pkt_len(): the packet, and its headers once more for each segment
++ * after the first (where it holds no more than the packet, the first
++ * segment's payload alone is taken as gone).
++ */
++static u32 cake_rwnd_tail(const struct sk_buff *skb, u32 len)
++{
++	const struct skb_shared_info *sh = skb_shinfo(skb);
++	u32 hdr = 0;
++
++	if (sh->gso_segs < 2)
++		return 0;
++	if (len > skb->len)
++		hdr = (len - skb->len) / (sh->gso_segs - 1);
++	return len - min_t(u32, len, hdr + sh->gso_size);
++}
++
++/* A far end's packet marked by cake_rwnd_data() leaving the download CAKE at
++ * instance @tag, from tin @b, @left bytes of its flow queue behind it
++ */
++static void cake_rwnd_dequeue(struct cake_rtt_table *t, const struct sk_buff *skb,
++			      u64 now, u16 tag, const struct cake_tin_data *b, u32 left,
++			      bool busy)
++{
++	const struct cobalt_skb_cb *cb = get_cobalt_cb(skb);
++	int slot = cb->rtt_slot & (BIT(CAKE_RTT_SLOT_BITS) - 1);
++	u32 allow_us, len, now_us, bytes, own;
++	struct cake_rtt_conn *c = &t->conns[slot];
++	struct cake_rwnd *rw;
++	struct cake_rtt_ref ref;
++	struct cake_rtt_info i;
++	bool ok, est;
++	u16 state;
++
++	/* turned off since, another table's mark, the slot taken for another
++	 * connection while the packet waited, or its half taken over by
++	 * another instance
++	 */
++	rw = cake_rwnd_of(t, skb);
++	if (!rw || !cake_rtt_end_ok(&c->far, cb->rtt_gen) || READ_ONCE(c->far.owner) != tag)
++		return;
++	allow_us = cake_rwnd_allow(b);
++	if (!allow_us)
++		return;
++	ref.t = t;
++	ref.slot = slot;
++	ref.word = READ_ONCE(t->keys[slot]);
++	len = qdisc_pkt_len(skb);
++	/* its own packets left in CAKE: none if its flow queue is empty (a
++	 * count gone astray, by a reset, comes right there)
++	 */
++	own = READ_ONCE(rw->qown);
++	own = left && own > len ? own - len : 0;
++	WRITE_ONCE(rw->qown, own);
++	own = min(own, left);
++	now_us = cake_rtt_us(now);
++	state = READ_ONCE(rw->state);
++	if (!(state & CAKE_RWND_S_RUN)) {
++		if (cake_rwnd_look(&ref, cake_rtt_ms(now), &i, &ok, &est) && ok && est)
++			cake_rwnd_begin(t, slot, &i, now_us, allow_us, state);
++		return;
++	}
++
++	bytes = READ_ONCE(rw->bytes) + len;
++	WRITE_ONCE(rw->bytes, bytes);
++	WRITE_ONCE(rw->last, now_us);
++	/* The minimum for a whole GSO packet is what its last segment
++	 * leaves. Only the probe stop below needs the first segment's view.
++	 */
++	if (own < READ_ONCE(rw->qmin))
++		WRITE_ONCE(rw->qmin, own);
++	if (state & CAKE_RWND_S_PROBE) {
++		/* A GSO packet's own segments after its first count. */
++		u32 target = READ_ONCE(rw->qtarget), tail = 0;
++		u32 credit = READ_ONCE(rw->probe_left);
++
++		if (skb_is_gso(skb) && READ_ONCE(rwnd_group_stop))
++			tail = cake_rwnd_tail(skb, len);
++		if ((u64)own + tail > target) {
++			state &= ~CAKE_RWND_S_PROBE;
++			if (!left && credit && !(state & CAKE_RWND_S_BLOCK) &&
++			    credit == cake_rwnd_budget(target, READ_ONCE(rw->mss),
++						       READ_ONCE(rw->probe_streak)))
++				state |= CAKE_RWND_S_TAIL;
++			WRITE_ONCE(rw->state, state);
++			if (own <= target)
++				cake_rtt_count(this_cpu_ptr(t->rwnd_stats), gstop);
++		} else if (credit) {
++			u32 take = min(credit, len);
++			u64 w = READ_ONCE(rw->win) + (((u64)take * READ_ONCE(rw->frac)) >> 16);
++
++			WRITE_ONCE(rw->probe_left, credit - take);
++			cake_rwnd_set(c, min_t(u64, w, CAKE_RWND_MAX_WIN), cb->rtt_gen);
++		}
++	}
++	/* The stop itself must leave no backlog. A later burst from this
++	 * same flow can drain within the tin's target. Cancel on a longer
++	 * wait, another flow or tin, a busy sibling or a congestion mark.
++	 */
++	if ((state & CAKE_RWND_S_TAIL) &&
++	    (busy || own != left || now - cobalt_get_enqueue_time(skb) > b->cparams.target ||
++	     READ_ONCE(b->bulk_flow_count) + READ_ONCE(b->sparse_flow_count) > 1 ||
++	     cobalt_ecn(skb) == INET_ECN_CE))
++		state = cake_rwnd_block(rw, state);
++	if (now_us - READ_ONCE(rw->start) < READ_ONCE(rw->span) ||
++	    bytes < CAKE_RWND_MIN_SEGS * READ_ONCE(rw->mss) ||
++	    !cake_rwnd_look(&ref, cake_rtt_ms(now), &i, &ok, &est))
++		return;
++	/* Do not give a grant against a backlog still present at the decision. */
++	if (own)
++		state &= ~CAKE_RWND_S_TAIL;
++	if (ok && est)
++		cake_rwnd_end(t, slot, &i, b, now_us, allow_us, state);
++	else
++		cake_rwnd_clear(c, cb->rtt_gen);
++}
++
++/* @nwin into @skb's TCP header (@p's). The checksum, in every ip_summed
++ * state: with CHECKSUM_PARTIAL it is yet to be worked out over the new
++ * window; otherwise the field and the checksum change by amounts that
++ * cancel in a sum over the packet, so a CHECKSUM_COMPLETE skb->csum holds.
++ * False: it couldn't be made writable, and is as it was.
++ */
++static bool cake_rwnd_write(struct sk_buff *skb, const struct cake_rtt_pkt *p, u16 nwin)
++{
++	__be16 to = htons(nwin);
++	struct tcphdr *th;
++
++	/* an ACK may be a clone (a tap's, or the stack's own), or have its
++	 * header in a page: copied first
++	 */
++	if (skb_ensure_writable(skb, p->thoff + p->thlen))
++		return false;
++	th = (struct tcphdr *)(skb->data + p->thoff);
++	inet_proto_csum_replace2(&th->check, skb, th->window, to, false);
++	th->window = to;
++	return true;
++}
++
++/* What the upload instance takes, at a connection's first ACK it sees, of
++ * what the handshake settled: CAKE_RWND_H_* for rw_home
++ */
++static u32 cake_rwnd_first(const struct cake_rtt_conn *c, u8 gen)
++{
++	u32 h = CAKE_RWND_H_SET | (gen & CAKE_RWND_H_GEN);
++	u16 f = cake_rtt_flags(c, gen);
++	s8 home, far;
++
++	if (f & CAKE_RTT_F_SIG)
++		return h | CAKE_RWND_H_NEVER;
++	cake_rtt_wscale(c, gen, &home, &far);
++	if (home != CAKE_RTT_WS_UNKNOWN && (f & CAKE_RTT_F_NOSIG))
++		h |= CAKE_RWND_H_OK | (u32)home << CAKE_RWND_H_SHIFT_BIT;
++	return h;
++}
++
++/* The home end's packet @p (in @skb) reaching the upload CAKE, its
++ * connection @c found as @ref: an ACK's window lowered to the connection's
++ * clamp as far as the right edge lets it, and marked for cake_rwnd_out()
++ * if it may be
++ */
++static void cake_rwnd_ack(const struct cake_rtt_ref *ref, struct cake_rtt_conn *c,
++			  struct sk_buff *skb, const struct cake_rtt_pkt *p, u64 now,
++			  struct cake_rtt_mark *m, struct cake_rwnd_stats *st)
++{
++	u32 win = ntohs(p->win), hwin = win, clamp = 0, h, unit, cur;
++	struct cake_rtt_table *t = ref->t;
++	u8 gen = cake_rtt_gen(ref->word);
++	int slot = ref->slot;
++	bool frag, far_ok;
++	u8 shift;
++
++	if ((p->tcp_flags & (TCPHDR_SYN | TCPHDR_RST | TCPHDR_ACK)) != TCPHDR_ACK)
++		return;
++	h = READ_ONCE(t->rw_home[slot]);
++	if ((h & (CAKE_RWND_H_SET | CAKE_RWND_H_GEN)) !=
++	    (CAKE_RWND_H_SET | (gen & CAKE_RWND_H_GEN))) {
++		/* the first ACK seen: it goes as it is, the far end may have
++		 * had a window up to its edge, not to go back from
++		 */
++		u32 nh = cake_rwnd_first(c, gen);
++
++		shift = (nh & CAKE_RWND_H_SHIFT) >> CAKE_RWND_H_SHIFT_BIT;
++		if (!cake_rtt_ref_ok(ref))
++			return;
++		WRITE_ONCE(c->home.right_edge, p->ack + (win << shift));
++		/* another sub-cake's first ACK may have got there first */
++		try_cmpxchg(&t->rw_home[slot], &h, nh);
++		return;
++	}
++	if (h & CAKE_RWND_H_NEVER) {
++		cake_rtt_count(st, sig);
++		return;
++	}
++	if (!(h & CAKE_RWND_H_OK)) {
++		cake_rtt_count(st, ws);
++		return;
++	}
++	far_ok = cake_rtt_end_ok(&c->far, gen);
++	/* a signature or MPTCP from now on: never again (and the edge needn't
++	 * be kept); closing: nothing more to clamp
++	 */
++	if (p->sig || p->mptcp || READ_ONCE(c->home.sig) || (far_ok && READ_ONCE(c->far.sig))) {
++		cake_rwnd_home(t, slot, 0, CAKE_RWND_H_NEVER);
++		cake_rtt_count(st, sig);
++		return;
++	}
++	if (READ_ONCE(c->home.fin) || (far_ok && READ_ONCE(c->far.fin))) {
++		cake_rtt_count(st, closing);
++		return;
++	}
++	cake_rtt_count(st, acks);
++	if (far_ok) {
++		clamp = cake_rwnd_bytes(READ_ONCE(c->far.clamp), gen);
++		/* one the download instance has stopped seeing to */
++		if (clamp && cake_rtt_since(cake_rtt_ms(now), READ_ONCE(c->far.seen)) >
++			     CAKE_RWND_STALE_MS) {
++			cake_rtt_count(st, stale);
++			clamp = 0;
++		}
++	}
++	/* what was read, all of this connection's: the slot not taken for
++	 * another since it was found
++	 */
++	if (!cake_rtt_ref_ok(ref))
++		return;
++	shift = (h & CAKE_RWND_H_SHIFT) >> CAKE_RWND_H_SHIFT_BIT;
++	unit = 1U << shift;
++	frag = skb_is_gso(skb) && (skb_shinfo(skb)->gso_type & SKB_GSO_FRAGLIST);
++	cur = READ_ONCE(c->home.right_edge);
++	for (;;) {
++		u32 nwin = win, edge;
++
++		if (clamp && win) {
++			/* rounded up: never zero, never short of the edge */
++			u32 want = DIV_ROUND_UP(clamp, unit), keep = 0;
++
++			if (after(cur, p->ack))
++				keep = DIV_ROUND_UP(cur - p->ack, unit);
++			nwin = min(win, max(want, keep));
++		}
++		if (nwin < win && frag) {
++			/* its other packets would leave with the window it came with */
++			cake_rtt_count(st, write);
++			nwin = win;
++		}
++		if (nwin != hwin) {
++			if (cake_rwnd_write(skb, p, nwin))
++				hwin = nwin;
++			else
++				cake_rtt_count(st, write);
++		}
++		edge = p->ack + (hwin << shift);
++		/* noted, unless another got further meanwhile: then its window
++		 * again against that
++		 */
++		if (!after(edge, cur) || try_cmpxchg(&c->home.right_edge, &cur, edge))
++			break;
++	}
++	if (hwin < win)
++		cake_rtt_count(st, rewritten);
++	if (!(h & CAKE_RWND_H_CLAMPED) != !(hwin < win))
++		cake_rwnd_home(t, slot, hwin < win ? 0 : CAKE_RWND_H_CLAMPED,
++			       hwin < win ? CAKE_RWND_H_CLAMPED : 0);
++	if (!clamp)
++		return;
++	if (!m->flags) {
++		m->slot = slot | (u16)t->epoch << CAKE_RTT_SLOT_BITS;
++		m->gen = gen;
++	}
++	m->flags |= CAKE_RTT_CB_RWND | CAKE_RTT_CB_OUT;
++}
++
++/* A clamped ACK marked by cake_rwnd_ack() leaving the upload CAKE at @now:
++ * how long it waited there, for the download instance's deadline
++ * (cake_rwnd_begin())
++ */
++static void cake_rwnd_out(struct cake_rtt_table *t, const struct sk_buff *skb, u64 now)
++{
++	const struct cobalt_skb_cb *cb = get_cobalt_cb(skb);
++	int slot = cb->rtt_slot & (BIT(CAKE_RTT_SLOT_BITS) - 1);
++	s64 waited = (s64)now - ktime_to_ns(cb->enqueue_time);
++	u16 v;
++
++	if (cb->rtt_slot >> CAKE_RTT_SLOT_BITS != t->epoch ||
++	    cake_rtt_gen(READ_ONCE(t->keys[slot])) != cb->rtt_gen)
++		return;
++	v = waited > 0 ? min_t(u64, div_u64(waited, CAKE_RWND_ACK_US * NSEC_PER_USEC), U16_MAX) : 0;
++	if (READ_ONCE(t->rw_ack[slot]) != v)
++		WRITE_ONCE(t->rw_ack[slot], v);
++}
++
++/* rwnd_clamp's part of a packet's arrival at a WAN CAKE, its connection @c
++ * found as @ref, @out: leaving for the internet, as the round trips reckon
++ * it (rtt_wan); else in tin @b of a CAKE of flow mode @flow_mode, with
++ * @flows bulk flows its own included
++ */
++static void cake_rwnd_enqueue(const struct cake_rtt_ref *ref, struct cake_rtt_conn *c,
++			      const struct cake_tin_data *b, u8 flow_mode, u32 flows,
++			      struct sk_buff *skb, const struct cake_rtt_pkt *p, bool out,
++			      u64 now, struct cake_rtt_mark *m)
++{
++	struct cake_rwnd_stats *st;
++
++	if (!READ_ONCE(rwnd_clamp))
++		return;
++	st = this_cpu_ptr(ref->t->rwnd_stats);
++	if (out)
++		cake_rwnd_ack(ref, c, skb, p, now, m, st);
++	else
++		cake_rwnd_data(ref, c, b, flow_mode, flows, skb, p, now, m, st);
++}
++
++/* cake_enqueue()'s, with rtt_track on: @skb's connection, if it goes through
++ * the WAN at CAKE @sch, in tin @b and flow @flow: with rtt_interval its
++ * flow's figure, with rwnd_clamp its window. A packet that isn't measured
++ * here notes nothing, but takes a figure its flow kept from when this CAKE
++ * measured (rtt_wan rewritten) away.
++ */
++static void cake_rtt_enqueue_skb(struct Qdisc *sch, const struct cake_tin_data *b,
++				 struct cake_flow *flow, struct sk_buff *skb,
++				 u64 now, struct cake_rtt_mark *m)
++{
++	struct cake_sched_data *q = qdisc_priv(sch);
++	struct cake_rtt_table *t = rcu_dereference_bh(cake_rtt);
++	bool iv = static_branch_unlikely(&cake_rtt_iv_on);
++	bool rw = static_branch_unlikely(&cake_rwnd_on);
++	struct cake_rtt_conn *c;
++	struct cake_rtt_ref ref;
++	struct cake_rtt_pkt p;
++	int way;
++	u16 own;
++
++	if (!t)
++		return;
++	way = cake_rtt_way(sch, skb);
++	if (way < 0) {
++		if (iv && unlikely(flow->cvars.own_rtt))
++			flow->cvars.own_rtt = 0;
++		return;
++	}
++	c = __cake_rtt_enqueue(t, skb, way, now, cake_rtt_tag(q->config), m,
++			       iv || rw ? &ref : NULL, rw ? &p : NULL);
++	if (rw && c)
++		cake_rwnd_enqueue(&ref, c, b, READ_ONCE(q->config->flow_mode),
++				  b->bulk_flow_count + (flow->set != CAKE_SET_BULK), skb, &p, way,
++				  now, m);
++	if (!iv)
++		return;
++	own = cake_own_rtt(c, c ? cake_rtt_gen(ref.word) : 0, cake_rtt_ms(now),
++			   READ_ONCE(rtt_interval), b->cparams.target, b->cparams.interval);
++	/* the slot taken for another connection as it was read: no figure */
++	if (own && !cake_rtt_ref_ok(&ref))
++		own = 0;
++	cake_rtt_iv_note(b, flow, own, this_cpu_ptr(t->stats));
++}
++
++/* Sparse pings can keep a sibling active indefinitely. If its traffic
++ * has not even moved our share outside the normal resync band, it need
++ * not veto recovery. An unknown share is never evidence of spare rate.
++ */
++static bool cake_rwnd_mq_busy(const struct cake_sched_data *q)
++{
++	u64 rate, share, band;
++
++	if (!q->config->is_shared || q->active_queues == 1)
++		return false;
++	rate = READ_ONCE(q->config->rate_bps);
++	share = READ_ONCE(q->rb_cap);
++	band = rate >> 8;
++	return !q->active_queues || !rate || !share ||
++	       share > rate + band || share + band < rate;
++}
++
++/* cake_dequeue()'s: @skb leaving tin @b, marked, @left bytes of its flow
++ * queue behind, @backlog bytes across all tins
++ */
++static void cake_rtt_dequeue_skb(struct cake_sched_data *q, const struct cake_tin_data *b,
++				 const struct sk_buff *skb, u64 now, u32 left, u32 backlog)
++{
++	struct cake_rtt_table *t = rcu_dereference_bh(cake_rtt);
++	u8 f = get_cobalt_cb(skb)->rtt;
++	u16 tag;
++
++	if (!t)
++		return;
++	tag = cake_rtt_tag(q->config);
++	if (f & CAKE_RTT_CB_RWND) {
++		if (f & CAKE_RTT_CB_OUT)
++			cake_rwnd_out(t, skb, now);
++		else
++			cake_rwnd_dequeue(t, skb, now, tag, b, left, backlog != left ||
++					  cake_rwnd_mq_busy(q));
++	}
++	cake_rtt_dequeue(t, skb, now, tag);
++}
++
++static struct cake_rtt_table *cake_rtt_alloc(void)
++{
++	struct cake_rtt_table *t = vzalloc(sizeof(*t));
++	int i;
++
++	if (!t)
++		return NULL;
++	t->stats = alloc_percpu(struct cake_rtt_stats);
++	t->rwnd_stats = alloc_percpu(struct cake_rwnd_stats);
++	if (!t->stats || !t->rwnd_stats) {
++		free_percpu(t->stats);
++		free_percpu(t->rwnd_stats);
++		vfree(t);
++		return NULL;
++	}
++	get_random_bytes(&t->hkey, sizeof(t->hkey));
++	/* the slots' generations start anywhere, and the table's epoch is
++	 * the last one's and one: a mark of the last table's matches nothing
++	 * here (cake_rtt_dequeue())
++	 */
++	for (i = 0; i < CAKE_RTT_SLOTS; i++)
++		t->keys[i] = get_random_u8();
++	t->epoch = (READ_ONCE(cake_rtt_epochs) + 1) & (BIT(16 - CAKE_RTT_SLOT_BITS) - 1);
++	WRITE_ONCE(cake_rtt_epochs, t->epoch);
++	return t;
++}
++
++static void cake_rtt_free(struct cake_rtt_table *t)
++{
++	if (!t)
++		return;
++	free_percpu(t->stats);
++	free_percpu(t->rwnd_stats);
++	vfree(t);
++}
++
++/* The module's end (cake_module_exit(), a failed init, and the parameter's
++ * free op on a failed load or after the exit): no CAKE is left to use the
++ * table, but the parameter files are still there until after ->exit(), so
++ * a reader of rtt_conns may hold the table and a write to rtt_track may be
++ * on its way. Under the parameter lock, as they are, the table is taken
++ * away and no write may bring one back; it is freed a grace period later.
++ * Idempotent.
++ */
++static void cake_rtt_teardown(void)
++{
++	struct cake_rtt_table *t;
++
++	kernel_param_lock(THIS_MODULE);
++	cake_rtt_gone = true;
++	static_branch_disable(&cake_rtt_iv_on);
++	static_branch_disable(&cake_rtt_on);
++	t = rcu_replace_pointer(cake_rtt, NULL, true);
++	WRITE_ONCE(rtt_track, false);
++	kernel_param_unlock(THIS_MODULE);
++	if (!t)
++		return;
++	synchronize_rcu();
++	cake_rtt_free(t);
++}
++
++/* rtt_interval's key: on while it and rtt_track both are. Called with the
++ * module's parameter lock held, as both switches' setters are; with the
++ * module going (cake_rtt_gone) rtt_track stays off, and so does the key,
++ * which cake_rtt_teardown() turns off with rtt_track's.
++ */
++static void cake_rtt_iv_sync(void)
++{
++	if (READ_ONCE(rtt_track) && READ_ONCE(rtt_interval))
++		static_branch_enable(&cake_rtt_iv_on);
++	else
++		static_branch_disable(&cake_rtt_iv_on);
++}
++
++/* rtt_track: the table and the packet path's hooks, on or off */
++static int cake_rtt_track_set(const char *val, const struct kernel_param *kp)
++{
++	struct cake_rtt_table *t;
++	bool on;
++	int err;
++
++	err = kstrtobool(val ?: "1", &on);
++	if (err)
++		return err;
++	/* the module on its way out: cake_rtt_teardown() */
++	if (cake_rtt_gone)
++		return -ENODEV;
++	if (on == READ_ONCE(rtt_track))
++		return 0;
++	if (on) {
++		if (!IS_ENABLED(CONFIG_64BIT))
++			return -EOPNOTSUPP;
++		t = cake_rtt_alloc();
++		if (!t)
++			return -ENOMEM;
++		rcu_assign_pointer(cake_rtt, t);
++		static_branch_enable(&cake_rtt_on);
++	} else {
++		static_branch_disable(&cake_rtt_on);
++		/* serialised by the module's parameter lock */
++		t = rcu_replace_pointer(cake_rtt, NULL, true);
++		synchronize_rcu();
++		cake_rtt_free(t);
++	}
++	WRITE_ONCE(rtt_track, on);
++	cake_rtt_iv_sync();
++	return 0;
++}
++
++/* A load that fails after rtt_track=1 was parsed never runs the module's
++ * init or exit: the table goes here (and again, harmlessly, at unload)
++ */
++static void cake_rtt_track_free(void *arg)
++{
++	cake_rtt_teardown();
++}
++
++static const struct kernel_param_ops cake_rtt_track_ops = {
++	.flags	= KERNEL_PARAM_OPS_FL_NOARG,
++	.set	= cake_rtt_track_set,
++	.get	= param_get_bool,
++	.free	= cake_rtt_track_free,
++};
++module_param_cb(rtt_track, &cake_rtt_track_ops, &rtt_track, 0644);
++MODULE_PARM_DESC(rtt_track, "Measure each TCP connection's round trips at the WAN's CAKEs (rtt_wan): rtt_conns, rtt_stats");
++
++/* rtt_wan: the names, checked, swapped in, and the count moved */
++#define CAKE_RTT_WAN_LEN	(CAKE_RTT_WAN_MAX * (IFNAMSIZ + 4))	/* with spaces */
++
++static int cake_rtt_wan_set(const char *val, const struct kernel_param *kp)
++{
++	struct cake_rtt_wan *w, *old;
++	char *buf, *s, *name;
++	int err = -EINVAL;
++
++	if (!val)
++		val = "";
++	if (strnlen(val, CAKE_RTT_WAN_LEN + 1) > CAKE_RTT_WAN_LEN)
++		return -EINVAL;
++	w = kzalloc(sizeof(*w), GFP_KERNEL);
++	buf = kstrdup(val, GFP_KERNEL);
++	if (!w || !buf) {
++		err = -ENOMEM;
++		goto out;
++	}
++	s = strim(buf);
++	while (*s && (name = strsep(&s, ","))) {
++		name = strim(name);
++		if (w->n == CAKE_RTT_WAN_MAX || !dev_valid_name(name))
++			goto out;
++		strscpy(w->name[w->n++], name, IFNAMSIZ);
++		if (!s)
++			break;
++		if (!*s)	/* a comma last */
++			goto out;
++	}
++	/* under the module's parameter lock, as each write and read is */
++	old = rcu_replace_pointer(cake_rtt_wan, w, true);
++	/* the names before the count: cake_rtt_resolve()'s acquire */
++	smp_store_release(&cake_rtt_wan_seq, cake_rtt_wan_seq + 2);
++	if (old)
++		kfree_rcu(old, rcu);
++	w = NULL;
++	err = 0;
++out:
++	kfree(buf);
++	kfree(w);
++	return err;
++}
++
++static int cake_rtt_wan_get(char *buf, const struct kernel_param *kp)
++{
++	const struct cake_rtt_wan *w = rcu_dereference_protected(cake_rtt_wan, true);
++	int i, len = 0;
++
++	for (i = 0; w && i < w->n; i++)
++		len += scnprintf(buf + len, PAGE_SIZE - len, "%s%s", i ? "," : "", w->name[i]);
++	return len + scnprintf(buf + len, PAGE_SIZE - len, "\n");
++}
++
++/* At unload (after the module's exit: no CAKE is left), or a failed load */
++static void cake_rtt_wan_free(void *arg)
++{
++	kfree(rcu_replace_pointer(cake_rtt_wan, NULL, true));
++}
++
++static const struct kernel_param_ops cake_rtt_wan_ops = {
++	.set	= cake_rtt_wan_set,
++	.get	= cake_rtt_wan_get,
++	.free	= cake_rtt_wan_free,
++};
++
++module_param_cb(rtt_wan, &cake_rtt_wan_ops, NULL, 0644);
++MODULE_PARM_DESC(rtt_wan, "rtt_track's WAN devices, comma-separated: a CAKE on one is the upload side, a packet from one's ingress the download's (empty: none measured)");
++
++/* rtt_interval: 0 (off) to CAKE_RTT_IV_MAX percent */
++static int cake_rtt_interval_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int pct;
++	int err;
++
++	err = kstrtouint(val, 0, &pct);
++	if (err)
++		return err;
++	if (pct > CAKE_RTT_IV_MAX)
++		return -EINVAL;
++	WRITE_ONCE(rtt_interval, pct);
++	cake_rtt_iv_sync();
++	return 0;
++}
++
++static const struct kernel_param_ops cake_rtt_interval_ops = {
++	.set	= cake_rtt_interval_set,
++	.get	= param_get_uint,
++};
++module_param_cb(rtt_interval, &cake_rtt_interval_ops, &rtt_interval, 0644);
++MODULE_PARM_DESC(rtt_interval, "With rtt_track, each TCP flow's COBALT interval from its own round trip: this percent of its loop (WAN + LAN) plus CAKE's target, at least twice the target, never longer than rtt's (0: off; 200: twice its loop; 100: its loop; up to 1000)");
++
++static int cake_rtt_read_only(const char *val, const struct kernel_param *kp)
++{
++	return -EPERM;
++}
++
++/* rtt_stats: the counters, summed over the CPUs, and the connections now */
++static int cake_rtt_stats_get(char *buf, const struct kernel_param *kp)
++{
++	struct cake_rtt_stats s = {};
++	struct cake_rtt_table *t;
++	u32 conns = 0, slots = 0;
++	int cpu, i, len;
++
++	rcu_read_lock();
++	t = rcu_dereference(cake_rtt);
++	if (t) {
++		slots = CAKE_RTT_SLOTS;
++		for (i = 0; i < CAKE_RTT_SLOTS; i++)
++			conns += cake_rtt_hash(READ_ONCE(t->keys[i])) > CAKE_RTT_BUSY;
++		for_each_possible_cpu(cpu) {
++			const struct cake_rtt_stats *c = per_cpu_ptr(t->stats, cpu);
++
++			s.wan += READ_ONCE(c->wan);
++			s.lan += READ_ONCE(c->lan);
++			s.syn += READ_ONCE(c->syn);
++			s.evict += READ_ONCE(c->evict);
++			s.full += READ_ONCE(c->full);
++			s.late += READ_ONCE(c->late);
++			s.clash += READ_ONCE(c->clash);
++			s.iv_short += READ_ONCE(c->iv_short);
++			s.iv_long += READ_ONCE(c->iv_long);
++			s.iv_raised += READ_ONCE(c->iv_raised);
++			s.iv_ns += READ_ONCE(c->iv_ns);
++		}
++	}
++	rcu_read_unlock();
++
++	len = scnprintf(buf, PAGE_SIZE,
++			"conns=%u wan=%llu lan=%llu syn=%llu evict=%llu full=%llu late=%llu clash=%llu slots=%u",
++			conns, s.wan, s.lan, s.syn, s.evict, s.full, s.late, s.clash, slots);
++	if (READ_ONCE(rtt_interval))
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++				 " iv_short=%llu iv_long=%llu iv_raised=%llu iv_mean_us=%llu",
++				 s.iv_short, s.iv_long, s.iv_raised,
++				 s.iv_short ? div64_u64(s.iv_ns, s.iv_short * NSEC_PER_USEC) : 0);
++	return len + scnprintf(buf + len, PAGE_SIZE - len, "\n");
++}
++
++static const struct kernel_param_ops cake_rtt_stats_ops = {
++	.set	= cake_rtt_read_only,
++	.get	= cake_rtt_stats_get,
++};
++module_param_cb(rtt_stats, &cake_rtt_stats_ops, NULL, 0444);
++MODULE_PARM_DESC(rtt_stats, "rtt_track's counters: conns (tracked now), wan, lan and syn (samples, syn the handshake's), evict, full, late, clash; with rtt_interval on, its own: iv_short and iv_long (flows starting with an interval of their own and with the tin's), iv_raised (a busy flow's raised), iv_mean_us (iv_short's mean interval at the tin's target)");
++
++struct cake_rtt_recent {
++	u32	idle;
++	u16	slot;
++};
++
++static int cake_rtt_recent_cmp(const void *a, const void *b)
++{
++	const struct cake_rtt_recent *x = a, *y = b;
++
++	return x->idle < y->idle ? -1 : x->idle > y->idle;
++}
++
++/* rtt_conns: a line per connection, the most recently active first, as many
++ * as fit in a page:
++ *   home_port far_port wan_us lan_us wan_n lan_n idle_ms clamp flags
++ * all decimal but flags (CAKE_RTT_F_*), in hex
++ */
++static int cake_rtt_conns_get(char *buf, const struct kernel_param *kp)
++{
++	u32 now_ms = cake_rtt_ms(ktime_get_ns()), n = 0, i;
++	struct cake_rtt_recent *list;
++	struct cake_rtt_table *t;
++	int len = 0;
++
++	list = kvmalloc_array(CAKE_RTT_SLOTS, sizeof(*list), GFP_KERNEL);
++	if (!list)
++		return -ENOMEM;
++
++	/* read under RCU, sorted outside it, printed under it again; the
++	 * table is the same throughout (rtt_track's changes, and the
++	 * module's end, wait for the parameter lock this runs under)
++	 */
++	rcu_read_lock();
++	t = rcu_dereference(cake_rtt);
++	for (i = 0; t && i < CAKE_RTT_SLOTS; i++) {
++		u64 w = READ_ONCE(t->keys[i]);
++
++		if (cake_rtt_hash(w) <= CAKE_RTT_BUSY)
++			continue;
++		list[n].idle = cake_rtt_quiet(&t->conns[i], cake_rtt_gen(w), now_ms);
++		list[n++].slot = i;
++	}
++	rcu_read_unlock();
++	sort(list, n, sizeof(*list), cake_rtt_recent_cmp, NULL);
++	rcu_read_lock();
++	t = rcu_dereference(cake_rtt);
++	for (i = 0; t && i < n; i++) {
++		struct cake_rtt_info info;
++		char line[96];
++		int l;
++
++		u64 w = READ_ONCE(t->keys[list[i].slot]);
++
++		if (cake_rtt_hash(w) <= CAKE_RTT_BUSY)
++			continue;
++		cake_rtt_info(t, list[i].slot, cake_rtt_gen(w), now_ms, &info);
++		l = scnprintf(line, sizeof(line), "%u %u %u %u %u %u %u %u %x\n",
++			      info.home_port, info.far_port, info.wan_us, info.lan_us,
++			      info.wan_n, info.lan_n, info.idle_ms, info.clamp,
++			      info.flags);
++		if (len + l >= PAGE_SIZE)
++			break;
++		memcpy(buf + len, line, l);
++		len += l;
++	}
++	rcu_read_unlock();
++	kvfree(list);
++	return len;
++}
++
++static const struct kernel_param_ops cake_rtt_conns_ops = {
++	.set	= cake_rtt_read_only,
++	.get	= cake_rtt_conns_get,
++};
++module_param_cb(rtt_conns, &cake_rtt_conns_ops, NULL, 0400);
++MODULE_PARM_DESC(rtt_conns, "rtt_track's connections, the most recently active first: home_port far_port wan_us lan_us wan_n lan_n idle_ms clamp flags (hex)");
++
++/* rwnd_clamp: 0 off, else the standing queue in ms each download may keep */
++static int cake_rwnd_clamp_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int ms;
++	int err;
++
++	err = kstrtouint(val ?: "", 0, &ms);
++	if (err)
++		return err;
++	if (ms > CAKE_RWND_MAX_MS)
++		return -EINVAL;
++	/* serialised by the module's parameter lock */
++	if (ms && !READ_ONCE(rwnd_clamp)) {
++		struct cake_rtt_table *t = rcu_dereference_protected(cake_rtt, true);
++		int i;
++
++		/* what was noted before it was last off means nothing now: the
++		 * edges moved on without it. Once no packet is in the hooks
++		 * from then, all of it goes.
++		 */
++		if (t) {
++			synchronize_rcu();
++			for (i = 0; i < CAKE_RTT_SLOTS; i++) {
++				cake_rwnd_forget(t, i);
++				WRITE_ONCE(t->conns[i].far.clamp, 0);
++				WRITE_ONCE(t->conns[i].rw.win, 0);
++				WRITE_ONCE(t->conns[i].rw.state, 0);
++			}
++		}
++		WRITE_ONCE(rwnd_clamp, ms);
++		static_branch_enable(&cake_rwnd_on);
++	} else if (!ms) {
++		static_branch_disable(&cake_rwnd_on);
++		WRITE_ONCE(rwnd_clamp, 0);
++	} else {
++		WRITE_ONCE(rwnd_clamp, ms);
++	}
++	return 0;
++}
++
++static const struct kernel_param_ops cake_rwnd_clamp_ops = {
++	.set	= cake_rwnd_clamp_set,
++	.get	= param_get_uint,
++};
++module_param_cb(rwnd_clamp, &cake_rwnd_clamp_ops, &rwnd_clamp, 0644);
++MODULE_PARM_DESC(rwnd_clamp, "Hold each download's receive window to its round trip and rate at the WAN's CAKEs (rtt_wan), with this many ms of standing queue (1-4, and under each tin's target; 0: off; needs rtt_track): rwnd_stats");
++module_param(rwnd_group_stop, bool, 0644);
++MODULE_PARM_DESC(rwnd_group_stop, "rwnd_clamp's probe counts the segments of a GSO packet CAKE kept whole (no-split-gso) as queued behind its first, as they would be had CAKE split it (on by default; off: the packet as it leaves): rwnd_stats' gstop");
++module_param(rwnd_recovery_hold, bool, 0644);
++MODULE_PARM_DESC(rwnd_recovery_hold, "Hold window growth on likely TCP recovery (default on, requires rwnd_clamp)");
++module_param(rwnd_stall_grant, bool, 0644);
++MODULE_PARM_DESC(rwnd_stall_grant, "Recover from repeated GSO-only probe stops by at most one MSS per interval (default on, requires rwnd_clamp and rwnd_group_stop)");
++
++/* rwnd_stats: the counters, summed over the CPUs, and the connections with
++ * a clamp that were active in the last second
++ */
++static int cake_rwnd_stats_get(char *buf, const struct kernel_param *kp)
++{
++	u32 now_ms = cake_rtt_ms(ktime_get_ns()), conns = 0;
++	bool on = READ_ONCE(rwnd_clamp);
++	struct cake_rwnd_stats s = {};
++	struct cake_rtt_table *t;
++	int cpu, i;
++
++	rcu_read_lock();
++	t = rcu_dereference(cake_rtt);
++	if (t) {
++		for (i = 0; on && i < CAKE_RTT_SLOTS; i++) {
++			const struct cake_rtt_conn *c = &t->conns[i];
++			u64 key = READ_ONCE(t->keys[i]);
++			u8 gen = cake_rtt_gen(key);
++
++			if (cake_rtt_hash(key) > CAKE_RTT_BUSY && cake_rtt_end_ok(&c->far, gen) &&
++			    cake_rwnd_bytes(READ_ONCE(c->far.clamp), gen) &&
++			    cake_rtt_quiet(c, gen, now_ms) < CAKE_RTT_SHORT_MS)
++				conns++;
++		}
++		for_each_possible_cpu(cpu) {
++			const struct cake_rwnd_stats *c = per_cpu_ptr(t->rwnd_stats, cpu);
++
++			s.acks += READ_ONCE(c->acks);
++			s.rewritten += READ_ONCE(c->rewritten);
++			s.start += READ_ONCE(c->start);
++			s.tighten += READ_ONCE(c->tighten);
++			s.grow += READ_ONCE(c->grow);
++			s.probe += READ_ONCE(c->probe);
++			s.dry += READ_ONCE(c->dry);
++			s.gstop += READ_ONCE(c->gstop);
++			s.gstall += READ_ONCE(c->gstall);
++			s.ggrant += READ_ONCE(c->ggrant);
++			s.gaps += READ_ONCE(c->gaps);
++			s.local_gaps += READ_ONCE(c->local_gaps);
++			s.recovery += READ_ONCE(c->recovery);
++			s.held += READ_ONCE(c->held);
++			s.stopped += READ_ONCE(c->stopped);
++			s.observed += READ_ONCE(c->observed);
++			s.elevated += READ_ONCE(c->elevated);
++			s.spanned += READ_ONCE(c->spanned);
++			s.would_hold += READ_ONCE(c->would_hold);
++			s.single += READ_ONCE(c->single);
++			s.single_high += READ_ONCE(c->single_high);
++			s.paired += READ_ONCE(c->paired);
++			s.pair_hold += READ_ONCE(c->pair_hold);
++			s.est += READ_ONCE(c->est);
++			s.unshaped += READ_ONCE(c->unshaped);
++			s.mode += READ_ONCE(c->mode);
++			s.ws += READ_ONCE(c->ws);
++			s.sig += READ_ONCE(c->sig);
++			s.closing += READ_ONCE(c->closing);
++			s.stale += READ_ONCE(c->stale);
++			s.write += READ_ONCE(c->write);
++		}
++	}
++	rcu_read_unlock();
++
++	return scnprintf(buf, PAGE_SIZE,
++			 "conns=%u acks=%llu rewritten=%llu start=%llu tighten=%llu grow=%llu probe=%llu dry=%llu gstop=%llu est=%llu unshaped=%llu mode=%llu ws=%llu sig=%llu closing=%llu stale=%llu write=%llu gstall=%llu ggrant=%llu gaps=%llu local_gaps=%llu recovery=%llu held=%llu stopped=%llu observed=%llu elevated=%llu spanned=%llu would_hold=%llu single=%llu single_high=%llu paired=%llu pair_hold=%llu\n",
++			 conns, s.acks, s.rewritten, s.start, s.tighten, s.grow, s.probe, s.dry,
++			 s.gstop, s.est, s.unshaped, s.mode, s.ws, s.sig, s.closing, s.stale,
++			 s.write, s.gstall, s.ggrant, s.gaps, s.local_gaps,
++			 s.recovery, s.held, s.stopped,
++			 s.observed, s.elevated, s.spanned, s.would_hold,
++			 s.single, s.single_high, s.paired, s.pair_hold);
++}
++
++static const struct kernel_param_ops cake_rwnd_stats_ops = {
++	.set	= cake_rtt_read_only,
++	.get	= cake_rwnd_stats_get,
++};
++module_param_cb(rwnd_stats, &cake_rwnd_stats_ops, NULL, 0444);
++MODULE_PARM_DESC(rwnd_stats, "rwnd_clamp's counters: conns (clamped, active in the last second), acks, rewritten (windows lowered), start, tighten, grow, probe, dry, gstop (group stops), gstall (qualified stalls), ggrant (grants), TCP recovery and WAN delay samples; left alone: est, unshaped, mode, ws, sig, closing, stale, write");
++
++
+ /* The DSCP to choose the tin by, for a CAKE that washes */
+ static u8 cake_wash_diffserv(struct sk_buff *skb)
+ {
+@@ -3025,6 +6357,7 @@
+ 	struct cake_tin_data *b;
+ 	struct cake_flow *flow;
+ 	bool same_flow = false;
++	struct cake_rtt_mark rtt = {};
+ 
+ #if IS_ENABLED(CONFIG_NF_CONNTRACK)
+ 	if (READ_ONCE(wnd_clamp) &&
+@@ -3044,6 +6377,12 @@
+ 	idx--;
+ 	flow = &b->flows[idx];
+ 
++	/* a TCP packet through the WAN: its connection's round trips, and
++	 * with rtt_interval its flow's interval
++	 */
++	if (static_branch_unlikely(&cake_rtt_on))
++		cake_rtt_enqueue_skb(sch, b, flow, skb, now, &rtt);
++
+ 	/* ensure shaper state isn't stale */
+ 	if (!b->tin_backlog) {
+ 		if (ktime_before(b->time_next_packet, now))
+@@ -3107,6 +6446,8 @@
+ 				last_off = seg_off;
+ 			}
+ 			get_cobalt_cb(seg)->adjusted_len = adjusted;
++			get_cobalt_cb(seg)->pure_ack = false;
++			cake_rtt_mark_skb(seg, &rtt);
+ 
+ 			numsegs++;
+ 			slen += seg_len;
+@@ -3143,6 +6484,7 @@
+ 		cobalt_set_enqueue_time(skb, now);
+ 		get_cobalt_cb(skb)->adjusted_len = cake_overhead(q, skb);
+ 		flow_queue_add(flow, skb);
++		cake_rtt_mark_skb(skb, &rtt);
+ 
+ 		if (q->config->ack_filter)
+ 			ack = cake_ack_filter(q, flow);
+@@ -3849,8 +7191,19 @@
+ 		skb = cake_dequeue_one(sch);
+ 		if (!skb) {
+ 			/* this queue was actually empty */
+-			if (cobalt_queue_empty(&flow->cvars, &b->cparams, now))
+-				b->unresponsive_flow_count--;
++			{
++				u32 bulk_own = 0;
++
++				/* its own interval's floor, as cobalt_should_drop() gets it */
++				if (static_branch_unlikely(&cake_rtt_iv_on) &&
++				    flow->cvars.own_rtt &&
++				    (READ_ONCE(q->config->rate_flags) &
++				     CAKE_FLAG_INGRESS))
++					bulk_own = b->bulk_flow_count;
++				if (cobalt_queue_empty(&flow->cvars, &b->cparams,
++						       now, bulk_own))
++					b->unresponsive_flow_count--;
++			}
+ 
+ 			if (flow->cvars.p_drop || flow->cvars.count ||
+ 			    ktime_before(now, flow->cvars.drop_next)) {
+@@ -3917,6 +7270,8 @@
+ #endif
+ 		qdisc_tree_reduce_backlog(sch, 1, qdisc_pkt_len(skb));
+ 		qdisc_qstats_drop(sch);
++		if (get_cobalt_cb(skb)->rtt)
++			cake_rwnd_dropped(skb);
+ 		kfree_skb_reason(skb, reason);
+ 		if (q->config->rate_flags & CAKE_FLAG_INGRESS)
+ 			goto retry;
+@@ -3934,6 +7289,11 @@
+ 	qdisc_bstats_update(sch, skb);
+ 	WRITE_ONCE(q->last_active, now);
+ 
++	/* leaving: noted for its connection's round trips, if marked */
++	if (static_branch_unlikely(&cake_rtt_on) && get_cobalt_cb(skb)->rtt)
++		cake_rtt_dequeue_skb(q, b, skb, now, b->backlogs[q->cur_flow],
++				     sch->qstats.backlog);
++
+ 	/* collect delay stats */
+ 	delay = ktime_to_ns(ktime_sub(now, cobalt_get_enqueue_time(skb)));
+ 	WRITE_ONCE(b->avge_delay, cake_ewma(b->avge_delay, delay, 8));
+@@ -4377,6 +7737,8 @@
+ 				   q->buffer_config_limit));
+ 	qd->mq_bulk_due = 0;
+ 	qd->mq_bulk_next = 0;
++	/* rtt_wan's names resolved again with the next packet */
++	qd->rtt_seq = 0;
+ }
+ 
+ static int cake_config_change(struct cake_sched_config *q, struct nlattr *opt,
+@@ -5202,7 +8564,7 @@
+ 
+ 	ret = register_qdisc(&cake_qdisc_ops);
+ 	if (ret)
+-		return ret;
++		goto out;
+ 
+ 	ret = register_qdisc(&cake_mq_qdisc_ops);
+ 	if (ret) {
+@@ -5238,6 +8600,10 @@
+ 		debugfs_create_u32("tin_cap", 0644, cake_mq_debugfs,
+ 				   &g_mq_tin_cap);
+ 	}
++out:
++	/* rtt_track=1 at load allocated the table */
++	if (ret)
++		cake_rtt_teardown();
+ 
+ 	return ret;
+ }
+@@ -5246,6 +8612,7 @@
+ {
+ 	unregister_qdisc(&cake_qdisc_ops);
+ 	unregister_qdisc(&cake_mq_qdisc_ops);
++	cake_rtt_teardown();
+ 	debugfs_remove_recursive(cake_mq_debugfs);
+ }
+ 
