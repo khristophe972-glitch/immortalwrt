@@ -244,7 +244,7 @@ so nf_ct_bridge_routed() stays an inert safe fallback.
  int __init br_fdb_init(void)
  {
  	br_fdb_cache = KMEM_CACHE(net_bridge_fdb_entry, SLAB_HWCACHE_ALIGN);
-@@ -264,6 +305,13 @@
+@@ -264,8 +305,16 @@
  					     const unsigned char *addr,
  					     __u16 vid)
  {
@@ -257,8 +257,11 @@ so nf_ct_bridge_routed() stays an inert safe fallback.
 +
  	return fdb_find_rcu(&br->fdb_hash_tbl, addr, vid);
  }
++EXPORT_SYMBOL_GPL(br_fdb_find_rcu);
  
-@@ -317,6 +365,10 @@
+ /* When a static FDB entry is added, the mac address from the entry is
+  * added to the bridge private HW address list and all required ports
+@@ -317,6 +366,10 @@
  {
  	trace_fdb_delete(br, f);
  
@@ -269,7 +272,7 @@ so nf_ct_bridge_routed() stays an inert safe fallback.
  	if (test_bit(BR_FDB_STATIC, &f->flags))
  		fdb_del_hw_addr(br, f->key.addr.addr);
  
-@@ -423,6 +475,10 @@
+@@ -423,6 +476,10 @@
  		atomic_inc(&br->fdb_n_learned);
  
  	hlist_add_head_rcu(&fdb->fdb_node, &br->fdb_list);
@@ -280,7 +283,7 @@ so nf_ct_bridge_routed() stays an inert safe fallback.
  
  	return fdb;
  }
-@@ -1018,6 +1074,7 @@
+@@ -1018,6 +1075,7 @@
  		} else {
  			unsigned long now = jiffies;
  			bool fdb_modified = false;
@@ -288,7 +291,7 @@ so nf_ct_bridge_routed() stays an inert safe fallback.
  
  			if (now != READ_ONCE(fdb->updated)) {
  				WRITE_ONCE(fdb->updated, now);
-@@ -1029,6 +1086,7 @@
+@@ -1029,6 +1087,7 @@
  				     !test_bit(BR_FDB_STICKY, &fdb->flags))) {
  				br_switchdev_fdb_notify(br, fdb, RTM_DELNEIGH);
  				WRITE_ONCE(fdb->dst, source);
@@ -296,7 +299,7 @@ so nf_ct_bridge_routed() stays an inert safe fallback.
  				fdb_modified = true;
  				/* Take over HW learned entry */
  				if (unlikely(test_bit(BR_FDB_ADDED_BY_EXT_LEARN,
-@@ -1048,6 +1106,32 @@
+@@ -1048,6 +1107,32 @@
  						       &fdb->flags))
  					atomic_dec(&br->fdb_n_learned);
  			}
@@ -329,7 +332,7 @@ so nf_ct_bridge_routed() stays an inert safe fallback.
  			if (unlikely(fdb_modified)) {
  				trace_br_fdb_update(br, source, addr, vid, flags);
  				fdb_notify(br, fdb, RTM_NEWNEIGH, true);
-@@ -1667,3 +1751,4 @@
+@@ -1667,3 +1752,4 @@
  	spin_unlock_bh(&p->br->hash_lock);
  }
  EXPORT_SYMBOL_GPL(br_fdb_clear_offload);
