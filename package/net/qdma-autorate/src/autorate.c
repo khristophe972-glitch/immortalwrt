@@ -40,6 +40,7 @@ struct flow {
 
 static struct flow flows[MAX_FLOWS];
 static unsigned long n_rtt_events, n_map_full, n_flow_drop;
+static unsigned long n_map_full_flowstate, n_map_full_packetts;
 static uint64_t last_sample_ns;		/* newest ePPing RTT event (CLOCK_MONOTONIC) */
 static volatile sig_atomic_t stop, toggle_epping;
 #define LOAD_WIN_NS (1000 * NS_MS)	/* load gate averaging window */
@@ -115,6 +116,12 @@ static int handle_event(void *ctx, void *data, size_t size)
 		return 0;
 	if (e->event_type == EVENT_TYPE_MAP_FULL) {
 		n_map_full++;
+		if (size >= sizeof(e->map_event)) {
+			if (e->map_event.map == PPING_MAP_FLOWSTATE)
+				n_map_full_flowstate++;
+			else if (e->map_event.map == PPING_MAP_PACKETTS)
+				n_map_full_packetts++;
+		}
 		return 0;
 	}
 	if (e->event_type != EVENT_TYPE_RTT || size < sizeof(e->rtt_event))
@@ -327,6 +334,7 @@ int main(int argc, char **argv)
 	const char *csv_path = NULL;	/* --csv PATH: per-tick CSV for debugging (off by default) */
 	bool verbose = false;
 	uint64_t last_warn = 0;
+	unsigned long warned_map_full = 0, warned_flow_drop = 0;
 	double tick_ms = 100, refresh_ms = 300, sample_ms = 10, duration_s = 0, ts_max_age_ms = 2000;
 	bool pure_acks = true;
 	int ts_map_fd;
@@ -664,11 +672,15 @@ int main(int argc, char **argv)
 				last_write_ns = now;
 			}
 		}
-		/* warnings, at most one line per minute */
-		if ((werr || backlog < 0 || n_map_full || n_flow_drop) && now - last_warn >= 60000 * NS_MS) {
-			fprintf(stderr, "qdma-autorate: warning: rate write err %d, lan backlog %lld, map full %lu, "
-				"flow table drops %lu\n", werr, backlog, n_map_full, n_flow_drop);
+		/* warnings, at most one line per minute, only while something new happened */
+		if ((werr || backlog < 0 || n_map_full != warned_map_full || n_flow_drop != warned_flow_drop) &&
+		    now - last_warn >= 60000 * NS_MS) {
+			fprintf(stderr, "qdma-autorate: warning: rate write err %d, lan backlog %lld, map full %lu "
+				"(flow_state %lu, packet_ts %lu), flow table drops %lu\n",
+				werr, backlog, n_map_full, n_map_full_flowstate, n_map_full_packetts, n_flow_drop);
 			last_warn = now;
+			warned_map_full = n_map_full;
+			warned_flow_drop = n_flow_drop;
 		}
 		if (!csv)
 			goto tick_done;
@@ -698,7 +710,9 @@ out:
 		close(link_eg);
 	bpf_object__close(obj);
 	if (verbose || err)
-		fprintf(stderr, "qdma-autorate: exit%s (rtt events %lu, map full %lu, flow table drops %lu)\n",
-			err ? " on error" : "", n_rtt_events, n_map_full, n_flow_drop);
+		fprintf(stderr, "qdma-autorate: exit%s (rtt events %lu, map full %lu (flow_state %lu, packet_ts %lu), "
+			"flow table drops %lu)\n",
+			err ? " on error" : "", n_rtt_events, n_map_full, n_map_full_flowstate, n_map_full_packetts,
+			n_flow_drop);
 	return err ? 1 : 0;
 }
