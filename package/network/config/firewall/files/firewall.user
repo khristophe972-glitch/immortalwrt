@@ -1,7 +1,13 @@
-# This file is interpreted as shell script.
-# Put your custom iptables rules here, they will
-# be executed with each firewall (re-)start.
+nft add set inet fw4 my_connlimit '{ type ipv4_addr ; size 65535 ; flags dynamic ; }'
+nft add rule inet fw4 forward tcp flags '&' syn == syn ct state new add @my_connlimit '{ ip saddr ct count over 2000 }' reject with tcp reset
 
-# Internal uci firewall chains are flushed and recreated on reload, so
-# put custom rules into the root chains e.g. INPUT or FORWARD or into the
-# special user chains, e.g. input_wan_rule or postrouting_lan_rule.
+
+# --- Full Cone UDP dynamique pour TOUT le LAN (16/09/2026) ---
+nft add map inet fw4 fc_map '{ type inet_service : ipv4_addr ; flags dynamic,timeout ; timeout 5m ; size 65535 ; }'
+nft insert rule inet fw4 forward iifname "br-lan" oifname "eth1" meta l4proto udp update @fc_map '{ udp sport : ip saddr }'
+nft insert rule inet fw4 forward_wan iifname "eth1" ct status dnat meta l4proto udp accept
+nft add rule inet fw4 dstnat iif "eth1" meta l4proto udp dnat ip to udp dport map @fc_map
+
+# --- mDNS WAN entrant borne (16/12/2026, corrige 18/12/2026 : 'over') : > 50 QU/s saturent les 100 slots avahi (tenus 2 s), rate-limit avahi inoperant sur ce chemin ---
+# 'limit rate over' droppe les excedents (sans 'over', nft matche les paquets DANS le quota -> inverse) ; insert en tete de input_wan avant Allow-WAN-UDP
+nft insert rule inet fw4 input_wan iifname "eth1" udp dport 5353 counter limit rate over 20/second burst 20 packets drop comment mdns-wan-ratelimit
