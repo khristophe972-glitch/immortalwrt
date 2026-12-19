@@ -1793,7 +1793,9 @@ do_stats() {
 					problem "$k: config $v, $p sans aqm"
 					continue
 				fi
-				actual=$(awk -v k="$key" '$1 == k { print $2; exit }' "$f" 2> /dev/null)
+				# debugfs aqm : "access name value" (RW fq_limit 4096) ou
+				# "name value" simple selon la ligne / le noyau.
+				actual=$(awk -v k="$key" '$1 == k { print $2; exit } $2 == k { print $3; exit }' "$f" 2> /dev/null)
 				[ "$(norm_uint "$actual")" = "$(norm_uint "$v")" ] ||
 					problem "$k: config $v sur $p, reel ${actual:-absent}"
 			done

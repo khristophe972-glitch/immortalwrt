@@ -110,7 +110,7 @@ X
 	printf '6000' > "$T/wifi/phy1/aql_threshold"
 	printf '17' > "$T/wifi/phy0/airtime_flags"
 	printf '17' > "$T/wifi/phy1/airtime_flags"
-	printf 'fq_limit 4096\nfq_memory_limit 33554432\nfq_quantum 300\n' > "$T/wifi/phy0/aqm"
+	printf 'access name value\nR fq_flows_cnt 4096\nRW fq_memory_limit 33554432\nRW fq_limit 4096\nRW fq_quantum 300\n' > "$T/wifi/phy0/aqm"
 	cp "$T/wifi/phy0/aqm" "$T/wifi/phy1/aqm"
 	printf '15' > "$T/mod/data_tx_count"
 	printf 'Y' > "$T/mod/vo_aggr"
