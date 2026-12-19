@@ -341,6 +341,24 @@ validate_sc() {
 	return "$err"
 }
 
+# Valeur numerique de airtime_flags lue dans debugfs : le fichier rend un
+# entier sur certains noyaux, ou le format symbolique "AIRTIME_TX (1)" /
+# "AIRTIME_RX (2)" (TX=1, RX=2, TX|RX=3).
+airtime_val() {
+	local v n=0
+	[ -r "$1" ] || return 1
+	v=$(cat "$1" 2> /dev/null)
+	case "$v" in
+	'') return 1 ;;
+	*[!0-9]*)
+		case "$v" in *AIRTIME_TX*) n=$((n + 1)) ;; esac
+		case "$v" in *AIRTIME_RX*) n=$((n + 2)) ;; esac
+		printf '%s' "$n"
+		;;
+	*) norm_uint "$v" ;;
+	esac
+}
+
 # Les phy presents sous $IEEE80211 (phy0, phy1, ...). Vide si le debugfs
 # n'existe pas encore (le driver Wi-Fi n'est pas charge au moment du start).
 wifi_phys() {
@@ -1554,7 +1572,7 @@ do_stats() {
 		fi
 		printf ',"airtime_flags":'
 		if [ -r "$IEEE80211/$p/airtime_flags" ]; then
-			json_uint_or_null "$(norm_uint "$(cat "$IEEE80211/$p/airtime_flags" 2> /dev/null)")"
+			json_uint_or_null "$(airtime_val "$IEEE80211/$p/airtime_flags")"
 		else
 			printf 'null'
 		fi
@@ -1787,9 +1805,9 @@ do_stats() {
 						problem "wifi_airtime_flags: config $v, $p sans airtime_flags"
 						continue
 					fi
-					actual=$(norm_uint "$(cat "$f" 2> /dev/null)")
+					actual=$(airtime_val "$f")
 					[ "$actual" = "$(norm_uint "$v")" ] ||
-						problem "wifi_airtime_flags: config $v sur $p, reel $actual"
+						problem "wifi_airtime_flags: config $v sur $p, reel ${actual:-absent}"
 				done
 			fi
 		fi

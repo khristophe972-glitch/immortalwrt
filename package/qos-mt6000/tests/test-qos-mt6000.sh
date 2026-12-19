@@ -1681,6 +1681,24 @@ expect_json "stats wifi vo_aggr absent : JSON valide"
 expect_out '"vo_aggr":null' "vo_aggr absent sort en null"
 teardown
 
+setup
+set_cfg wifi_aql default
+set_cfg wifi_airtime_flags 3
+run start
+fake_aql phy0 2500 5000
+fake_aql phy1 2500 5000
+# Format symbolique du debugfs reel : "AIRTIME_TX (1)" + "AIRTIME_RX (2)".
+printf 'AIRTIME_TX\t(1)\nAIRTIME_RX\t(2)\n' > "$T/wifi/phy0/airtime_flags"
+printf 'AIRTIME_TX\t(1)\nAIRTIME_RX\t(2)\n' > "$T/wifi/phy1/airtime_flags"
+run stats
+expect_json "stats airtime_flags symbolique : JSON valide"
+expect_out '"problems":[]' "airtime_flags symbolique TX+RX = 3, aucun ecart"
+expect_out '"airtime_flags":3' "airtime_flags symbolique expose en 3"
+printf 'AIRTIME_RX\t(2)\n' > "$T/wifi/phy1/airtime_flags"
+run stats
+expect_out '"wifi_airtime_flags: config 3 sur phy1, reel 2"' "airtime_flags RX seul signale"
+teardown
+
 echo "[usage]"
 setup
 run bogus
