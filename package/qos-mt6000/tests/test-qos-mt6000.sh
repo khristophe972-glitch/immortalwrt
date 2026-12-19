@@ -1699,6 +1699,49 @@ run stats
 expect_out '"wifi_airtime_flags: config 3 sur phy1, reel 2"' "airtime_flags RX seul signale"
 teardown
 
+setup
+set_cfg wifi_aql default
+set_cfg wifi_airtime_flags 0
+run start
+fake_aql phy0 2500 5000
+fake_aql phy1 2500 5000
+# Drapeaux a 0 : mac80211 laisse le fichier lisible mais vide.
+: > "$T/wifi/phy0/airtime_flags"
+: > "$T/wifi/phy1/airtime_flags"
+run stats
+expect_json "stats airtime_flags vide (0) : JSON valide"
+expect_out '"problems":[]' "airtime_flags vide = 0, aucun ecart"
+expect_out '"airtime_flags":0' "airtime_flags vide expose en 0"
+teardown
+
+setup
+set_cfg wifi_aql default
+set_cfg wifi_airtime_flags 1
+run start
+fake_aql phy0 2500 5000
+fake_aql phy1 2500 5000
+printf 'AIRTIME_TX\t(1)\n' > "$T/wifi/phy0/airtime_flags"
+printf 'AIRTIME_TX (1) AIRTIME_RX (2)\n' > "$T/wifi/phy1/airtime_flags"
+run stats
+expect_json "stats airtime_flags TX seul : JSON valide"
+expect_out '"airtime_flags":1' "airtime_flags TX seul expose en 1"
+expect_out '"wifi_airtime_flags: config 1 sur phy1, reel 3"' "airtime_flags une ligne TX+RX decodable"
+teardown
+
+setup
+set_cfg wifi_aql default
+set_cfg wifi_airtime_flags 0
+run start
+fake_aql phy0 2500 5000
+fake_aql phy1 2500 5000
+printf 'AIRTIME_FOO (4)\n' > "$T/wifi/phy0/airtime_flags"
+printf '' > "$T/wifi/phy1/airtime_flags"
+run stats
+expect_json "stats airtime_flags inconnu : JSON valide"
+expect_out '"airtime_flags":null' "airtime_flags inconnu expose en null"
+expect_out '"wifi_airtime_flags: config 0 sur phy0, reel absent"' "airtime_flags inconnu signale"
+teardown
+
 echo "[usage]"
 setup
 run bogus

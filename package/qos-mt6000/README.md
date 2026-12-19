@@ -15,7 +15,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
 | `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active le service qosmark a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 491 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 500 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
@@ -144,7 +144,8 @@ hotplug `/etc/hotplug.d/ieee80211/40-qos-mt6000-wifi` (action `add`) quand un ph
   les phy (qdma-autorate n'y touche pas).
 * `wifi_fq_limit`, `wifi_fq_memory_limit`, `wifi_fq_quantum` : parametres `aqm` (fq_*) sur
   tous les phy.
-* `wifi_airtime_flags` : 0..3 (3 = TX|RX), sur tous les phy.
+* `wifi_airtime_flags` : 0..3 (3 = TX|RX), sur tous les phy. Le debugfs se relit en
+  symbolique (`AIRTIME_TX (1)` / `AIRTIME_RX (2)`, vide = 0) ; `stats` le decode en 0..3.
 * `wifi_data_tx_count` : 1..31, paramètre `mt76_connac_lib.data_tx_count` (sends per frame) ;
   absent du module = ignore et journalise.
 * `wifi_vo_aggr` : 1/0, paramètre `mt76_connac_lib.vo_aggr` (patch mt76 `9999-fs`, defaut 1 =

@@ -343,16 +343,20 @@ validate_sc() {
 
 # Valeur numerique de airtime_flags lue dans debugfs : le fichier rend un
 # entier sur certains noyaux, ou le format symbolique "AIRTIME_TX (1)" /
-# "AIRTIME_RX (2)" (TX=1, RX=2, TX|RX=3).
+# "AIRTIME_RX (2)" (TX=1, RX=2, TX|RX=3). Aucun drapeau (0) => fichier
+# lisible mais vide (mac80211 n'imprime que les drapeaux poses) => 0. Un
+# contenu non vide sans jeton reconnu est une valeur illisible (return 1).
 airtime_val() {
-	local v n=0
+	local v n=0 seen=0
 	[ -r "$1" ] || return 1
-	v=$(cat "$1" 2> /dev/null)
+	v=$(cat "$1" 2> /dev/null) || return 1
+	v=$(printf '%s' "$v" | tr -d '[:space:]')
 	case "$v" in
-	'') return 1 ;;
+	'') printf '0' ;;
 	*[!0-9]*)
-		case "$v" in *AIRTIME_TX*) n=$((n + 1)) ;; esac
-		case "$v" in *AIRTIME_RX*) n=$((n + 2)) ;; esac
+		case "$v" in *AIRTIME_TX*) n=$((n + 1)); seen=1 ;; esac
+		case "$v" in *AIRTIME_RX*) n=$((n + 2)); seen=1 ;; esac
+		[ "$seen" = 1 ] || return 1
 		printf '%s' "$n"
 		;;
 	*) norm_uint "$v" ;;
