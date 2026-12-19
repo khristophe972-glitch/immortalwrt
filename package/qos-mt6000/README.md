@@ -7,14 +7,15 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 
 | Fichier | Role |
 |---|---|
-| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp |
+| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp, wifi |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000` et sur `ifup` de l'interface declenchante |
+| `package/qos-mt6000/files/etc/hotplug.d/ieee80211/40-qos-mt6000-wifi` | hotplug `add` : attend le debugfs du phy puis rappelle `qos-mt6000.sh wifi` |
 | `package/qos-mt6000/files/etc/config/qos-mt6000` | configuration UCI, valeurs par defaut = qdisc de production du 04/10/2026 |
 | `package/qos-mt6000/files/usr/lib/qosmark/qosmark.sh` | programme du marquage DSCP : start, stop, check (dry-run), status |
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
 | `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active le service qosmark a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 448 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 487 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
@@ -126,11 +127,45 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   par ligne : les lignes sont jointes par une espace). La page QoS le sonde toutes les 5 s
   dans sa section « Live ».
 
+### Wi-Fi (onglet « Wi-Fi »)
+
+Options de section `global`, appliquees par `start` apres le qdisc et reappliquees par le
+hotplug `/etc/hotplug.d/ieee80211/40-qos-mt6000-wifi` (action `add`) quand un phy apparait
+(le service peut demarrer avant le driver) ; une option absente n'est pas ecrite :
+
+* `wifi_aql` : `default` (socle 2500/5000, `aql_txq_limit` des 4 AC), `off` (5000/12000) ou
+  `custom` avec `wifi_aql_low`/`wifi_aql_high` (500..50000, low <= high). Le phy tenu par
+  `qdma-autorate` (`qdma-autorate.main.wifi_phy`, quand `wifi_ac_limits` est pose) est
+  **laisse a qdma-autorate** : son vecteur par AC n'est pas ecrase.
+* `wifi_aql_threshold` : total radio (`aql_threshold`), `auto` (= `high` x 6/5, soit 6000 sur
+  le socle), `own` (24000), `custom` avec `wifi_aql_threshold_us` (1..50000) ou un nombre
+  direct (1..50000). Une valeur explicite (`custom`, `_us` ou nombre) doit être >= `high`
+  (5000 sur le socle) ; `low`/`high` ne sont validés qu'en mode `custom`. Ecrit sur **tous**
+  les phy (qdma-autorate n'y touche pas).
+* `wifi_fq_limit`, `wifi_fq_memory_limit`, `wifi_fq_quantum` : parametres `aqm` (fq_*) sur
+  tous les phy.
+* `wifi_airtime_flags` : 0..3 (3 = TX|RX), sur tous les phy.
+* `wifi_data_tx_count` : 1..31, paramètre `mt76_connac_lib.data_tx_count` (sends per frame) ;
+  absent du module = ignore et journalise.
+* `wifi_vo_aggr` : 1/0, paramètre `mt76_connac_lib.vo_aggr` (patch mt76 `9999-fs`, defaut 1 =
+  agrégation VO comme avant) ; a `0`, ecrit `tx stop 6` puis `tx stop 7` (un write par TID,
+  `agg_status` ne lit qu'une commande par write) aux stations pour couper l'agrégation en
+  cours. Un paramètre posé à la main par sysfs ne coupe pas les sessions BA déjà ouvertes :
+  seul `qos-mt6000` envoie les `tx stop`. Absent du module = ignoré et journalisé.
+
+Les ecritures debugfs rendent un EINVAL cosmetique apres avoir stocke la valeur : le code
+retour est ignore, la relecture est jugee par `stats` (`problems`). `qos-mt6000.sh wifi`
+applique ces seules options (appele par le hotplug). L'onglet « Wi-Fi » de la page LuCI edite
+ces options, expose `qdma-autorate.main.wifi_ac_limits` (vecteur par AC, regex 4 paires
+low/high) et affiche une table Live (AQL, total, sends per frame, vo_aggr, indexed_tokens en
+lecture seule, AQM, airtime).
+
 ## Commandes
 
     /etc/init.d/qos-mt6000 check     # valide et affiche les commandes, sans rien appliquer
     /etc/init.d/qos-mt6000 reload    # applique
     /etc/init.d/qos-mt6000 status    # configuration, qdisc reel, reglages debugfs
+    /usr/lib/qos-mt6000/qos-mt6000.sh wifi    # applique les seules options Wi-Fi
     /usr/lib/qos-mt6000/qos-mt6000.sh stats   # meme etat, en JSON (page LuCI)
     /usr/lib/qos-mt6000/qos-mt6000.sh chain   # vue de la chaine du descendant (lecture seule)
     /usr/lib/qos-mt6000/qos-mt6000.sh dscp    # marquage qosmark, gate flowtable et parametres DSCP (lecture seule)
@@ -238,6 +273,26 @@ Les six options de module `sch_cake` (`wnd_min_bytes`, `wnd_hold_ms`, `wake_slac
 `ecn_fail_count`, `l4s_ramp`, `mq_bulk_ahead`) sont livrees dans le fichier par defaut avec
 les valeurs du noyau ; un `/etc/config/qos-mt6000` existant ne les porte pas et reste
 valide (option absente = valeur runtime laissee), ou on les ajoute par `uci set` / LuCI.
+
+Wi-Fi : `rc.local` (S95) passe **apres** `S26qos-mt6000` et ecrase au boot les options
+AQL / `aql_threshold` / `data_tx_count` / `airtime_flags` / `aqm` posees en UCI ; le hotplug
+ieee80211 les reapplique quand le phy apparait, mais la derniere ecriture gagne. Poser
+d'abord les options (valeurs de production dans le fichier livre : `wifi_aql default`,
+`wifi_aql_threshold auto`, `wifi_data_tx_count 7`, `wifi_vo_aggr 1`, `wifi_airtime_flags 3`,
+`wifi_fq_*`), **puis** commenter/retirer dans `rc.local` les lignes `aql_txq_limit`,
+`aql_threshold`, `data_tx_count`, `airtime_flags` et `aqm` :
+
+    grep -n -E 'aql_txq_limit|aql_threshold|data_tx_count|airtime_flags|/aqm' /etc/rc.local
+    uci set qos-mt6000.global.wifi_aql='default'
+    uci set qos-mt6000.global.wifi_aql_threshold='auto'
+    uci set qos-mt6000.global.wifi_data_tx_count='7'
+    uci set qos-mt6000.global.wifi_vo_aggr='1'
+    uci set qos-mt6000.global.wifi_airtime_flags='3'
+    uci commit qos-mt6000
+
+Le vecteur `qdma-autorate.main.wifi_ac_limits` (phy1) n'est pas concerne : qdma-autorate le
+tient a chaque tick et qos-mt6000 laisse ce phy a qdma-autorate. `vo_aggr` n'existe qu'avec
+le patch mt76 `9999-fs` (image suivante) ; sans lui, l'option est ignoree et journalisee.
 
 ## Retour arriere
 

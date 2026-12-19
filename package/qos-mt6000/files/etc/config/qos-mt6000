@@ -75,3 +75,18 @@ config global 'global'
 	# 999-735 : cake_mq laisse passer les petits paquets Voice/Video au-dela
 	# d'un Bulk hold (0/1).
 	option mq_bulk_ahead '1'
+	# Wi-Fi (onglet Wi-Fi, aussi applique par le hotplug ieee80211) : options
+	# absentes = rien n'est touche. wifi_aql : socle AQL sur tous les phy
+	# (sauf celui tenu par qdma-autorate.main.wifi_ac_limits) ; threshold :
+	# total radio (auto = high x 6/5, own = 24000, custom = _us) ; fq_* :
+	# aqm ; airtime_flags 0..3 ; data_tx_count : sends per frame (1..31,
+	# module mt76_connac_lib) ; vo_aggr : agregation VO (1/0, 9999-fs).
+	# Valeurs = production validee du GL-MT6000 (19/12/2026).
+	option wifi_aql 'default'
+	option wifi_aql_threshold 'auto'
+	option wifi_data_tx_count '7'
+	option wifi_vo_aggr '1'
+	option wifi_fq_limit '4096'
+	option wifi_fq_memory_limit '33554432'
+	option wifi_fq_quantum '300'
+	option wifi_airtime_flags '3'

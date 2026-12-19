@@ -1,0 +1,21 @@
+# Re-applique les reglages Wi-Fi de qos-mt6000 quand un phy apparait (boot,
+# rechargement du driver mt76, qui remet data_tx_count a 15 et vo_aggr a sa
+# valeur de module). hotplug-call source ce fichier : on `return`, jamais
+# `exit`.
+#
+# qos-mt6000.sh ecrit les phy presents sous /sys/kernel/debug/ieee80211 ;
+# mac80211 ajoute ses fichiers debugfs apres l'enregistrement de la radio,
+# d'ou l'attente bornee comme dans MilkFlint (wifi-aql.hotplug).
+
+[ "$ACTION" = add ] || return 0
+
+(
+	phy=${DEVICENAME:-${DEVPATH##*/}}
+	f=/sys/kernel/debug/ieee80211/$phy/aql_txq_limit
+	i=0
+	while [ ! -w "$f" ] && [ "$i" -lt 20 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	/usr/lib/qos-mt6000/qos-mt6000.sh wifi
+) > /dev/null 2>&1 &

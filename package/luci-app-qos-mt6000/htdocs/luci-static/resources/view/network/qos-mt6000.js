@@ -168,6 +168,7 @@ return view.extend({
 		s.addremove = false;
 		s.tab('qdisc', _('Root qdisc'));
 		s.tab('tuning', _('cake_mq tuning'));
+		s.tab('wifi', _('Wi-Fi'));
 		s.tab('chain', _('Download chain'));
 		s.tab('dscp', _('DSCP'));
 
@@ -424,6 +425,108 @@ return view.extend({
 		o.default = '1';
 		o.optional = true;
 
+		/*
+		 * Wi-Fi : reprise des reglages que rc.local portait (socle AQL,
+		 * total radio, AQM, airtime_flags, data_tx_count) et du switch
+		 * d'agregation VO (module mt76_connac_lib vo_aggr, 9999-fs).
+		 * Le socle AQL s'applique a tous les phy, tous AC ; le vecteur par
+		 * AC tenu par qdma-autorate sur phy1 reste a part (section QDMA).
+		 */
+		o = s.taboption('wifi', form.ListValue, 'wifi_aql', _('Queue limit (AQL)'),
+			_('Airtime a device may have waiting in the Wi-Fi driver (AQL), per access category, ' +
+			  'on every radio at once. Shorter keeps latency down when a device\'s Wi-Fi is slower ' +
+			  'than the download. "mac80211" uses the kernel\'s own 5 000 / 12 000 µs.'));
+		o.value('default', _('2 500 / 5 000 µs (default)'));
+		o.value('off', _('5 000 / 12 000 µs (mac80211\'s own)'));
+		o.value('custom', _('Custom'));
+		o.default = 'default';
+		o.rmempty = false;
+
+		o = s.taboption('wifi', form.Value, 'wifi_aql_low', _('Low limit (µs)'),
+			_('µs per device while the radio has more than its total below waiting: usually two or ' +
+			  'more busy devices. 500 to 50 000.'));
+		o.datatype = 'range(500,50000)';
+		o.placeholder = '2500';
+		o.optional = true;
+		o.depends('wifi_aql', 'custom');
+
+		o = s.taboption('wifi', form.Value, 'wifi_aql_high', _('High limit (µs)'),
+			_('µs per device the rest of the time: with one busy device, nearly always. 500 to 50 000, ' +
+			  'at least the low limit.'));
+		o.datatype = 'range(500,50000)';
+		o.placeholder = '5000';
+		o.optional = true;
+		o.depends('wifi_aql', 'custom');
+
+		o = s.taboption('wifi', form.ListValue, 'wifi_aql_threshold', _('Radio\'s total'),
+			_('Once this much airtime is waiting for all devices together, each is held to its low ' +
+			  'limit, so several busy devices share this total rather than each keeping the high ' +
+			  'limit waiting. Smaller keeps latency down when the Wi-Fi is full, at a little speed. ' +
+			  'It never holds back a device on its own, and every radio takes it at once.'));
+		o.value('auto', _('Automatic: 1.2 times the high limit (default)'));
+		o.value('own', _('24 000 µs (mac80211\'s own)'));
+		o.value('custom', _('Custom'));
+		o.default = 'auto';
+		o.rmempty = false;
+
+		o = s.taboption('wifi', form.Value, 'wifi_aql_threshold_us', _('Custom total (µs)'),
+			_('µs, from the high limit to 50 000.'));
+		o.datatype = 'range(1,50000)';
+		o.placeholder = '6000';
+		o.optional = true;
+		o.depends('wifi_aql_threshold', 'custom');
+
+		o = s.taboption('wifi', form.ListValue, 'wifi_data_tx_count', _('Sends per frame'),
+			_('How many times the driver sends a data frame before it gives up on it (mt76_connac_lib ' +
+			  'data_tx_count, 1 to 31). Fewer: when the air is busy, a device\'s later frames wait ' +
+			  'less behind one that keeps failing, and TCP resends what was given up. For a crowded ' +
+			  'neighbourhood; 15 is stock, 7 is this router\'s validated setting.'));
+		o.value('15', _('15 sends (stock)'));
+		o.value('10', _('10 sends'));
+		o.value('7', _('7 sends (default)'));
+		o.value('4', _('4 sends'));
+		o.default = '7';
+		o.rmempty = false;
+
+		o = s.taboption('wifi', form.ListValue, 'wifi_vo_aggr', _('Voice queue aggregation'),
+			_('Sends traffic marked as voice in groups of frames, as everything else is sent ' +
+			  '(mt76_connac_lib vo_aggr, 9999-fs). Without it, a device that has just joined and gets ' +
+			  'nothing else can stay at the lowest rate, and even a modest flow then takes the air ' +
+			  'from everyone. Stock OpenWrt leaves it off: turn it off if a device starts dropping ' +
+			  'out during calls.'));
+		o.value('1', _('On (default)'));
+		o.value('0', _('Off'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.taboption('wifi', form.Value, 'wifi_fq_limit', _('fq_limit (AQM)'),
+			_('Debugfs aqm fq_limit (default 4096), applied to every radio. Leave empty to keep ' +
+			  'the current value.'));
+		o.datatype = 'range(0,4294967295)';
+		o.placeholder = '4096';
+		o.optional = true;
+
+		o = s.taboption('wifi', form.Value, 'wifi_fq_memory_limit', _('fq_memory_limit (AQM, bytes)'),
+			_('Debugfs aqm fq_memory_limit (default 33 554 432), applied to every radio.'));
+		o.datatype = 'range(0,4294967295)';
+		o.placeholder = '33554432';
+		o.optional = true;
+
+		o = s.taboption('wifi', form.Value, 'wifi_fq_quantum', _('fq_quantum (AQM)'),
+			_('Debugfs aqm fq_quantum (default 300), applied to every radio.'));
+		o.datatype = 'range(0,4294967295)';
+		o.placeholder = '300';
+		o.optional = true;
+
+		o = s.taboption('wifi', form.ListValue, 'wifi_airtime_flags', _('Airtime fairness'),
+			_('Debugfs airtime_flags (0 off, 1 TX, 2 RX, 3 TX and RX), applied to every radio.'));
+		o.value('3', _('TX and RX (3)'));
+		o.value('1', _('TX only (1)'));
+		o.value('2', _('RX only (2)'));
+		o.value('0', _('Off (0)'));
+		o.default = '3';
+		o.rmempty = false;
+
 		o = s.taboption('chain', form.DummyValue, '_chain', _('Download chain'),
 			_('Stages of the download path: the ifb4eth1 and its mirred (rc.local), the QDMA cap and the ' +
 			  'LAN queues (qdma-autorate). Read-only: this service does not own them.'));
@@ -672,6 +775,29 @@ return view.extend({
 		o.datatype = 'range(1,60)';
 		o.placeholder = '1';
 
+		o = s2.option(form.TextValue, 'wifi_ac_limits', _('AQL vector per AC (phy1, qdma-autorate)'),
+			_('Explicit AQL limits per access category, low/high pairs in VO,VI,BE,BK order, for ' +
+			  'example 1250/2500,1875/3750,2500/5000,2500/5000. When set, qdma-autorate holds ' +
+			  'exactly these values on wifi_phy (its own tick); empty falls back to base x scale. ' +
+			  'When set, qos-mt6000 leaves wifi_phy to qdma-autorate: the base limits of the Wi-Fi ' +
+			  'tab apply to the other radios only.'));
+		o.optional = true;
+		o.rows = 2;
+		o.monospace = true;
+		o.validate = function(section_id, value) {
+			if (value == null || value === '')
+				return true;
+			if (!/^[0-9]+\/[0-9]+(,[0-9]+\/[0-9]+){3}$/.test(value))
+				return _('Use four low/high pairs separated by commas, e.g. 1250/2500,1875/3750,2500/5000,2500/5000.');
+			var pairs = value.split(',');
+			for (var i = 0; i < pairs.length; i++) {
+				var p = pairs[i].split('/');
+				if (parseInt(p[0], 10) > parseInt(p[1], 10))
+					return _('Each pair must have low <= high (%s).').format(pairs[i]);
+			}
+			return true;
+		};
+
 		o = s2.option(form.TextValue, 'args', _('Controller flags'),
 			_('Passed to the controller as-is; they set its start, floor and ceiling rates.'));
 		o.optional = true;
@@ -797,6 +923,52 @@ return view.extend({
 					  c.qdisc === 'cake-wnd' ? _('on') : _('off'),
 					  l.wnd_clamp == null ? _('no module parameter') : l.wnd_clamp ]
 				]));
+
+				var wcfg = (c.wifi && typeof(c.wifi) === 'object') ? c.wifi : {};
+				var wliv = (l.wifi && typeof(l.wifi) === 'object') ? l.wifi : {};
+				var wphys = (wliv.phys && typeof(wliv.phys) === 'object') ? Object.keys(wliv.phys) : [];
+
+				if (Object.keys(wcfg).length || wphys.length) {
+					out.push(E('h4', {}, _('Wi-Fi driver, configuration against live')));
+					var wrows = [
+						[ _('Queue limit (AQL)'),
+						  wcfg.wifi_aql || _('unset'),
+						  wphys.length ? wphys.map(function(p) {
+						  	return p + ': ' + ((wliv.phys[p] && wliv.phys[p].aql_txq_limit) || '-');
+						  }).join(' | ') : '-' ],
+						[ _('qdma-autorate AQL vector (per AC)'),
+						  wcfg.qdma_wifi_ac_limits || _('unset'),
+						  wcfg.qdma_wifi_ac_limits ? _('checked by stats on the qdma radio') : '-' ],
+						[ _('Radio\'s total'),
+						  (wcfg.wifi_aql_threshold || 'auto') +
+						    (wcfg.wifi_aql_threshold_us ? ' (' + wcfg.wifi_aql_threshold_us + ' µs)' : ''),
+						  wphys.length ? wphys.map(function(p) {
+						  	return p + ': ' + (wliv.phys[p] && wliv.phys[p].aql_threshold != null ? wliv.phys[p].aql_threshold + ' µs' : '-');
+						  }).join(' | ') : '-' ],
+						[ _('Sends per frame'),
+						  wcfg.wifi_data_tx_count || _('kernel default'),
+						  wliv.data_tx_count == null ? _('absent') : wliv.data_tx_count + ' ' + _('sends') ],
+						[ _('Voice queue aggregation'),
+						  wcfg.wifi_vo_aggr == null ? _('kernel default') : (wcfg.wifi_vo_aggr == '1' ? _('On') : _('Off')),
+						  wliv.vo_aggr == null ? _('absent (no vo_aggr)') : (wliv.vo_aggr ? _('On') : _('Off')) ],
+						[ _('Indexed Wi-Fi TX tokens'),
+						  _('load time (not set by qos-mt6000)'),
+						  wliv.indexed_tokens == null ? _('absent') :
+						    (wliv.wed_enable ? _('driver load: %s (wed_enable=Y: WED active means the driver ignores it)').format(wliv.indexed_tokens ? _('On') : _('Off'))
+						                   : _('driver load: %s').format(wliv.indexed_tokens ? _('On') : _('Off'))) ],
+						[ _('AQM (fq_limit / memory / quantum)'),
+						  [ wcfg.wifi_fq_limit || '-', wcfg.wifi_fq_memory_limit || '-', wcfg.wifi_fq_quantum || '-' ].join(' / '),
+						  wphys.length ? wphys.map(function(p) {
+						  	return p + ': ' + ((wliv.phys[p] && wliv.phys[p].aqm) || '-');
+						  }).join(' | ') : '-' ],
+						[ _('Airtime fairness'),
+						  wcfg.wifi_airtime_flags == null ? _('kernel default') : wcfg.wifi_airtime_flags,
+						  wphys.length ? wphys.map(function(p) {
+						  	return p + ': ' + (wliv.phys[p] && wliv.phys[p].airtime_flags != null ? wliv.phys[p].airtime_flags : '-');
+						  }).join(' | ') : '-' ]
+					];
+					out.push(table([ _('Setting'), _('Configuration'), _('Live') ], wrows));
+				}
 
 				if (allKnobs.length) {
 					out.push(E('h4', {}, _('cake_mq tuning, configuration against debugfs')));

@@ -1,0 +1,49 @@
+From: OddBlueDog <3959851+OddBlueDog@users.noreply.github.com>
+Subject: [PATCH] wifi: mt76: connac: add a vo_aggr switch for voice queue aggregation
+
+Our tree aggregates the voice queue (TIDs 6 and 7) as upstream
+f67ffb60cd does. A module parameter vo_aggr (bool, 0644, default on)
+lets the router turn that off, as stock OpenWrt's mt76: the driver
+then starts no BA session on TIDs 6 and 7 for the frames that follow.
+
+Ported from OddBlueDog/openwrt, milkflint-25.12,
+0091-wifi-mt76-mt7915-send-like-stock-mt76-no-VO-aggregat.patch: only
+the vo_aggr hunk of mt76_connac_mac.c, its KUnit part dropped (we do
+not build tests/), its ps_sync/vow_stock/vow_fw_quanta/muru_ofdma_ul
+hunks not taken here (vow_stock and VoW are not in our tree as theirs
+is). No upstream equivalent for the module parameter.
+
+Default on keeps our behaviour unchanged. Off takes effect for the
+next frames; a running BA session stays until user space stops it
+(tx stop 6 / tx stop 7 on the station's agg_status), as milkflint's
+wifi-vo-aggr script does. The parameter lives in mt76_connac_lib.ko:
+/sys/module/mt76_connac_lib/parameters/vo_aggr.
+
+---
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -1279,6 +1279,15 @@
+  */
+ #define MT76_CONNAC_AGGR_RETRY	(2 * HZ)
+ 
++/* Aggregate the voice queue (TIDs 6 and 7): on, as our tree always did
++ * (upstream f67ffb60cd); off, as stock OpenWrt's mt76, for an A/B on the
++ * router. The driver takes the switch for the next frames; a running BA
++ * session stays until user space stops it (station agg_status).
++ */
++static bool vo_aggr = true;
++module_param(vo_aggr, bool, 0644);
++MODULE_PARM_DESC(vo_aggr, "Aggregate voice traffic (TIDs 6 and 7); off is stock OpenWrt's mt76");
++
+ void mt76_connac2_tx_check_aggr(struct ieee80211_sta *sta, __le32 *txwi)
+ {
+ 	struct mt76_wcid *wcid;
+@@ -1291,6 +1300,8 @@
+ 		return;
+ 
+ 	tid = le32_get_bits(txwi[1], MT_TXD1_TID);
++	if (tid >= 6 && !READ_ONCE(vo_aggr)) /* skip VO queue */
++		return;
+ 
+ 	val = le32_to_cpu(txwi[2]);
+ 	fc = FIELD_GET(MT_TXD2_FRAME_TYPE, val) << 2 |

@@ -103,6 +103,19 @@ exit 1
 X
 	chmod +x "$T/bin/uci" "$T/bin/tc" "$T/bin/logger" "$T/bin/ip" "$T/bin/nft"
 	for k in sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct flow_weight; do : > "$T/dbg/$k"; done
+	mkdir -p "$T/wifi/phy0" "$T/wifi/phy1" "$T/mod"
+	printf 'AC\tAQL limit low\tAQL limit high\nVO\t2500\t5000\nVI\t2500\t5000\nBE\t2500\t5000\nBK\t2500\t5000\n' > "$T/wifi/phy0/aql_txq_limit"
+	cp "$T/wifi/phy0/aql_txq_limit" "$T/wifi/phy1/aql_txq_limit"
+	printf '6000' > "$T/wifi/phy0/aql_threshold"
+	printf '6000' > "$T/wifi/phy1/aql_threshold"
+	printf '17' > "$T/wifi/phy0/airtime_flags"
+	printf '17' > "$T/wifi/phy1/airtime_flags"
+	printf 'fq_limit 4096\nfq_memory_limit 33554432\nfq_quantum 300\n' > "$T/wifi/phy0/aqm"
+	cp "$T/wifi/phy0/aqm" "$T/wifi/phy1/aqm"
+	printf '15' > "$T/mod/data_tx_count"
+	printf 'Y' > "$T/mod/vo_aggr"
+	printf 'N' > "$T/mod/indexed_tokens"
+	printf 'Y' > "$T/mod/wed_enable"
 	printf '0' > "$T/wnd"
 	printf '0' > "$T/dim"
 	printf 'N' > "$T/rx_dim"
@@ -138,13 +151,22 @@ X
 		QOS_NFT="$T/bin/nft" QOS_DSCP_LEARN_PARAM="$T/dscp_learn" \
 		QOS_DSCP_RESTORE_PARAM="$T/dscp_restore" \
 		QOS_DSCP_RESTORE_NF_PARAM="$T/dscp_restore_nf" \
+		QOS_IEEE80211="$T/wifi" QOS_TX_COUNT_PARAM="$T/mod/data_tx_count" \
+		QOS_VO_AGGR_PARAM="$T/mod/vo_aggr" QOS_INDEXED_TOKENS_PARAM="$T/mod/indexed_tokens" \
+		QOS_WED_ENABLE_PARAM="$T/mod/wed_enable" \
 		QOS_LOCKDIR="$T/lock" QOS_STATE="$T/qos.state" \
 		QOS_LOCK_TRIES=2 PATH="$T/bin:$PATH"
 	unset TC_FAIL TC_BAD_VERIFY QOS_FLOCK
 }
 
 teardown() { rm -rf "$T"; }
-set_cfg() { printf 'qos-mt6000.global.%s=%s\n' "$1" "$2" >> "$T/uci.conf"; }
+set_uci() { printf '%s=%s\n' "$1" "$2" >> "$T/uci.conf"; }
+set_cfg() { set_uci "qos-mt6000.global.$1" "$2"; }
+# Simule la relecture du debugfs vrai apres une ecriture (4 lignes VO/BK).
+fake_aql() {
+	printf 'AC\tAQL limit low\tAQL limit high\nVO\t%s\t%s\nVI\t%s\t%s\nBE\t%s\t%s\nBK\t%s\t%s\n' \
+		"$2" "$3" "$2" "$3" "$2" "$3" "$2" "$3" > "$T/wifi/$1/aql_txq_limit"
+}
 run() { OUT=$($SH "$SCRIPT" "$@" 2>&1); RC=$?; printf '%s' "$OUT" > "$T/out"; }
 
 ok() { PASS=$((PASS + 1)); echo "  ok   $1"; }
@@ -1494,6 +1516,169 @@ run stats
 expect_json "stats sans option sch_cake : JSON valide"
 expect_out '"sch_params":{}' "config sans option sch_cake : objet vide"
 expect_out '"problems":[]' "option sch_cake absente : pas de faux ecart"
+teardown
+
+echo "[wifi]"
+setup
+set_cfg wifi_aql default
+set_cfg wifi_aql_threshold auto
+set_cfg wifi_data_tx_count 7
+set_cfg wifi_vo_aggr 1
+set_cfg wifi_fq_limit 4096
+set_cfg wifi_airtime_flags 3
+run start
+expect_rc 0 "start avec les options wifi"
+# Le faux debugfs est un fichier ordinaire : chaque `>` tronque, seule la
+# derniere ecriture (AC 3) reste ; on relit ensuite comme le debugfs vrai.
+grep -q '^3 2500 5000$' "$T/wifi/phy0/aql_txq_limit" && ok "socle AQL ecrit sur phy0" || ko "socle AQL phy0"
+grep -q '^3 2500 5000$' "$T/wifi/phy1/aql_txq_limit" && ok "socle AQL ecrit sur phy1" || ko "socle AQL phy1"
+fake_aql phy0 2500 5000
+fake_aql phy1 2500 5000
+[ "$(cat "$T/wifi/phy0/aql_threshold")" = 6000 ] && ok "aql_threshold auto = 6000" || ko "aql_threshold auto"
+[ "$(cat "$T/mod/data_tx_count")" = 7 ] && ok "data_tx_count ecrit" || ko "data_tx_count"
+[ "$(cat "$T/wifi/phy1/airtime_flags")" = 3 ] && ok "airtime_flags ecrit" || ko "airtime_flags"
+run stats
+expect_json "stats wifi : JSON valide"
+expect_out '"problems":[]' "stats wifi : aucun ecart apres start"
+teardown
+
+setup
+set_cfg wifi_aql custom
+set_cfg wifi_aql_low 1250
+set_cfg wifi_aql_high 4000
+set_cfg wifi_aql_threshold custom
+set_cfg wifi_aql_threshold_us 5000
+run start
+expect_rc 0 "start avec AQL custom"
+grep -q '^3 1250 4000$' "$T/wifi/phy0/aql_txq_limit" && ok "AQL custom ecrit" || ko "AQL custom"
+[ "$(cat "$T/wifi/phy0/aql_threshold")" = 5000 ] && ok "total custom ecrit" || ko "total custom"
+teardown
+
+setup
+set_cfg wifi_aql off
+set_cfg wifi_aql_threshold own
+run wifi
+expect_rc 0 "action wifi seule (AQL off, total own)"
+grep -q '^3 5000 12000$' "$T/wifi/phy0/aql_txq_limit" && ok "AQL off = 5000/12000" || ko "AQL off"
+[ "$(cat "$T/wifi/phy0/aql_threshold")" = 24000 ] && ok "total own = 24000" || ko "total own"
+expect_no_tc "action wifi ne pose pas de qdisc"
+teardown
+
+setup
+set_cfg wifi_aql default
+set_cfg wifi_data_tx_count 7
+set_uci qdma-autorate.main.wifi_ac_limits '1250/2500,1875/3750,2500/5000,2500/5000'
+# wifi_phy absent : qdma-autorate vise phy1 par defaut.
+printf 'AC\tAQL limit low\tAQL limit high\nVO\t1250\t2500\nVI\t1875\t3750\nBE\t2500\t5000\nBK\t2500\t5000\n' > "$T/wifi/phy1/aql_txq_limit"
+run start
+expect_rc 0 "start avec phy1 tenu par qdma-autorate"
+expect_out 'phy=phy1 laisse a qdma-autorate' "phy1 laisse a qdma-autorate"
+grep -q '^VO	1250	2500$' "$T/wifi/phy1/aql_txq_limit" && ok "phy1 AQL non ecrase" || ko "phy1 AQL ecrase"
+grep -q '^3 2500 5000$' "$T/wifi/phy0/aql_txq_limit" && ok "phy0 AQL ecrit" || ko "phy0 AQL"
+fake_aql phy0 2500 5000
+run stats
+expect_json "stats wifi qdma : JSON valide"
+expect_out '"problems":[]' "stats wifi qdma : aucun faux ecart sur phy1"
+teardown
+
+setup
+set_cfg wifi_aql custom
+set_cfg wifi_aql_low 6000
+set_cfg wifi_aql_high 4000
+run check
+expect_rc 1 "AQL custom low > high refuse"
+teardown
+
+setup
+set_cfg wifi_aql custom
+set_cfg wifi_aql_low 99999999999999999999
+set_cfg wifi_aql_high 4000
+run check
+expect_rc 1 "AQL custom tres grand entier refuse"
+teardown
+
+setup
+set_cfg wifi_aql_threshold custom
+run check
+expect_rc 1 "threshold custom sans valeur refuse"
+teardown
+
+setup
+set_cfg wifi_aql custom
+set_cfg wifi_aql_low 1250
+set_cfg wifi_aql_high 5000
+set_cfg wifi_aql_threshold_us 4000
+run check
+expect_rc 1 "threshold_us sous le high refuse"
+teardown
+
+setup
+set_cfg wifi_data_tx_count 32
+run check
+expect_rc 1 "data_tx_count 32 refuse"
+teardown
+
+setup
+set_cfg wifi_vo_aggr 2
+run check
+expect_rc 1 "vo_aggr 2 refuse"
+teardown
+
+setup
+set_cfg wifi_vo_aggr 0
+mkdir -p "$T/wifi/phy0/netdev:phy0-ap0/stations/aa:bb:cc:dd:ee:ff"
+mkfifo "$T/agg.fifo"
+# Ouvre le fifo en lecture-ecriture (non bloquant) pour que le `>` du script
+# ne bloque pas, puis un lecteur qui accumule chaque write.
+exec 9<> "$T/agg.fifo"
+( while :; do cat "$T/agg.fifo"; done > "$T/agg.log" ) &
+AGG_PID=$!
+ln -s "$T/agg.fifo" "$T/wifi/phy0/netdev:phy0-ap0/stations/aa:bb:cc:dd:ee:ff/agg_status"
+run start
+exec 9>&-
+kill "$AGG_PID" 2>/dev/null
+wait "$AGG_PID" 2>/dev/null
+expect_rc 0 "start vo_aggr 0"
+[ "$(cat "$T/mod/vo_aggr")" = 0 ] && ok "vo_aggr=0 ecrit" || ko "vo_aggr 0"
+grep -q 'tx stop 6' "$T/agg.log" && grep -q 'tx stop 7' "$T/agg.log" && ok "tx stop 6 et 7 ecrits separement" || ko "tx stop 6/7 ($(tr '\n' '|' < "$T/agg.log"))"
+teardown
+
+setup
+set_cfg wifi_data_tx_count 9
+rm -f "$T/mod/data_tx_count" "$T/mod/vo_aggr"
+set_cfg wifi_vo_aggr 0
+run start
+expect_rc 0 "parametres module absents : start continue"
+expect_out 'data_tx_count=9 demande mais' "data_tx_count absent journalise"
+expect_out 'vo_aggr=0 demande mais' "vo_aggr absent journalise"
+teardown
+
+setup
+set_cfg enabled 0
+set_cfg wifi_data_tx_count 9
+run wifi
+expect_rc 0 "action wifi avec enabled=0"
+[ "$(cat "$T/mod/data_tx_count")" = 15 ] && ok "enabled=0 : wifi non applique" || ko "enabled=0 : wifi applique"
+teardown
+
+setup
+set_cfg wifi_aql default
+set_cfg wifi_data_tx_count 7
+fake_aql phy0 2500 5000
+fake_aql phy1 2500 5000
+printf '15' > "$T/mod/data_tx_count"
+run stats
+expect_json "stats wifi divergence : JSON valide"
+expect_out '"wifi_data_tx_count: config 7, reel 15"' "divergence data_tx_count signalee"
+teardown
+
+setup
+set_cfg wifi_aql default
+set_cfg wifi_data_tx_count 7
+rm -f "$T/mod/vo_aggr"
+run stats
+expect_json "stats wifi vo_aggr absent : JSON valide"
+expect_out '"vo_aggr":null' "vo_aggr absent sort en null"
 teardown
 
 echo "[usage]"

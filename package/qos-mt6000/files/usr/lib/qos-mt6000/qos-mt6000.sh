@@ -33,6 +33,14 @@ WND_PARAM=${QOS_WND_PARAM:-/sys/module/sch_cake/parameters/wnd_clamp}
 MTK_DIM_PARAM=${QOS_MTK_DIM_PARAM:-/sys/module/mtk_eth/parameters/qdma_tx_dim}
 # mtk_eth: adaptive RX moderation per RX ring (999-9940). Global, not per qdisc.
 RX_DIM_PARAM=${QOS_RX_DIM_PARAM:-/sys/module/mtk_eth/parameters/rx_dim_per_ring}
+# Wi-Fi : mac80211 debugfs (phy*/aql_txq_limit, aql_threshold, aqm, airtime_flags),
+# mt76_connac_lib (data_tx_count 9999-b8, vo_aggr 9999-fs) et mt7915e (lecture).
+IEEE80211=${QOS_IEEE80211:-/sys/kernel/debug/ieee80211}
+TX_COUNT_PARAM=${QOS_TX_COUNT_PARAM:-/sys/module/mt76_connac_lib/parameters/data_tx_count}
+VO_AGGR_PARAM=${QOS_VO_AGGR_PARAM:-/sys/module/mt76_connac_lib/parameters/vo_aggr}
+INDEXED_TOKENS_PARAM=${QOS_INDEXED_TOKENS_PARAM:-/sys/module/mt7915e/parameters/indexed_tokens}
+WED_ENABLE_PARAM=${QOS_WED_ENABLE_PARAM:-/sys/module/mt7915e/parameters/wed_enable}
+WIFI_FQ_KEYS="wifi_fq_limit wifi_fq_memory_limit wifi_fq_quantum"
 # DSCP : table de marquage qosmark et gate du flowtable (fw4) en lecture ;
 # parametres noyau qui apprennent/restaurent le DSCP (953 + 999-733 + 999-736)
 # lus par `dscp` et appliques par start depuis global.{dscp_learn,dscp_restore,
@@ -304,6 +312,17 @@ is_u32() {
 	[ "${#v}" -eq 10 ] && [ "$v" -le 4294967295 ]
 }
 
+# Entier decimal (is_uint) dans [min, max] : la longueur est bornee avant toute
+# comparaison arithmetique (dash/busybox refusent un litteral trop grand, et
+# `[ gros -lt 500 ]` rend alors rc 2, donc « faux » dans un if).
+uint_range() {
+	local v
+	is_uint "$1" || return 1
+	v=$(norm_uint "$1")
+	[ "${#v}" -le 10 ] || return 1
+	[ "$v" -ge "$2" ] && [ "$v" -le "$3" ]
+}
+
 # Options UCI global.{wnd_min_bytes,wnd_hold_ms,wake_slack_us,ecn_fail_count,
 # l4s_ramp,mq_bulk_ahead} : vide = ne rien changer, sinon u32 (mq_bulk_ahead :
 # 0 ou 1), comme les options dscp_*.
@@ -319,6 +338,154 @@ validate_sc() {
 				{ log "$k invalide : '$v' (entier de 0 a 4294967295)"; err=1; }
 		fi
 	done
+	return "$err"
+}
+
+# Les phy presents sous $IEEE80211 (phy0, phy1, ...). Vide si le debugfs
+# n'existe pas encore (le driver Wi-Fi n'est pas charge au moment du start).
+wifi_phys() {
+	local d
+	for d in "$IEEE80211"/phy*; do
+		[ -d "$d" ] || continue
+		printf '%s\n' "${d##*/}"
+	done
+}
+
+# Socle AQL (options global.{wifi_aql,wifi_aql_low,wifi_aql_high}) : "low high"
+# a ecrire sur chaque phy, ou vide si wifi_aql n'est pas pose. Les valeurs
+# reprennent les choix de la page Wi-Fi driver de MilkFlint : default =
+# 2500/5000, off = 5000/12000 (celles de mac80211), custom = low/high.
+wifi_aql_pair() {
+	local aql
+	aql=$(cfg wifi_aql)
+	case "$aql" in
+	default) printf '2500 5000' ;;
+	off) printf '5000 12000' ;;
+	custom)
+		if [ -n "$(cfg wifi_aql_low)" ] && [ -n "$(cfg wifi_aql_high)" ]; then
+			printf '%s %s' "$(norm_uint "$(cfg wifi_aql_low)")" "$(norm_uint "$(cfg wifi_aql_high)")"
+		fi
+		;;
+	esac
+}
+
+# Total radio (aql_threshold, us) : auto = 1,2 x le high du socle (6000 pour
+# 5000), own = 24000 (valeur de mac80211), custom = wifi_aql_threshold_us,
+# ou un nombre directement dans wifi_aql_threshold. Vide = ne rien ecrire.
+wifi_total_value() {
+	local v pair high
+	v=$(cfg wifi_aql_threshold)
+	case "$v" in
+	'') v=$(cfg wifi_aql_threshold_us);;
+	esac
+	case "$v" in
+	'' | custom)
+		v=$(cfg wifi_aql_threshold_us)
+		case "$v" in '' | *[!0-9]*) ;; *) printf '%s' "$(norm_uint "$v")" ;; esac
+		;;
+	auto)
+		pair=$(wifi_aql_pair)
+		high=${pair#* }
+		case "$high" in '' | *[!0-9]*) high=5000 ;; esac
+		printf '%s' "$((high * 6 / 5))"
+		;;
+	own) printf '24000' ;;
+	*)
+		case "$v" in *[!0-9]*) ;; *) printf '%s' "$(norm_uint "$v")" ;; esac
+		;;
+	esac
+}
+
+# Options Wi-Fi de l'onglet du meme nom (reprises de rc.local pour le socle
+# AQL, le seuil, l'AQM, airtime_flags et data_tx_count). Toutes vides = rien
+# n'est touche.
+validate_wifi() {
+	local k v aql lo hi hv err=0
+	aql=$(cfg wifi_aql)
+	case "$aql" in
+	'' | default | off | custom) ;;
+	*) log "wifi_aql invalide : '$aql' (default, off ou custom)"; err=1 ;;
+	esac
+	if [ "$aql" = custom ]; then
+		lo=$(cfg wifi_aql_low); hi=$(cfg wifi_aql_high)
+		if [ -z "$lo" ] || [ -z "$hi" ]; then
+			log "wifi_aql=custom demande wifi_aql_low et wifi_aql_high"
+			err=1
+		else
+			uint_range "$lo" 500 50000 ||
+				{ log "wifi_aql_low invalide : '$lo' (500 a 50000 us)"; err=1; }
+			uint_range "$hi" 500 50000 ||
+				{ log "wifi_aql_high invalide : '$hi' (500 a 50000 us)"; err=1; }
+			if uint_range "$lo" 500 50000 && uint_range "$hi" 500 50000 &&
+				[ "$(norm_uint "$lo")" -gt "$(norm_uint "$hi")" ]; then
+				log "wifi_aql_low ($lo) depasse wifi_aql_high ($hi)"
+				err=1
+			fi
+		fi
+	fi
+	hv=$(wifi_aql_pair); hv=${hv#* }
+	case "$hv" in '' | *[!0-9]*) hv=5000 ;; esac
+	v=$(cfg wifi_aql_threshold)
+	# Un seuil laisse vide mais wifi_aql_threshold_us pose est traite comme
+	# custom (wifi_total_value retombe sur threshold_us dans ce cas).
+	case "$v" in
+	'' | auto | own)
+		if [ -z "$v" ]; then
+			local tu
+			tu=$(cfg wifi_aql_threshold_us)
+			if [ -n "$tu" ]; then
+				uint_range "$tu" 1 50000 ||
+					{ log "wifi_aql_threshold_us invalide : '$tu' (1 a 50000 us)"; err=1; }
+				if uint_range "$tu" 1 50000 && [ "$(norm_uint "$tu")" -lt "$hv" ]; then
+					log "wifi_aql_threshold_us ($tu) sous le high AQL ($hv)"
+					err=1
+				fi
+			fi
+		fi
+		;;
+	custom)
+		v=$(cfg wifi_aql_threshold_us)
+		if [ -z "$v" ]; then
+			log "wifi_aql_threshold=custom demande wifi_aql_threshold_us"
+			err=1
+		elif ! uint_range "$v" 1 50000; then
+			log "wifi_aql_threshold_us invalide : '$v' (1 a 50000 us)"
+			err=1
+		elif [ "$(norm_uint "$v")" -lt "$hv" ]; then
+			log "wifi_aql_threshold_us ($v) sous le high AQL ($hv)"
+			err=1
+		fi
+		;;
+	*)
+		if ! uint_range "$v" 1 50000; then
+			log "wifi_aql_threshold invalide : '$v' (auto, own, custom ou 1 a 50000 us)"
+			err=1
+		elif [ "$(norm_uint "$v")" -lt "$hv" ]; then
+			log "wifi_aql_threshold ($v) sous le high AQL ($hv)"
+			err=1
+		fi
+		;;
+	esac
+	v=$(cfg wifi_data_tx_count)
+	if [ -n "$v" ] && ! uint_range "$v" 1 31; then
+		log "wifi_data_tx_count invalide : '$v' (1 a 31)"
+		err=1
+	fi
+	v=$(cfg wifi_vo_aggr)
+	if [ -n "$v" ] && ! is_bool "$v"; then
+		log "wifi_vo_aggr invalide : '$v' (0 ou 1)"
+		err=1
+	fi
+	for k in $WIFI_FQ_KEYS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		is_u32 "$v" || { log "$k invalide : '$v' (entier de 0 a 4294967295)"; err=1; }
+	done
+	v=$(cfg wifi_airtime_flags)
+	if [ -n "$v" ] && ! uint_range "$v" 0 3; then
+		log "wifi_airtime_flags invalide : '$v' (0 a 3)"
+		err=1
+	fi
 	return "$err"
 }
 
@@ -457,6 +624,7 @@ validate() {
 
 	validate_dscp || err=1
 	validate_sc || err=1
+	validate_wifi || err=1
 
 	return "$err"
 }
@@ -659,6 +827,192 @@ sc_check_cmds() {
 	done
 }
 
+# Ecriture Wi-Fi : mac80211 debugfs et parametres mt76. Les ecritures
+# debugfs (aql_txq_limit, aql_threshold, aqm) rendent un EINVAL cosmetique
+# apres avoir stocke la valeur (constate sur le routeur) : on ignore le code
+# retour et on ne juge que sur la relecture (stats).
+wifi_wr() {
+	{ printf '%s' "$2" > "$1"; } 2> /dev/null || true
+}
+
+# Applique les options Wi-Fi de global : socle AQL par AC sur tous les phy,
+# total radio, AQM, airtime_flags, data_tx_count, vo_aggr. Un parametre
+# absent est signale et ignore (comme les parametres DSCP) : sans Wi-Fi
+# charge au demarrage (S26 avant le driver) le service ne doit pas echouer ;
+# le hotplug ieee80211 rappelle `qos-mt6000.sh wifi` quand un phy apparait.
+apply_wifi() {
+	local phys p ac pair low high thr v k key f norm err=0 qwphy qwlim
+	phys=$(wifi_phys)
+	qwlim=$("$UCI" -q get qdma-autorate.main.wifi_ac_limits 2> /dev/null)
+	qwphy=$("$UCI" -q get qdma-autorate.main.wifi_phy 2> /dev/null)
+	qwphy=${qwphy:-phy1}
+	pair=$(wifi_aql_pair)
+	if [ -n "$pair" ]; then
+		low=${pair%% *}; high=${pair#* }
+		if [ -n "$phys" ]; then
+			for p in $phys; do
+				# qdma-autorate tient son propre vecteur par AC sur ce phy
+				# (wifi_ac_limits) : ne pas l'ecraser, il le repose au tick.
+				if [ -n "$qwlim" ] && [ "$p" = "$qwphy" ]; then
+					log "wifi aql_txq_limit phy=$p laisse a qdma-autorate (wifi_ac_limits)"
+					continue
+				fi
+				f="$IEEE80211/$p/aql_txq_limit"
+				[ -w "$f" ] || continue
+				for ac in 0 1 2 3; do
+					wifi_wr "$f" "$ac $low $high
+"
+				done
+				log "wifi aql_txq_limit phy=$p low=$low high=$high (AC 0-3)"
+			done
+		else
+			log "wifi aql_txq_limit=$low/$high demande mais aucun phy sous $IEEE80211 : ignore"
+		fi
+	fi
+	thr=$(wifi_total_value)
+	if [ -n "$thr" ]; then
+		if [ -n "$phys" ]; then
+			for p in $phys; do
+				f="$IEEE80211/$p/aql_threshold"
+				[ -w "$f" ] || continue
+				wifi_wr "$f" "$thr
+"
+				log "wifi aql_threshold phy=$p $thr"
+			done
+		else
+			log "wifi aql_threshold=$thr demande mais aucun phy sous $IEEE80211 : ignore"
+		fi
+	fi
+	for k in $WIFI_FQ_KEYS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		key=${k#wifi_}
+		if [ -n "$phys" ]; then
+			for p in $phys; do
+				f="$IEEE80211/$p/aqm"
+				[ -w "$f" ] || continue
+				wifi_wr "$f" "$key $(norm_uint "$v")
+"
+				log "wifi $key=$(norm_uint "$v") phy=$p"
+			done
+		else
+			log "wifi $key=$v demande mais aucun phy sous $IEEE80211 : ignore"
+		fi
+	done
+	v=$(cfg wifi_airtime_flags)
+	if [ -n "$v" ]; then
+		if [ -n "$phys" ]; then
+			for p in $phys; do
+				f="$IEEE80211/$p/airtime_flags"
+				[ -w "$f" ] || continue
+				wifi_wr "$f" "$(norm_uint "$v")"
+				log "wifi airtime_flags=$(norm_uint "$v") phy=$p"
+			done
+		else
+			log "wifi airtime_flags=$v demande mais aucun phy sous $IEEE80211 : ignore"
+		fi
+	fi
+	v=$(cfg wifi_data_tx_count)
+	if [ -n "$v" ]; then
+		if [ ! -e "$TX_COUNT_PARAM" ]; then
+			log "wifi_data_tx_count=$v demande mais $TX_COUNT_PARAM absent : ignore"
+		elif ! { printf '%s' "$(norm_uint "$v")" > "$TX_COUNT_PARAM"; } 2> /dev/null; then
+			log "echec d'ecriture de data_tx_count=$v dans $TX_COUNT_PARAM"
+			err=1
+		else
+			log "wifi data_tx_count=$(norm_uint "$v") ($TX_COUNT_PARAM)"
+		fi
+	fi
+	v=$(cfg wifi_vo_aggr)
+	if [ -n "$v" ]; then
+		norm=$(norm_bool "$v")
+		if [ ! -e "$VO_AGGR_PARAM" ]; then
+			log "wifi_vo_aggr=$norm demande mais $VO_AGGR_PARAM absent : ignore (noyau sans 9999-fs)"
+		elif ! { printf '%s' "$norm" > "$VO_AGGR_PARAM"; } 2> /dev/null; then
+			log "echec d'ecriture de vo_aggr=$norm dans $VO_AGGR_PARAM"
+			err=1
+		else
+			log "wifi vo_aggr=$norm ($VO_AGGR_PARAM)"
+			if [ "$norm" = 0 ]; then
+				for f in "$IEEE80211"/*/netdev:*/stations/*/agg_status; do
+					[ -w "$f" ] || continue
+					# agg_status ne lit qu'une commande par write : une
+					# par TID, sinon seul TID 6 est arrete.
+					for t in 6 7; do
+						wifi_wr "$f" "tx stop $t
+"
+					done
+				done
+			fi
+		fi
+	fi
+	return "$err"
+}
+
+# Lignes du dry-run : ce que apply_wifi fera.
+wifi_check_cmds() {
+	local phys p ac pair low high thr v k key qwphy qwlim
+	phys=$(wifi_phys)
+	qwlim=$("$UCI" -q get qdma-autorate.main.wifi_ac_limits 2> /dev/null)
+	qwphy=$("$UCI" -q get qdma-autorate.main.wifi_phy 2> /dev/null)
+	qwphy=${qwphy:-phy1}
+	pair=$(wifi_aql_pair)
+	if [ -n "$pair" ]; then
+		low=${pair%% *}; high=${pair#* }
+		for p in $phys; do
+			if [ -n "$qwlim" ] && [ "$p" = "$qwphy" ]; then
+				echo "# wifi aql_txq_limit phy=$p laisse a qdma-autorate (wifi_ac_limits)"
+				continue
+			fi
+			for ac in 0 1 2 3; do
+				echo "printf '$ac $low $high' > $IEEE80211/$p/aql_txq_limit"
+			done
+		done
+		[ -n "$phys" ] || echo "# wifi aql $low/$high demande mais aucun phy sous $IEEE80211 : ignore"
+	fi
+	thr=$(wifi_total_value)
+	if [ -n "$thr" ]; then
+		for p in $phys; do
+			echo "printf '$thr' > $IEEE80211/$p/aql_threshold"
+		done
+		[ -n "$phys" ] || echo "# wifi aql_threshold=$thr demande mais aucun phy sous $IEEE80211 : ignore"
+	fi
+	for k in $WIFI_FQ_KEYS; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		key=${k#wifi_}
+		for p in $phys; do
+			echo "printf '$key $(norm_uint "$v")' > $IEEE80211/$p/aqm"
+		done
+		[ -n "$phys" ] || echo "# wifi $key=$v demande mais aucun phy sous $IEEE80211 : ignore"
+	done
+	v=$(cfg wifi_airtime_flags)
+	if [ -n "$v" ]; then
+		for p in $phys; do
+			echo "printf '$(norm_uint "$v")' > $IEEE80211/$p/airtime_flags"
+		done
+		[ -n "$phys" ] || echo "# wifi airtime_flags=$v demande mais aucun phy sous $IEEE80211 : ignore"
+	fi
+	v=$(cfg wifi_data_tx_count)
+	if [ -n "$v" ]; then
+		if [ -e "$TX_COUNT_PARAM" ]; then
+			echo "printf '$(norm_uint "$v")' > $TX_COUNT_PARAM"
+		else
+			echo "# wifi_data_tx_count=$v demande mais $TX_COUNT_PARAM absent : ignore"
+		fi
+	fi
+	v=$(cfg wifi_vo_aggr)
+	if [ -n "$v" ]; then
+		if [ -e "$VO_AGGR_PARAM" ]; then
+			echo "printf '$(norm_bool "$v")' > $VO_AGGR_PARAM"
+			[ "$(norm_bool "$v")" = 0 ] &&
+				echo "# puis 'tx stop 6' et 'tx stop 7' dans chaque .../stations/*/agg_status"
+		else
+			echo "# wifi_vo_aggr=$(norm_bool "$v") demande mais $VO_AGGR_PARAM absent : ignore"
+		fi
+	fi
+}
+
 apply_knobs() {
 	local k v f
 	[ "$(tc_kind "$QDISC")" = cake_mq ] || return 0
@@ -805,6 +1159,10 @@ do_start() {
 		log "qdisc pose mais reglages incomplets (sch_cake) : stop pour defaire"
 		return 1
 	}
+	apply_wifi || {
+		log "qdisc pose mais reglages incomplets (wifi) : stop pour defaire"
+		return 1
+	}
 	log "actif sur $DEV : $(tc_kind "$QDISC") $ARGS"
 	return 0
 }
@@ -884,6 +1242,7 @@ do_check() {
 	fi
 	dscp_check_cmds
 	sc_check_cmds
+	wifi_check_cmds
 	return 0
 }
 
@@ -1035,6 +1394,19 @@ do_status() {
 			echo "$k=$(cat "$DEBUGFS/$k")"
 		fi
 	done
+	echo "== wifi (live) =="
+	for k in $TX_COUNT_PARAM $VO_AGGR_PARAM; do
+		[ -r "$k" ] && echo "${k##*/}=$(cat "$k")"
+	done
+	for k in $INDEXED_TOKENS_PARAM $WED_ENABLE_PARAM; do
+		[ -r "$k" ] && echo "${k##*/}=$(cat "$k")"
+	done
+	for p in $(wifi_phys); do
+		echo "-- $p"
+		for k in aql_txq_limit aql_threshold airtime_flags aqm; do
+			[ -r "$IEEE80211/$p/$k" ] && echo "$k=$(tr '\n' ' ' < "$IEEE80211/$p/$k")"
+		done
+	done
 	chain_check
 	return 0
 }
@@ -1051,7 +1423,7 @@ problem() {
 # ecrit, aucun debugfs ecrit, aucun verrou pris (une lecture pendant un start
 # peut voir l'instant d'avant ou d'apres, jamais un etat arme).
 do_stats() {
-	local root kind sep k v f st q actual exp ecn_eg ecn_ig p got
+	local root kind sep k v f st q actual exp ecn_eg ecn_ig p got bad qdma_wphy qdma_wlim wphys wpair wlo whi wthr
 	local ifb_present=false ifb_up=false ifb_cake=false ifb_ingress=false ifb_clsact=false mirred=false
 	load_config
 	PROBLEMS=
@@ -1085,6 +1457,23 @@ do_stats() {
 		printf '%s%s:%s' "$sep" "$(json_string "$k")" "$(json_string "$v")"
 		sep=,
 	done
+	printf '},"wifi":{'
+	sep=
+	for k in wifi_aql wifi_aql_low wifi_aql_high wifi_aql_threshold wifi_aql_threshold_us wifi_data_tx_count wifi_vo_aggr wifi_fq_limit wifi_fq_memory_limit wifi_fq_quantum wifi_airtime_flags; do
+		v=$(cfg "$k")
+		[ -n "$v" ] || continue
+		printf '%s%s:%s' "$sep" "$(json_string "$k")" "$(json_string "$v")"
+		sep=,
+	done
+	# Vecteur par AC de qdma-autorate (autre paquet), en lecture seule ici.
+	v=$("$UCI" -q get qdma-autorate.main.wifi_ac_limits 2> /dev/null)
+	if [ -n "$v" ]; then
+		printf '%s"qdma_wifi_ac_limits":%s' "$sep" "$(json_string "$v")"
+		sep=,
+	fi
+	v=$("$UCI" -q get qdma-autorate.main.wifi_phy 2> /dev/null)
+	v=${v:-phy1}
+	printf '%s"qdma_wifi_phy":%s' "$sep" "$(json_string "$v")"
 	printf '}},'
 
 	printf '"live":{"root":%s,"root_kind":%s,"qdiscs":' \
@@ -1123,6 +1512,62 @@ do_stats() {
 	else
 		printf 'null'
 	fi
+	printf ',"wifi":{'
+	printf '"data_tx_count":'
+	if [ -r "$TX_COUNT_PARAM" ]; then
+		json_uint_or_null "$(norm_uint "$(cat "$TX_COUNT_PARAM" 2> /dev/null)")"
+	else
+		printf 'null'
+	fi
+	printf ',"vo_aggr":'
+	if [ -r "$VO_AGGR_PARAM" ]; then
+		json_bool_or_null "$(cat "$VO_AGGR_PARAM" 2> /dev/null)"
+	else
+		printf 'null'
+	fi
+	printf ',"indexed_tokens":'
+	if [ -r "$INDEXED_TOKENS_PARAM" ]; then
+		json_bool_or_null "$(cat "$INDEXED_TOKENS_PARAM" 2> /dev/null)"
+	else
+		printf 'null'
+	fi
+	printf ',"wed_enable":'
+	if [ -r "$WED_ENABLE_PARAM" ]; then
+		json_bool_or_null "$(cat "$WED_ENABLE_PARAM" 2> /dev/null)"
+	else
+		printf 'null'
+	fi
+	printf ',"phys":{'
+	sep=
+	for p in $(wifi_phys); do
+		printf '%s%s:{"aql_txq_limit":' "$sep" "$(json_string "$p")"
+		if [ -r "$IEEE80211/$p/aql_txq_limit" ]; then
+			json_string "$(tr '\n' ';' < "$IEEE80211/$p/aql_txq_limit" 2> /dev/null)"
+		else
+			printf 'null'
+		fi
+		printf ',"aql_threshold":'
+		if [ -r "$IEEE80211/$p/aql_threshold" ]; then
+			json_uint_or_null "$(norm_uint "$(cat "$IEEE80211/$p/aql_threshold" 2> /dev/null)")"
+		else
+			printf 'null'
+		fi
+		printf ',"airtime_flags":'
+		if [ -r "$IEEE80211/$p/airtime_flags" ]; then
+			json_uint_or_null "$(norm_uint "$(cat "$IEEE80211/$p/airtime_flags" 2> /dev/null)")"
+		else
+			printf 'null'
+		fi
+		printf ',"aqm":'
+		if [ -r "$IEEE80211/$p/aqm" ]; then
+			json_string "$(tr '\n' ';' < "$IEEE80211/$p/aqm" 2> /dev/null | cut -c1-400)"
+		else
+			printf 'null'
+		fi
+		printf '}'
+		sep=,
+	done
+	printf '}}'
 	printf ',"dscp":{"learn":%s,"restore":%s,"restore_nf":%s}' \
 		"$(dscp_live_json dscp_learn)" "$(dscp_live_json dscp_restore)" \
 		"$(dscp_live_json dscp_restore_nf)"
@@ -1259,6 +1704,115 @@ do_stats() {
 		elif [ "$RX_DIM" = 1 ]; then
 			problem "rx_dim_per_ring: config 1, parametre absent (noyau sans 999-9940)"
 		fi
+		# Wi-Fi : chaque option posee doit se retrouver dans le live. Le phy
+		# tenu par qdma-autorate (wifi_phy, quand wifi_ac_limits est pose)
+		# porte SON vecteur par AC : le socle n'y est pas ecrit (apply_wifi
+		# le laisse a qdma-autorate) ni compare.
+		qdma_wphy=$("$UCI" -q get qdma-autorate.main.wifi_phy 2> /dev/null)
+		qdma_wphy=${qdma_wphy:-phy1}
+		qdma_wlim=$("$UCI" -q get qdma-autorate.main.wifi_ac_limits 2> /dev/null)
+		wphys=$(wifi_phys)
+		wpair=$(wifi_aql_pair)
+		if [ -n "$wpair" ]; then
+			wlo=${wpair%% *}; whi=${wpair#* }
+			if [ -z "$wphys" ]; then
+				problem "wifi_aql: config $wlo/$whi, aucun phy sous $IEEE80211"
+			else
+				for p in $wphys; do
+					if [ -n "$qdma_wlim" ] && [ "$p" = "$qdma_wphy" ]; then
+						continue
+					fi
+					f="$IEEE80211/$p/aql_txq_limit"
+					if [ ! -r "$f" ]; then
+						problem "wifi_aql: config $wlo/$whi, $p sans aql_txq_limit"
+						continue
+					fi
+					got=$(awk 'NR >= 2 && NR <= 5 && $1 ~ /^(VO|VI|BE|BK)$/ { printf "%s/%s ", $2, $3 }' "$f" 2> /dev/null)
+					if [ -z "$got" ]; then
+						problem "wifi_aql: config $wlo/$whi sur $p, aucune ligne AC lue"
+					else
+						# Chaque ligne AC lue doit porter la paire attendue.
+						bad=$(printf '%s\n' "$got" | tr ' ' '\n' |
+							grep -v -x "$wlo/$whi" | grep -v '^$' | head -n 1)
+						[ -z "$bad" ] ||
+							problem "wifi_aql: config $wlo/$whi sur $p, reel $got"
+					fi
+				done
+			fi
+		fi
+		wthr=$(wifi_total_value)
+		if [ -n "$wthr" ]; then
+			if [ -z "$wphys" ]; then
+				problem "wifi_aql_threshold: config $wthr, aucun phy sous $IEEE80211"
+			else
+				for p in $wphys; do
+					f="$IEEE80211/$p/aql_threshold"
+					if [ ! -r "$f" ]; then
+						problem "wifi_aql_threshold: config $wthr, $p sans aql_threshold"
+						continue
+					fi
+					actual=$(norm_uint "$(cat "$f" 2> /dev/null)")
+					[ "$actual" = "$(norm_uint "$wthr")" ] ||
+						problem "wifi_aql_threshold: config $wthr sur $p, reel $actual"
+				done
+			fi
+		fi
+		for k in $WIFI_FQ_KEYS; do
+			v=$(cfg "$k")
+			[ -n "$v" ] || continue
+			key=${k#wifi_}
+			if [ -z "$wphys" ]; then
+				problem "$k: config $v, aucun phy sous $IEEE80211"
+				continue
+			fi
+			for p in $wphys; do
+				f="$IEEE80211/$p/aqm"
+				if [ ! -r "$f" ]; then
+					problem "$k: config $v, $p sans aqm"
+					continue
+				fi
+				actual=$(awk -v k="$key" '$1 == k { print $2; exit }' "$f" 2> /dev/null)
+				[ "$(norm_uint "$actual")" = "$(norm_uint "$v")" ] ||
+					problem "$k: config $v sur $p, reel ${actual:-absent}"
+			done
+		done
+		v=$(cfg wifi_airtime_flags)
+		if [ -n "$v" ]; then
+			if [ -z "$wphys" ]; then
+				problem "wifi_airtime_flags: config $v, aucun phy sous $IEEE80211"
+			else
+				for p in $wphys; do
+					f="$IEEE80211/$p/airtime_flags"
+					if [ ! -r "$f" ]; then
+						problem "wifi_airtime_flags: config $v, $p sans airtime_flags"
+						continue
+					fi
+					actual=$(norm_uint "$(cat "$f" 2> /dev/null)")
+					[ "$actual" = "$(norm_uint "$v")" ] ||
+						problem "wifi_airtime_flags: config $v sur $p, reel $actual"
+				done
+			fi
+		fi
+		v=$(cfg wifi_data_tx_count)
+		if [ -n "$v" ]; then
+			if [ ! -r "$TX_COUNT_PARAM" ]; then
+				problem "wifi_data_tx_count: config $v, parametre absent"
+			else
+				actual=$(norm_uint "$(cat "$TX_COUNT_PARAM" 2> /dev/null)")
+				[ "$actual" = "$(norm_uint "$v")" ] ||
+					problem "wifi_data_tx_count: config $v, reel $actual"
+			fi
+		fi
+		v=$(cfg wifi_vo_aggr)
+		if [ -n "$v" ]; then
+			if [ ! -r "$VO_AGGR_PARAM" ]; then
+				problem "wifi_vo_aggr: config $v, parametre absent (noyau sans 9999-fs)"
+			else
+				actual=$(norm_bool "$(cat "$VO_AGGR_PARAM" 2> /dev/null)")
+				[ "$actual" = "$(norm_bool "$v")" ] ||
+					problem "wifi_vo_aggr: config $v, reel $actual"
+			fi
+		fi
 		# Parametres de module sch_cake : option UCI posee = elle doit etre
 		# appliquee (start ne les ecrit que service actif).
 		for k in $SC_PARAMS; do
@@ -1393,7 +1947,7 @@ do_dscp() {
 }
 
 usage() {
-	echo "usage : $0 start | stop | check | status | stats | chain | dscp" >&2
+	echo "usage : $0 start | stop | check | status | stats | chain | dscp | wifi" >&2
 }
 
 case "$1" in
@@ -1425,6 +1979,14 @@ chain)
 dscp)
 	do_dscp
 	exit 0
+	;;
+wifi)
+	load_config
+	is_bool "$ENABLED" || { log "enabled invalide : '$ENABLED' (0 ou 1)"; exit 1; }
+	[ "$ENABLED" = 1 ] || exit 0
+	validate_wifi || exit 1
+	apply_wifi
+	exit $?
 	;;
 *)
 	usage
