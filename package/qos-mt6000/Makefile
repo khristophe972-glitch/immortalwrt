@@ -47,11 +47,14 @@ define Package/qos-mt6000/install
 	$(INSTALL_CONF) ./files/etc/config/qosmark $(1)/etc/config/qosmark
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/qos-mt6000 $(1)/etc/init.d/qos-mt6000
+	$(INSTALL_BIN) ./files/etc/init.d/qos-mt6000-system $(1)/etc/init.d/qos-mt6000-system
 	$(INSTALL_BIN) ./files/etc/init.d/qosmark $(1)/etc/init.d/qosmark
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/99-enable-qosmark $(1)/etc/uci-defaults/99-enable-qosmark
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/ieee80211
 	$(INSTALL_BIN) ./files/etc/hotplug.d/ieee80211/40-qos-mt6000-wifi $(1)/etc/hotplug.d/ieee80211/40-qos-mt6000-wifi
+	$(INSTALL_DIR) $(1)/etc/hotplug.d/iface
+	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/99-mtk-rss-hash $(1)/etc/hotplug.d/iface/99-mtk-rss-hash
 	$(INSTALL_DIR) $(1)/usr/lib/qos-mt6000
 	$(INSTALL_BIN) ./files/usr/lib/qos-mt6000/qos-mt6000.sh $(1)/usr/lib/qos-mt6000/qos-mt6000.sh
 	$(INSTALL_DIR) $(1)/usr/lib/qosmark

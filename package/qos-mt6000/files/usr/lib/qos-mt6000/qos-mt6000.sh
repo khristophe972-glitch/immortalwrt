@@ -4,7 +4,7 @@
 # qos-mt6000.sh : gere le qdisc racine cake_mq du port WAN a partir de
 # /etc/config/qos-mt6000.
 #
-# usage : qos-mt6000.sh start | stop | check | status | stats | chain | dscp | snapshot | undo
+# usage : qos-mt6000.sh start | stop | check | status | stats | chain | dscp | snapshot | undo | system | system-status
 #   start  : valide la configuration, refuse un root pose par un autre outil,
 #            remplace le qdisc racine (tc qdisc replace, jamais change),
 #            applique les reglages debugfs de cake_mq, pose les filtres
@@ -66,6 +66,14 @@ SC_COUNTERS="wnd_flagged wnd_cuts wnd_raises wnd_clamped wnd_skip_noct wnd_skip_
 # vue mais n'en est PAS le proprietaire (regle 10 : un seul ecrivain par objet).
 IFB=${QOS_IFB:-ifb4eth1}
 QDMA_PARAM=${QOS_QDMA_PARAM:-/sys/module/qdma_rl/parameters}
+# Reglages systeme (options global.sys_*, editables dans LuCI ; etaient dans
+# rc.local et le hotplug RSS). Chemins surchargeables pour les tests.
+PROC_IRQ=${QOS_PROC_IRQ:-/proc/irq}
+PROC_DIR=${QOS_PROC_DIR:-/proc}
+MTK_RSS_HASH=${QOS_MTK_RSS_HASH:-/sys/kernel/debug/mtk_rss/hash_type}
+TASKSET=${QOS_TASKSET:-taskset}
+SYS_RPS_DEVS="eth0 eth1 phy0-ap0 phy1-ap0"
+SYS_IRQ_DEFAULT="119:2 120:4 121:4 122:8 123:8 128:1 137:6"
 PROC_MODULES=${QOS_PROC_MODULES:-/proc/modules}
 SYSNET=${QOS_SYSNET:-/sys/class/net}
 LOCKDIR=${QOS_LOCKDIR:-/tmp/qos-mt6000.lock}
@@ -192,6 +200,16 @@ load_config() {
 	ECN_IG=$(get ecn_ingress keep)
 	QDMA_DIM=$(get qdma_tx_dim 0)
 	RX_DIM=$(get rx_dim_per_ring 0)
+	# Reglages systeme : defauts = etat live du 22/12 (rc.local + hotplug RSS)
+	SYS_IFB_QUEUES=$(get sys_ifb_queues 16)
+	SYS_IFB_XPS=$(get sys_ifb_xps 1,2,4,8)
+	SYS_RPS=$(get sys_rps 0)
+	SYS_IRQ_AFF=$(get sys_irq_affinity "$SYS_IRQ_DEFAULT")
+	SYS_NAPI_PHY0=$(get sys_napi_phy0 0,2,3)
+	SYS_NAPI_MTKETH=$(get sys_napi_mtketh 0-3)
+	SYS_MT76_TX_CPU=$(get sys_mt76_tx_cpu 1)
+	SYS_RSS_HASH=$(get sys_rss_hash "3 6")
+	SYS_EGRESS_QM=$(get sys_egress_qm 12)
 }
 
 is_uint() {
@@ -229,12 +247,12 @@ is_int() {
 # Files TX que le noyau expose pour $DEV : les repertoires queues/tx-N, puis
 # numtxqueues de `ip -d link` s'ils manquent (et on garde le plus petit, pour
 # ne pas promettre plus de files que le device n'en a). 0 = inconnu.
-tx_queue_count() {
-	local n=0 q d
-	for d in "$SYSNET/$DEV"/queues/tx-*; do
+dev_tx_queues() {
+	local dev=$1 n=0 q d
+	for d in "$SYSNET/$dev"/queues/tx-*; do
 		[ -d "$d" ] && n=$((n + 1))
 	done
-	q=$("$IP" -d link show dev "$DEV" 2> /dev/null |
+	q=$("$IP" -d link show dev "$dev" 2> /dev/null |
 		sed -n 's/.*numtxqueues \([0-9][0-9]*\).*/\1/p' | head -n 1)
 	if is_uint "$q" && [ "$q" -gt 0 ]; then
 		if [ "$n" -eq 0 ] || [ "$q" -lt "$n" ]; then
@@ -242,6 +260,10 @@ tx_queue_count() {
 		fi
 	fi
 	printf '%s\n' "$n"
+}
+
+tx_queue_count() {
+	dev_tx_queues "$DEV"
 }
 
 # cake_mq decoupe son shaper par file TX (rate_bps / num_active_qs) : sur un
@@ -1497,6 +1519,286 @@ do_undo() {
 	return 0
 }
 
+# --- reglages systeme (options global.sys_*, actions `system`) -------------
+# Reprennent les reglages poses a la main dans rc.local / le hotplug RSS :
+# XPS d'ifb4eth1, RPS, affinites IRQ, taskset des NAPI/mt76-tx, hash RSS MTK et
+# filtre egress queue_mapping (Test A). `system` ne touche jamais au root
+# qdisc, ni a ifb4eth1 (pas de recreation : sys_ifb_queues est controle, pas
+# applique). LuCI edite ces options et affiche `system-status`.
+
+validate_sys_rss() {
+	printf '%s\n' "$SYS_RSS_HASH" | grep -Eq '^[0-7] [0-7]$' && return 0
+	log "sys_rss_hash invalide : '$SYS_RSS_HASH' (deux valeurs 0..7, ex. 3 6)"
+	return 1
+}
+
+# Masque hex court (1 a 2 chiffres) entre $2 et $3 ; borne la longueur AVANT
+# l'arithmetique $((0x...)) (dash/ash echouent sur un hex arbitraire).
+sys_hex_ok() {
+	local v=$1 lo=$2 hi=$3 z
+	case "$v" in '' | *[!0-9a-fA-F]*) return 1 ;; esac
+	[ "${#v}" -le 2 ] || return 1
+	z=$((0x$v))
+	[ "$z" -ge "$lo" ] && [ "$z" -le "$hi" ]
+}
+
+validate_system() {
+	local err=0 k irq m z
+	is_ifname "$DEV" || { log "device invalide : '$DEV'"; err=1; }
+	uint_range "$SYS_IFB_QUEUES" 1 16 || { log "sys_ifb_queues invalide : '$SYS_IFB_QUEUES' (1 a 16)"; err=1; }
+	for k in $(printf '%s' "$SYS_IFB_XPS" | tr ',' ' '); do
+		sys_hex_ok "$k" 1 15 || { log "sys_ifb_xps invalide : '$k' dans '$SYS_IFB_XPS' (masques hex 1..f)"; err=1; break; }
+	done
+	sys_hex_ok "$SYS_RPS" 0 15 || { log "sys_rps invalide : '$SYS_RPS' (masque hex 0..f)"; err=1; }
+	for k in $SYS_IRQ_AFF; do
+		case "$k" in
+		*:*) ;;
+		*) log "sys_irq_affinity invalide : '$k' (attendu irq:masque)"; err=1; continue ;;
+		esac
+		irq=${k%%:*}; m=${k#*:}
+		if ! is_uint "$irq" || [ "${#irq}" -gt 4 ] || [ "$irq" -lt 1 ] || [ "$irq" -gt 4095 ]; then
+			log "sys_irq_affinity invalide : irq '$irq' (1..4095)"; err=1
+		fi
+		sys_hex_ok "$m" 1 15 || { log "sys_irq_affinity invalide : masque '$m' pour irq $irq (hex 1..f)"; err=1; }
+	done
+	if ! printf '%s\n' "$SYS_NAPI_PHY0" | grep -Eq '^[0-3](,[0-3])*$'; then
+		log "sys_napi_phy0 invalide : '$SYS_NAPI_PHY0' (liste de CPU 0..3 separees par des virgules)"; err=1
+	fi
+	if ! printf '%s\n' "$SYS_NAPI_MTKETH" | grep -Eq '^[0-3](-[0-3])?(,[0-3](-[0-3])?)*$'; then
+		log "sys_napi_mtketh invalide : '$SYS_NAPI_MTKETH' (cpuset 0..3, ex. 0-3 ou 0,1)"; err=1
+	fi
+	if ! printf '%s\n' "$SYS_MT76_TX_CPU" | grep -Eq '^[0-3]$'; then
+		log "sys_mt76_tx_cpu invalide : '$SYS_MT76_TX_CPU' (0..3)"; err=1
+	fi
+	validate_sys_rss || err=1
+	case "$SYS_EGRESS_QM" in
+	0 | 8 | 9 | 1[0-5]) ;;
+	*) log "sys_egress_qm invalide : '$SYS_EGRESS_QM' (0=off ou 8..15)"; err=1 ;;
+	esac
+	return "$err"
+}
+
+sys_nth_cpu() { # $1 = index (0..), $2 = liste "a,b,c"
+	local i=0 c
+	for c in $(printf '%s' "$2" | tr ',' ' '); do
+		[ "$i" = "$1" ] && { printf '%s' "$c"; return; }
+		i=$((i + 1))
+	done
+}
+
+sys_write_if_diff() { # $1 = fichier, $2 = valeur
+	local cur
+	[ -f "$1" ] || return 1
+	cur=$(cat "$1" 2> /dev/null)
+	[ "$cur" = "$2" ] && return 0
+	printf '%s\n' "$2" > "$1" 2> /dev/null
+}
+
+apply_sys_ifb() {
+	local n d mask cnt q idx err=0 found=0
+	if [ ! -d "$SYSNET/$IFB" ]; then
+		log "$IFB absent : XPS non applique"
+		return 1
+	fi
+	n=$(dev_tx_queues "$IFB")
+	if [ "$n" -gt 0 ] && [ "$(norm_uint "$n")" != "$(norm_uint "$SYS_IFB_QUEUES")" ]; then
+		log "$IFB a $n files TX mais sys_ifb_queues=$SYS_IFB_QUEUES : recreation manuelle requise (non automatique)"
+	fi
+	cnt=$(printf '%s' "$SYS_IFB_XPS" | tr ',' ' ' | wc -w | tr -d ' ')
+	for d in "$SYSNET/$IFB"/queues/tx-*; do
+		[ -d "$d" ] || continue
+		found=1
+		q=${d##*tx-}
+		idx=$((q % cnt))
+		mask=$(sys_nth_cpu "$idx" "$SYS_IFB_XPS")
+		sys_write_if_diff "$d/xps_cpus" "$mask" ||
+			{ log "ecriture $d/xps_cpus impossible"; err=1; }
+	done
+	[ "$found" = 1 ] || { log "$IFB : aucune file tx-* (XPS non applique)"; err=1; }
+	return "$err"
+}
+
+apply_sys_rps() {
+	local dev d err=0 found
+	for dev in $SYS_RPS_DEVS; do
+		found=0
+		for d in "$SYSNET/$dev"/queues/rx-*/rps_cpus; do
+			[ -f "$d" ] || continue
+			found=1
+			sys_write_if_diff "$d" "$SYS_RPS" ||
+				{ log "ecriture $d impossible"; err=1; }
+		done
+		[ "$found" = 1 ] || { log "aucun rps_cpus RX pour $dev (RPS non applique)"; err=1; }
+	done
+	return "$err"
+}
+
+apply_sys_irq() {
+	local k irq m f err=0
+	for k in $SYS_IRQ_AFF; do
+		irq=${k%%:*}; m=${k#*:}
+		f="$PROC_IRQ/$irq/smp_affinity"
+		if [ ! -w "$f" ]; then
+			log "irq $irq : $f absent ou non inscriptible"
+			err=1
+			continue
+		fi
+		printf '%s\n' "$m" > "$f" 2> /dev/null ||
+			{ log "ecriture $f impossible"; err=1; }
+	done
+	return "$err"
+}
+
+apply_sys_napi() {
+	local d c pid i=0 n cpu err=0 seen_phy=0 seen_mtk=0 seen_mt76=0
+	if ! command -v "$TASKSET" > /dev/null 2>&1; then
+		log "taskset absent : affinites NAPI/mt76-tx non appliquees"
+		return 1
+	fi
+	n=$(printf '%s' "$SYS_NAPI_PHY0" | tr ',' ' ' | wc -w | tr -d ' ')
+	for d in "$PROC_DIR"/[0-9]*; do
+		[ -d "$d" ] || continue
+		pid=${d##*/}
+		c=$(cat "$d/comm" 2> /dev/null) || continue
+		case "$c" in
+		"napi/phy0-0")
+			cpu=$(sys_nth_cpu $((i % n)) "$SYS_NAPI_PHY0")
+			seen_phy=$((seen_phy + 1))
+			"$TASKSET" -p -c "$cpu" "$pid" > /dev/null 2>&1 ||
+				{ log "taskset $pid (napi/phy0-0) -> $cpu en echec"; err=1; }
+			i=$((i + 1))
+			;;
+		"napi/mtk_eth-0")
+			seen_mtk=$((seen_mtk + 1))
+			"$TASKSET" -p -c "$SYS_NAPI_MTKETH" "$pid" > /dev/null 2>&1 ||
+				{ log "taskset $pid (napi/mtk_eth-0) -> $SYS_NAPI_MTKETH en echec"; err=1; }
+			;;
+		mt76-tx*)
+			seen_mt76=$((seen_mt76 + 1))
+			"$TASKSET" -p -c "$SYS_MT76_TX_CPU" "$pid" > /dev/null 2>&1 ||
+				{ log "taskset $pid ($c) -> $SYS_MT76_TX_CPU en echec"; err=1; }
+			;;
+		esac
+	done
+	[ "$seen_phy" -gt 0 ] || { log "aucun thread napi/phy0-0 (affinite non appliquee)"; err=1; }
+	[ "$seen_mtk" -gt 0 ] || { log "aucun thread napi/mtk_eth-0 (affinite non appliquee)"; err=1; }
+	[ "$seen_mt76" -gt 0 ] || { log "aucun thread mt76-tx* (affinite non appliquee)"; err=1; }
+	return "$err"
+}
+
+apply_sys_rss_hash() {
+	local cur want
+	if [ ! -w "$MTK_RSS_HASH" ]; then
+		log "$MTK_RSS_HASH absent ou non inscriptible : hash RSS non applique"
+		return 1
+	fi
+	set -- $SYS_RSS_HASH
+	want="ipv4=$1 ipv6=$2"
+	cur=$(cat "$MTK_RSS_HASH" 2> /dev/null)
+	case "$cur" in
+	"$want" | "$1 $2") ;;
+	*) printf '%s %s' "$1" "$2" > "$MTK_RSS_HASH" 2> /dev/null || { log "ecriture $MTK_RSS_HASH impossible"; return 1; } ;;
+	esac
+	cur=$(cat "$MTK_RSS_HASH" 2> /dev/null)
+	case "$cur" in
+	"$want" | "$1 $2") return 0 ;;
+	esac
+	log "relecture $MTK_RSS_HASH inattendue : '$cur' (attendu $want)"
+	return 1
+}
+
+apply_sys_egress_qm() {
+	local out
+	if [ "$SYS_EGRESS_QM" = 0 ]; then
+		"$TC" filter del dev "$DEV" egress pref 100 2> /dev/null
+		return 0
+	fi
+	"$TC" qdisc add dev "$DEV" clsact 2> /dev/null
+	"$TC" filter show dev "$DEV" egress 2> /dev/null |
+		grep -Eq "skbedit[[:space:]]+queue_mapping[[:space:]]+$SYS_EGRESS_QM([^0-9]|$)" && return 0
+	"$TC" filter del dev "$DEV" egress pref 100 2> /dev/null
+	if ! out=$("$TC" filter add dev "$DEV" egress protocol all pref 100 matchall \
+		action skbedit queue_mapping "$SYS_EGRESS_QM" 2>&1); then
+		log "filtre egress queue_mapping $SYS_EGRESS_QM en echec : $out"
+		return 1
+	fi
+	"$TC" filter show dev "$DEV" egress 2> /dev/null |
+		grep -Eq "skbedit[[:space:]]+queue_mapping[[:space:]]+$SYS_EGRESS_QM([^0-9]|$)" &&
+		return 0
+	log "filtre egress queue_mapping $SYS_EGRESS_QM non verifie apres pose"
+	return 1
+}
+
+do_system() {
+	local err=0
+	load_config
+	validate_system || return 1
+	apply_sys_ifb || err=1
+	apply_sys_rps || err=1
+	apply_sys_irq || err=1
+	apply_sys_napi || err=1
+	apply_sys_rss_hash || err=1
+	apply_sys_egress_qm || err=1
+	if [ "$err" = 0 ]; then
+		log "reglages systeme appliques"
+	else
+		log "reglages systeme : echecs partiels (voir journal)"
+	fi
+	return "$err"
+}
+
+do_system_check() {
+	load_config
+	validate_system || return 1
+	echo "# dry-run reglages systeme (aucune ecriture)"
+	echo "XPS $IFB tx-* <- cycle $SYS_IFB_XPS (attendu $SYS_IFB_QUEUES files TX)"
+	echo "RPS eth0 eth1 phy0-ap0 phy1-ap0 <- $SYS_RPS"
+	echo "IRQ smp_affinity <- $SYS_IRQ_AFF"
+	echo "taskset napi/phy0-0 <- $SYS_NAPI_PHY0 ; napi/mtk_eth-0 <- $SYS_NAPI_MTKETH ; mt76-tx* <- $SYS_MT76_TX_CPU"
+	echo "printf '$SYS_RSS_HASH' > $MTK_RSS_HASH"
+	if [ "$SYS_EGRESS_QM" = 0 ]; then
+		echo "tc filter del dev $DEV egress pref 100"
+	else
+		echo "tc filter add dev $DEV egress protocol all pref 100 matchall action skbedit queue_mapping $SYS_EGRESS_QM"
+	fi
+	return 0
+}
+
+do_system_status() {
+	local k irq d c pid qm
+	echo "== Reglages systeme (live, lecture seule) =="
+	printf 'rss_hash=%s\n' "$(cat "$MTK_RSS_HASH" 2> /dev/null || echo absent)"
+	for d in $SYS_RPS_DEVS; do
+		printf 'rps.%s=%s\n' "$d" "$(cat "$SYSNET/$d/queues/rx-0/rps_cpus" 2> /dev/null || echo absent)"
+	done
+	for k in $SYS_IRQ_AFF; do
+		irq=${k%%:*}
+		printf 'irq.%s=%s\n' "$irq" "$(cat "$PROC_IRQ/$irq/smp_affinity" 2> /dev/null || echo absent)"
+	done
+	echo "napi.phy0-0 :"
+	for d in "$PROC_DIR"/[0-9]*; do
+		[ -d "$d" ] || continue
+		[ "$(cat "$d/comm" 2> /dev/null)" = "napi/phy0-0" ] || continue
+		c=$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "$d/status" 2> /dev/null)
+		printf '  pid %s cpus=%s\n' "${d##*/}" "${c:-?}"
+	done
+	for d in "$PROC_DIR"/[0-9]*; do
+		[ -d "$d" ] || continue
+		c=$(cat "$d/comm" 2> /dev/null) || continue
+		case "$c" in
+		"napi/mtk_eth-0" | mt76-tx*)
+			printf '%s pid %s cpus=%s\n' "$c" "${d##*/}" \
+				"$(sed -n 's/^Cpus_allowed_list:[[:space:]]*//p' "$d/status" 2> /dev/null)"
+			;;
+		esac
+	done
+	printf 'ifb_queues=%s\n' "$(dev_tx_queues "$IFB")"
+	printf 'ifb_xps=%s\n' "$(for d in "$SYSNET/$IFB"/queues/tx-*; do [ -f "$d/xps_cpus" ] && cat "$d/xps_cpus" 2> /dev/null; done | tr '\n' ',' | sed 's/,$//')"
+	qm=$("$TC" filter show dev "$DEV" egress 2> /dev/null |
+		sed -n 's/.*skbedit[[:space:]][[:space:]]*queue_mapping[[:space:]][[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
+	printf 'egress_qm=%s\n' "${qm:-off}"
+}
+
 do_check() {
 	local k v opt
 	load_config
@@ -2242,7 +2544,7 @@ do_dscp() {
 }
 
 usage() {
-	echo "usage : $0 start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo" >&2
+	echo "usage : $0 start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo | system | system-check | system-status | rss-hash" >&2
 }
 
 case "$1" in
@@ -2289,6 +2591,25 @@ snapshot)
 	;;
 undo)
 	lock && do_undo
+	exit $?
+	;;
+system)
+	lock && do_system
+	exit $?
+	;;
+system-check)
+	do_system_check
+	exit $?
+	;;
+system-status)
+	load_config
+	do_system_status
+	exit 0
+	;;
+rss-hash)
+	load_config
+	validate_sys_rss || exit 1
+	apply_sys_rss_hash
 	exit $?
 	;;
 *)

@@ -90,3 +90,28 @@ config global 'global'
 	option wifi_fq_memory_limit '33554432'
 	option wifi_fq_quantum '300'
 	option wifi_airtime_flags '3'
+
+# Reglages systeme (onglet « System » LuCI, action `qos-mt6000.sh system`,
+# service S96qos-mt6000-system apres rc.local). Reprennent ce que posaient
+# rc.local et le hotplug RSS ; chaque valeur est validee avant application.
+# XPS des files TX d'ifb4eth1 (masques hex cycles sur tx-0..N ; vide ou
+# absente = defaut 1,2,4,8).
+	option sys_ifb_xps '1,2,4,8'
+# Nombre de files TX attendu d'ifb4eth1 (controle seulement : la recreation
+# de l'interface n'est pas automatique).
+	option sys_ifb_queues '16'
+# Valeur ecrite dans rps_cpus des anneaux RX d'eth0, eth1, phy0-ap0,
+# phy1-ap0 (0 = RPS off ; vide ou absente = defaut 0).
+	option sys_rps '0'
+# Affinites IRQ : paires irq:masque_hex (masque = bitmask CPU, ex. 2=CPU1,
+# 4=CPU2, 8=CPU3, 6=CPU1+CPU2).
+	option sys_irq_affinity '119:2 120:4 121:4 122:8 123:8 128:1 137:6'
+# Threads NAPI : phy0-0 repartis en tourniquet sur cette liste de CPU ;
+# mtk_eth-0 sur ce cpuset ; mt76-tx* sur ce CPU (vide ou absente = defaut).
+	option sys_napi_phy0 '0,2,3'
+	option sys_napi_mtketh '0-3'
+	option sys_mt76_tx_cpu '1'
+# Type de hash RSS MTK (ipv4 ipv6, 0..7) ecrit dans mtk_rss/hash_type.
+	option sys_rss_hash '3 6'
+# Steering egress eth1 par tc : 0 = off, 8..15 = file TX (Test A, 12).
+	option sys_egress_qm '12'

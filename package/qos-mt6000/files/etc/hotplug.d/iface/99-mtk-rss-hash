@@ -1,0 +1,8 @@
+#!/bin/sh
+# Remet le type de hash RSS MTK depuis qos-mt6000.global.sys_rss_hash
+# (debugfs non persistant au reboot). Delegue au script du paquet (meme
+# validation/ecriture que l'action `system`) ; source par hotplug-call : pas
+# de exit.
+if [ "$ACTION" = "ifup" ] && [ -x /usr/lib/qos-mt6000/qos-mt6000.sh ]; then
+	/usr/lib/qos-mt6000/qos-mt6000.sh rss-hash > /dev/null 2>&1
+fi

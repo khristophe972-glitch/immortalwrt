@@ -7,15 +7,17 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 
 | Fichier | Role |
 |---|---|
-| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp, wifi |
+| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp, wifi, snapshot, undo, system, system-check, system-status, rss-hash |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000` et sur `ifup` de l'interface declenchante |
+| `package/qos-mt6000/files/etc/init.d/qos-mt6000-system` | service procd (START=96, apres rc.local) : applique les reglages systeme `sys_*` au boot et sur commit UCI |
+| `package/qos-mt6000/files/etc/hotplug.d/iface/99-mtk-rss-hash` | hotplug `ifup` : rappelle `qos-mt6000.sh rss-hash` (hash RSS MTK depuis `sys_rss_hash`) |
 | `package/qos-mt6000/files/etc/hotplug.d/ieee80211/40-qos-mt6000-wifi` | hotplug `add` : attend le debugfs du phy puis rappelle `qos-mt6000.sh wifi` |
 | `package/qos-mt6000/files/etc/config/qos-mt6000` | configuration UCI, valeurs par defaut = qdisc de production du 04/10/2026 |
 | `package/qos-mt6000/files/usr/lib/qosmark/qosmark.sh` | programme du marquage DSCP : start, stop, check (dry-run), status |
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
-| `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active le service qosmark a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 570 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active les services qosmark et qos-mt6000-system a l'installation |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 627 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
@@ -186,13 +188,49 @@ retour est ignore, la relecture est jugee par `stats` (`problems`). `qos-mt6000.
 applique ces seules options (appele par le hotplug). L'onglet « Wi-Fi » de la page LuCI edite
 ces options, expose `qdma-autorate.main.wifi_ac_limits` (vecteur par AC, regex 4 paires
 low/high) et affiche une table Live (AQL, total, sends per frame, vo_aggr, indexed_tokens en
-lecture seule, AQM, airtime).
+lecture seule, AQM, airtime). L'onglet QDMA edite aussi `qdma-autorate.main.wan_rate`
+(cap materiel WAN de la file QDMA 1, 0 = inactif) et `wifi_ac_scale` (echelle AQL adaptative
+par AC, 4 pourcentages VO,VI,BE,BK).
+
+### Reglages systeme (onglet « System »)
+
+Options de section `global` (prefixe `sys_`), validees puis appliquees par
+`qos-mt6000.sh system` (service `/etc/init.d/qos-mt6000-system`, START=96 : apres rc.local
+S95, recharge sur commit UCI de `qos-mt6000` ; le hotplug `99-mtk-rss-hash` lit aussi
+`sys_rss_hash`). L'action ne touche jamais au root qdisc ni a `ifb4eth1` ; l'onglet affiche
+l'etat live via `qos-mt6000.sh system-status` :
+
+* `sys_ifb_xps` (defaut `1,2,4,8`) : masques hex cycles sur les files `tx-*` d'`ifb4eth1` ;
+* `sys_ifb_queues` (defaut 16) : nombre attendu de files TX d'`ifb4eth1` — controle seulement,
+  la recreation de l'interface n'est pas automatique (regle 18) ;
+* `sys_rps` (defaut `0`) : valeur ecrite dans `rps_cpus` des anneaux RX d'eth0, eth1,
+  phy0-ap0, phy1-ap0 (vide ou absente = defaut) ;
+* `sys_irq_affinity` (defaut `119:2 120:4 121:4 122:8 123:8 128:1 137:6`) : paires
+  `irq:masque_hex` ecrites dans `/proc/irq/<irq>/smp_affinity` ;
+* `sys_napi_phy0` (defaut `0,2,3`) : CPU en tourniquet pour `napi/phy0-0` ;
+  `sys_napi_mtketh` (`0-3`) : cpuset pour `napi/mtk_eth-0` ; `sys_mt76_tx_cpu` (`1`) : CPU
+  des threads `mt76-tx*` ;
+* `sys_rss_hash` (defaut `3 6`) : type de hash RSS MTK (`mtk_rss/hash_type`), relu apres
+  ecriture ; le hotplug `ifup` appelle `qos-mt6000.sh rss-hash` ;
+* `sys_egress_qm` (defaut `12`) : filtre `tc` egress `eth1` pref 100 `skbedit queue_mapping N`
+  (0 = retire le filtre, 8..15 = file TX, Test A).
+
+Contrat : option absente ou vide = valeur par defaut du script (meme valeur que le fichier
+livre) ; le formulaire LuCI porte ces defauts (`rmempty = false`). `system` collecte les
+echecs (fichier absent/non inscriptible, `taskset` absent, thread introuvable, filtre non
+verifie), journalise chacun et renvoie 1 en cas d'echec partiel ; `system-check` est le
+dry-run (aucune ecriture). `system` ne regarde pas `enabled` (reglages systeme independants
+du service ; `system-check` / `system` n'appellent jamais `tc qdisc replace|del`).
 
 ## Commandes
 
     /etc/init.d/qos-mt6000 check     # valide et affiche les commandes, sans rien appliquer
     /etc/init.d/qos-mt6000 reload    # applique
     /etc/init.d/qos-mt6000 status    # configuration, qdisc reel, reglages debugfs
+    /usr/lib/qos-mt6000/qos-mt6000.sh system        # applique les reglages systeme (sys_*)
+    /usr/lib/qos-mt6000/qos-mt6000.sh system-check  # dry-run des reglages systeme
+    /usr/lib/qos-mt6000/qos-mt6000.sh system-status # etat live des reglages systeme (lecture seule)
+    /usr/lib/qos-mt6000/qos-mt6000.sh rss-hash      # reapplique sys_rss_hash (hotplug ifup)
     /usr/lib/qos-mt6000/qos-mt6000.sh wifi    # applique les seules options Wi-Fi
     /usr/lib/qos-mt6000/qos-mt6000.sh stats   # meme etat, en JSON (page LuCI)
     /usr/lib/qos-mt6000/qos-mt6000.sh chain   # vue de la chaine du descendant (lecture seule)
@@ -324,10 +362,24 @@ Le vecteur `qdma-autorate.main.wifi_ac_limits` (phy1) n'est pas concerne : qdma-
 tient a chaque tick et qos-mt6000 laisse ce phy a qdma-autorate. `vo_aggr` n'existe qu'avec
 le patch mt76 `9999-fs` (image suivante) ; sans lui, l'option est ignoree et journalisee.
 
+Reglages systeme (`sys_*`) : le service `qos-mt6000-system` (S96, apres rc.local S95) prend
+le pas sur les blocs `rc.local` equivalents au boot, et un rappel differe (`sleep 7`) bat le
+rappel `taskset` differe de `rc.local`. Pour une migration propre (recommande) :
+1. poser les options `sys_*` (valeurs de production dans le fichier livre) et
+   `uci commit qos-mt6000` ;
+2. activer le service et le rendre persistant au flash :
+   `/etc/init.d/qos-mt6000-system enable` puis ajouter `/etc/rc.d/S96qos-mt6000-system` a
+   `/etc/sysupgrade.conf` (meme principe que `S27qosmark`) ;
+3. commenter dans `rc.local` les blocs equivalents (`xps_cpus` ifb4eth1, `rps_cpus`,
+   `smp_affinity`, boucles `taskset`, filtre `skbedit queue_mapping`, creation de
+   `/etc/hotplug.d/iface/99-mtk-rss-hash` remplacee par celle du paquet) ;
+4. verifier : `qos-mt6000.sh system-check`, `qos-mt6000.sh system-status`.
+
 ## Retour arriere
 
     /etc/init.d/qos-mt6000 stop
     /etc/init.d/qos-mt6000 disable
+    /etc/init.d/qos-mt6000-system disable
     cp -p /root/rc.local.avant-qos-mt6000 /etc/rc.local
 
 ## Tests

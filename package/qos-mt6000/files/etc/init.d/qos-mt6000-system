@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Applique les reglages systeme (options qos-mt6000.global.sys_*, onglet
+# System de LuCI) : XPS ifb4eth1, RPS, affinites IRQ, taskset NAPI/mt76-tx,
+# hash RSS MTK, filtre egress queue_mapping. Demarre APRES rc.local (S95)
+# pour prendre le pas sur les valeurs que rc.local posait a la main ;
+# se recharge sur commit UCI de qos-mt6000.
+
+START=96
+USE_PROCD=1
+
+SCRIPT=/usr/lib/qos-mt6000/qos-mt6000.sh
+
+start_service() {
+	"$SCRIPT" system
+	# rc.local lance un rappel differe (sleep 5) qui retaskset les NAPI /
+	# mt76-tx : repasser apres lui pour que l'UCI reste la reference.
+	( sleep 7; "$SCRIPT" system ) > /dev/null 2>&1 &
+}
+
+reload_service() {
+	"$SCRIPT" system
+}
+
+service_triggers() {
+	procd_add_reload_trigger qos-mt6000
+}

@@ -147,7 +147,8 @@ return view.extend({
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'status' ]), ''),
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'stats' ]), ''),
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'dscp' ]), ''),
-			L.resolveDefault(fs.exec_direct(QOSMARK_SCRIPT, [ 'status' ]), '')
+			L.resolveDefault(fs.exec_direct(QOSMARK_SCRIPT, [ 'status' ]), ''),
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'system-status' ]), '')
 		]);
 	},
 
@@ -157,6 +158,7 @@ return view.extend({
 		var statsText = (data && data[2]) || '';
 		var dscpText = (data && data[3]) || '';
 		var qosmarkText = (data && data[4]) || '';
+		var sysText = (data && data[5]) || '';
 		var m, s, o;
 
 		m = new form.Map('qos-mt6000', _('GL-MT6000 QoS'),
@@ -169,6 +171,7 @@ return view.extend({
 		s.tab('qdisc', _('Root qdisc'));
 		s.tab('tuning', _('cake_mq tuning'));
 		s.tab('wifi', _('Wi-Fi'));
+		s.tab('system', _('System'));
 		s.tab('chain', _('Download chain'));
 		s.tab('dscp', _('DSCP'));
 
@@ -527,6 +530,113 @@ return view.extend({
 		o.default = '3';
 		o.rmempty = false;
 
+		o = s.taboption('system', form.Value, 'sys_ifb_xps', _('IFB TX XPS masks'),
+			_('Hex CPU masks applied in turn to the TX queues of ifb4eth1 (tx-0, tx-1, ...), ' +
+			  'separated by commas. Empty: default 1,2,4,8.'));
+		o.datatype = 'string';
+		o.default = '1,2,4,8';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			if (value == null || value === '')
+				return _('Use hex masks between 1 and f, separated by commas.');
+			var parts = value.split(',');
+			for (var i = 0; i < parts.length; i++) {
+				if (!/^[0-9a-fA-F]{1,2}$/.test(parts[i]) || parseInt(parts[i], 16) < 1 || parseInt(parts[i], 16) > 15)
+					return _('Use hex masks between 1 and f, separated by commas.');
+			}
+			return true;
+		};
+
+		o = s.taboption('system', form.Value, 'sys_ifb_queues', _('IFB TX queues (expected)'),
+			_('Number of TX queues ifb4eth1 should have (1-16). Checked against the live ' +
+			  'interface; changing it requires recreating ifb4eth1, which is not done automatically.'));
+		o.datatype = 'range(1,16)';
+		o.default = '16';
+		o.rmempty = false;
+
+		o = s.taboption('system', form.Value, 'sys_rps', _('RPS mask (RX queues)'),
+			_('Value written to rps_cpus of every RX queue of eth0, eth1, phy0-ap0 and phy1-ap0 ' +
+			  '(hex, 0 = RPS off). Empty: default 0.'));
+		o.datatype = 'string';
+		o.default = '0';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			if (!/^[0-9a-fA-F]{1,2}$/.test(value || '') || parseInt(value, 16) > 15)
+				return _('Use a hex mask between 0 and f.');
+			return true;
+		};
+
+		o = s.taboption('system', form.TextValue, 'sys_irq_affinity', _('IRQ affinity (irq:mask)'),
+			_('Space-separated irq:mask pairs written to /proc/irq/<irq>/smp_affinity (hex CPU ' +
+			  'bitmask: 1=CPU0, 2=CPU1, 4=CPU2, 8=CPU3, 6=CPU1+CPU2). Example: ' +
+			  '119:2 120:4 121:4 122:8 123:8 128:1 137:6. Empty: default pins.'));
+		o.rows = 2;
+		o.monospace = true;
+		o.default = '119:2 120:4 121:4 122:8 123:8 128:1 137:6';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			if (value == null || value.trim() === '')
+				return _('Use irq:mask pairs such as 119:2 (mask between 1 and f).');
+			var parts = value.trim().split(/\s+/);
+			for (var i = 0; i < parts.length; i++) {
+				var m = /^([0-9]{1,4}):([0-9a-fA-F]{1,2})$/.exec(parts[i]);
+				if (!m || +m[1] < 1 || +m[1] > 4095 || parseInt(m[2], 16) < 1 || parseInt(m[2], 16) > 15)
+					return _('Use irq:mask pairs such as 119:2 (mask between 1 and f).');
+			}
+			return true;
+		};
+
+		o = s.taboption('system', form.Value, 'sys_napi_phy0', _('napi/phy0-0 CPUs'),
+			_('Comma separated CPUs (0-3) assigned round-robin to the napi/phy0-0 threads. ' +
+			  'Empty: default 0,2,3.'));
+		o.default = '0,2,3';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			return /^[0-3](,[0-3])*$/.test(value || '') ? true : _('Use CPUs 0-3 separated by commas.');
+		};
+
+		o = s.taboption('system', form.Value, 'sys_napi_mtketh', _('napi/mtk_eth-0 CPUs'),
+			_('CPU set (cpuset, e.g. 0-3 or 0,1) for the napi/mtk_eth-0 threads. Empty: default 0-3.'));
+		o.default = '0-3';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			return /^[0-3](-[0-3])?(,[0-3](-[0-3])?)*$/.test(value || '') ? true : _('Use a cpuset such as 0-3 or 0,1.');
+		};
+
+		o = s.taboption('system', form.Value, 'sys_mt76_tx_cpu', _('mt76-tx CPU'),
+			_('CPU (0-3) for the mt76-tx threads. Empty: default 1.'));
+		o.datatype = 'range(0,3)';
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.taboption('system', form.Value, 'sys_rss_hash', _('RSS hash type'),
+			_('MTK RSS hash type written to mtk_rss/hash_type as "<ipv4> <ipv6>" (0-7 each), ' +
+			  'e.g. 3 6. Also reapplied by the ifup hotplug. Empty: default 3 6.'));
+		o.default = '3 6';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			return /^[0-7] [0-7]$/.test(value || '') ? true : _('Use two values 0-7 separated by a space.');
+		};
+
+		o = s.taboption('system', form.ListValue, 'sys_egress_qm', _('eth1 egress queue steering'),
+			_('tc filter egress pref 100 skbedit queue_mapping on eth1: 0 off, or TX queue 8-15 ' +
+			  '(12 = parent 8001:d). Empty: default 12.'));
+		o.value('0', _('Off'));
+		for (var qm = 8; qm <= 15; qm++)
+			o.value(String(qm), _('TX queue %d').format(qm));
+		o.default = '12';
+		o.rmempty = false;
+
+		o = s.taboption('system', form.DummyValue, '_sys', _('System tuning (live)'),
+			_('Read-only view (snapshot taken when the page was loaded): live RSS hash, RPS, ' +
+			  'IRQ affinities, NAPI/mt76-tx CPU sets, ifb4eth1 queue count/XPS and egress ' +
+			  'queue_mapping.'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<pre style="overflow:auto">' +
+				(sysText && sysText.trim() ? escHtml(sysText) : _('No system view available.')) + '</pre>';
+		};
+
 		o = s.taboption('chain', form.DummyValue, '_chain', _('Download chain'),
 			_('Stages of the download path: the ifb4eth1 and its mirred (rc.local), the QDMA cap and the ' +
 			  'LAN queues (qdma-autorate). Read-only: this service does not own them.'));
@@ -710,6 +820,14 @@ return view.extend({
 		o.value('wifi', _('Wi-Fi only'));
 		o.value('wired wifi', _('Wired and Wi-Fi'));
 
+		o = s2.option(form.Value, 'wan_rate', _('WAN hardware cap (Mbit/s)'),
+			_('Cap of QDMA TX queue 1 (WAN/GMAC1) by the qdma_rl module: the only hardware pacing ' +
+			  'of the forwarded upload. 0 = no cap (rate 0 written), 850 = the chosen cap. ' +
+			  'Persists across reboot; values outside 0-10000 are treated as 0 by the service.'));
+		o.datatype = 'range(0,10000)';
+		o.placeholder = '0';
+		o.optional = true;
+
 		o = s2.option(form.ListValue, 'mode', _('QDMA mode'),
 			_('What the rate means: per queue, or shared by the queues of one scheduler.'));
 		o.value('queue', _('queue: each queue gets its own cap (the aggregate is N times it)'));
@@ -774,6 +892,25 @@ return view.extend({
 			  'poses. logread -e qdma-autorate shows depth=…us limits=…/… action=inc|dec|hold.'));
 		o.datatype = 'range(1,60)';
 		o.placeholder = '1';
+
+		o = s2.option(form.Value, 'wifi_ac_scale', _('AQL scale per AC (%)'),
+			_('Adaptive AQL loop (wifi_ac_limits empty): four percentages VO,VI,BE,BK "base x scale", ' +
+			  'e.g. 50,75,100,100 (100 everywhere = no change). Empty = default 100 each. ' +
+			  'Each value is clamped to 400 by the loop; invalid values fall back to 100.'));
+		o.placeholder = '50,75,100,100';
+		o.optional = true;
+		o.validate = function(section_id, value) {
+			if (value == null || value === '')
+				return true;
+			var parts = value.split(',');
+			if (parts.length !== 4)
+				return _('Use four percentages separated by commas, e.g. 50,75,100,100.');
+			for (var i = 0; i < parts.length; i++) {
+				if (!/^[0-9]+$/.test(parts[i]) || +parts[i] < 1 || +parts[i] > 400)
+					return _('Each scale must be an integer between 1 and 400 (0 would stop the AQL loop).');
+			}
+			return true;
+		};
 
 		o = s2.option(form.TextValue, 'wifi_ac_limits', _('AQL vector per AC (phy1, qdma-autorate)'),
 			_('Explicit AQL limits per access category, low/high pairs in VO,VI,BE,BK order, for ' +

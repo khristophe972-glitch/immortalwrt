@@ -111,6 +111,31 @@ if [ "$1 $2" = "qdisc add" ]; then
 fi
 if [ "$1" = "filter" ]; then
 	[ -n "$TC_FILTER_FAIL" ] && { echo "RTNETLINK answers: Invalid argument" >&2; exit 2; }
+	case "$2" in
+	add)
+		dev=$4
+		case "$*" in
+		*egress*queue_mapping*)
+			m=${*##*queue_mapping }
+			# format reel de tc : deux espaces apres skbedit
+			printf 'filter protocol all pref 100 matchall chain 0\n  action order 1: skbedit  queue_mapping %s pipe\n' "$m" >> "$QOS_T/filter.$dev.egress"
+			;;
+		esac ;;
+	del)
+		dev=$4
+		case "$*" in
+		*egress*pref\ 100*)
+			if [ -f "$QOS_T/filter.$dev.egress" ]; then
+				grep -v 'pref 100' "$QOS_T/filter.$dev.egress" | grep -v 'skbedit  queue_mapping' > "$QOS_T/filter.tmp"
+				if [ -s "$QOS_T/filter.tmp" ]; then
+					mv "$QOS_T/filter.tmp" "$QOS_T/filter.$dev.egress"
+				else
+					rm -f "$QOS_T/filter.tmp" "$QOS_T/filter.$dev.egress"
+				fi
+			fi
+			;;
+		esac ;;
+	esac
 	exit 0
 fi
 exit 1
@@ -129,6 +154,11 @@ done
 [ -n "$dev" ] && [ -f "$QOS_T/link.$dev" ] && cat "$QOS_T/link.$dev"
 exit 0
 X
+	cat > "$T/bin/taskset" <<'X'
+#!/bin/sh
+echo "$*" >> "$QOS_T/taskset.log"
+exit 0
+X
 	cat > "$T/bin/nft" <<'X'
 #!/bin/sh
 echo "$*" >> "$QOS_T/nft.log"
@@ -142,7 +172,30 @@ case "$*" in
 esac
 exit 1
 X
-	chmod +x "$T/bin/uci" "$T/bin/tc" "$T/bin/logger" "$T/bin/ip" "$T/bin/nft"
+	chmod +x "$T/bin/uci" "$T/bin/tc" "$T/bin/logger" "$T/bin/ip" "$T/bin/nft" "$T/bin/taskset"
+	# Reglages systeme : sysfs/proc factices (rps, irq, hash RSS, threads NAPI)
+	for d in eth0 eth1 phy0-ap0 phy1-ap0; do
+		mkdir -p "$T/sys/$d/queues/rx-0"
+		printf 'f\n' > "$T/sys/$d/queues/rx-0/rps_cpus"
+	done
+	for i in 119 120 121 122 123 128 137; do
+		mkdir -p "$T/irq/$i"
+		printf 'f\n' > "$T/irq/$i/smp_affinity"
+	done
+	printf 'ipv4=7 ipv6=7\n' > "$T/hash"
+	for p in 101 102 103; do
+		mkdir -p "$T/proc/$p"
+		printf 'napi/phy0-0\n' > "$T/proc/$p/comm"
+		printf 'Name:\tnapi\nCpus_allowed_list:\t0-3\n' > "$T/proc/$p/status"
+	done
+	mkdir -p "$T/proc/201" "$T/proc/301" "$T/proc/302" "$T/proc/notpid"
+	printf 'napi/mtk_eth-0\n' > "$T/proc/201/comm"
+	printf 'Cpus_allowed_list:\t0-3\n' > "$T/proc/201/status"
+	printf 'mt76-tx phy0\n' > "$T/proc/301/comm"
+	printf 'Cpus_allowed_list:\t0-1,3\n' > "$T/proc/301/status"
+	printf 'kworker/0:0\n' > "$T/proc/302/comm"
+	printf 'Cpus_allowed_list:\t0\n' > "$T/proc/302/status"
+	: > "$T/taskset.log"
 	for k in sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct flow_weight; do : > "$T/dbg/$k"; done
 	mkdir -p "$T/wifi/phy0" "$T/wifi/phy1" "$T/mod"
 	printf 'AC\tAQL limit low\tAQL limit high\nVO\t2500\t5000\nVI\t2500\t5000\nBE\t2500\t5000\nBK\t2500\t5000\n' > "$T/wifi/phy0/aql_txq_limit"
@@ -197,6 +250,8 @@ X
 		QOS_WED_ENABLE_PARAM="$T/mod/wed_enable" \
 		QOS_LOCKDIR="$T/lock" QOS_STATE="$T/qos.state" \
 		QOS_OWNER="$T/qos.owner" QOS_BACKUP_DIR="$T/backup" \
+		QOS_RPS_NET="$T/sys" QOS_PROC_IRQ="$T/irq" QOS_PROC_DIR="$T/proc" \
+		QOS_MTK_RSS_HASH="$T/hash" QOS_TASKSET="$T/bin/taskset" \
 		QOS_LOCK_TRIES=2 PATH="$T/bin:$BASE_PATH"
 	unset TC_FAIL TC_BAD_VERIFY QOS_FLOCK
 }
@@ -1957,6 +2012,122 @@ printf 'qos-mt6000.global.enabled=1\n' > "$T/uci.conf"
 run undo
 expect_rc 1 "undo refuse une sauvegarde vide"
 grep -qx 'qos-mt6000.global.enabled=1' "$T/uci.conf" && ok "configuration intacte apres undo refuse" || ko "configuration modifiee par undo vide"
+teardown
+
+echo "[reglages systeme : system / system-status]"
+setup
+run system
+expect_rc 0 "system avec les defauts"
+[ "$(cat "$T/hash")" = "3 6" ] && ok "hash RSS MTK applique (3/6)" || ko "hash RSS : $(cat "$T/hash")"
+for d in eth0 eth1 phy0-ap0 phy1-ap0; do
+	[ "$(cat "$T/sys/$d/queues/rx-0/rps_cpus")" = 0 ] && ok "rps_cpus=0 sur $d" || ko "rps_cpus sur $d : $(cat "$T/sys/$d/queues/rx-0/rps_cpus")"
+done
+for p in 119:2 120:4 121:4 122:8 123:8 128:1 137:6; do
+	irq=${p%%:*}; m=${p#*:}
+	[ "$(cat "$T/irq/$irq/smp_affinity")" = "$m" ] && ok "irq $irq -> $m" || ko "irq $irq : $(cat "$T/irq/$irq/smp_affinity")"
+done
+expect_out "reglages systeme appliques" "system journalise le succes"
+grep -q -- '-p -c 0 101' "$T/taskset.log" && ok "napi/phy0-0 pid 101 -> CPU0" || ko "taskset 101 absent"
+grep -q -- '-p -c 2 102' "$T/taskset.log" && ok "napi/phy0-0 pid 102 -> CPU2" || ko "taskset 102 absent"
+grep -q -- '-p -c 3 103' "$T/taskset.log" && ok "napi/phy0-0 pid 103 -> CPU3" || ko "taskset 103 absent"
+grep -q -- '-p -c 0-3 201' "$T/taskset.log" && ok "napi/mtk_eth-0 -> 0-3" || ko "taskset 201 absent"
+grep -q -- '-p -c 1 301' "$T/taskset.log" && ok "mt76-tx -> CPU1" || ko "taskset 301 absent"
+grep -q ' 302' "$T/taskset.log" && ko "taskset touche un kworker" || ok "taskset ne touche pas les autres threads"
+[ "$(cat "$T/sys/ifb4eth1/queues/tx-0/xps_cpus")" = 1 ] && [ "$(cat "$T/sys/ifb4eth1/queues/tx-3/xps_cpus")" = 8 ] && ok "XPS ifb4eth1 cyclique 1,2,4,8" || ko "XPS ifb4eth1"
+grep -q 'queue_mapping 12' "$T/filter.eth1.egress" && ok "filtre egress queue_mapping 12 pose" || ko "filtre egress qm 12 absent"
+grep -qE 'qdisc (replace|del)' "$T/tc.log" && ko "system ne touche pas au root qdisc" || ok "system ne touche pas au root qdisc"
+: > "$T/tc.log"
+run system
+expect_rc 0 "system idempotent (2e passe)"
+grep -qE 'filter (add|del)' "$T/tc.log" && ko "2e passe ne redefait pas le filtre egress" || ok "2e passe ne redefait pas le filtre egress"
+teardown
+
+setup
+printf 'filter protocol ip pref 1 u32 chain 0\nfilter protocol all pref 100 matchall chain 0\n  action order 1: skbedit  queue_mapping 12 pipe\n' > "$T/filter.eth1.egress"
+set_cfg sys_egress_qm 9
+run system
+expect_rc 0 "system change egress_qm 12 -> 9"
+grep -q 'pref 1 u32' "$T/filter.eth1.egress" && ok "filtre pref 1 (ECN) conserve" || ko "filtre pref 1 efface"
+grep -q 'queue_mapping 9' "$T/filter.eth1.egress" && ok "filtre remplace par queue_mapping 9" || ko "filtre qm 9 absent"
+teardown
+
+setup
+rm -f "$T/hash"
+run system
+expect_rc 1 "system echoue si hash RSS absent"
+expect_out "hash RSS non applique" "echec hash RSS journalise"
+run system-check
+expect_rc 0 "system-check valide les reglages"
+grep -q 'queue_mapping 12' "$T/out" && ok "system-check affiche le filtre egress" || ko "system-check sans filtre"
+teardown
+
+setup
+set_cfg sys_rss_hash '8 8'
+run system-check
+expect_rc 1 "system-check refuse une valeur invalide"
+teardown
+
+setup
+set_cfg sys_ifb_xps 1
+set_cfg sys_rss_hash '0 7'
+set_cfg sys_irq_affinity '119:1'
+set_cfg sys_napi_phy0 '1,2'
+set_cfg sys_napi_mtketh '0,1'
+set_cfg sys_mt76_tx_cpu 3
+set_cfg sys_egress_qm 9
+run system
+expect_rc 0 "system avec valeurs personnalisees"
+[ "$(cat "$T/hash")" = "0 7" ] && ok "hash RSS 0/7 applique" || ko "hash RSS personnalise"
+[ "$(cat "$T/sys/ifb4eth1/queues/tx-0/xps_cpus")" = 1 ] && [ "$(cat "$T/sys/ifb4eth1/queues/tx-1/xps_cpus")" = 1 ] && ok "XPS une seule valeur sur toutes les files" || ko "XPS personnalise"
+[ "$(cat "$T/irq/119/smp_affinity")" = 1 ] && ok "irq 119 -> 1" || ko "irq 119"
+grep -q -- '-p -c 1 101' "$T/taskset.log" && grep -q -- '-p -c 2 102' "$T/taskset.log" && ok "napi/phy0-0 alterne 1,2" || ko "napi/phy0-0 personnalise"
+grep -q -- '-p -c 0,1 201' "$T/taskset.log" && ok "napi/mtk_eth-0 -> 0,1" || ko "napi/mtk_eth-0 personnalise"
+grep -q -- '-p -c 3 301' "$T/taskset.log" && ok "mt76-tx -> CPU3" || ko "mt76-tx personnalise"
+grep -q 'queue_mapping 9' "$T/filter.eth1.egress" && ok "filtre egress queue_mapping 9" || ko "filtre egress qm 9 absent"
+teardown
+
+setup
+printf 'filter protocol all pref 100 matchall chain 0\n  action order 1: skbedit  queue_mapping 12 pipe\n' > "$T/filter.eth1.egress"
+set_cfg sys_egress_qm 0
+run system
+expect_rc 0 "system avec egress_qm=0"
+[ -f "$T/filter.eth1.egress" ] && ko "filtre egress non retire quand 0" || ok "filtre egress retire quand 0"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root" > "$T/state.eth1"
+set_cfg sys_rss_hash '8 8'
+run system
+expect_rc 1 "system refuse sys_rss_hash invalide"
+[ "$(cat "$T/hash")" = "ipv4=7 ipv6=7" ] && ok "hash inchange apres refus" || ko "hash modifie malgre refus"
+set_cfg sys_rss_hash '3 6'
+set_cfg sys_egress_qm 7
+run system
+expect_rc 1 "system refuse sys_egress_qm hors 0/8-15"
+set_cfg sys_egress_qm 9
+set_cfg sys_napi_phy0 '0,4'
+run system
+expect_rc 1 "system refuse sys_napi_phy0 hors 0-3"
+set_cfg sys_napi_phy0 '0,2'
+set_cfg sys_ifb_xps '1,ff'
+run system
+expect_rc 1 "system refuse sys_ifb_xps > f"
+set_cfg sys_ifb_xps '1,2'
+set_cfg sys_irq_affinity '119:zz'
+run system
+expect_rc 1 "system refuse sys_irq_affinity non hex"
+teardown
+
+setup
+run system-status
+expect_rc 0 "system-status reussit"
+expect_out "rss_hash=ipv4=7 ipv6=7" "system-status lit le hash RSS"
+expect_out "rps.eth1=f" "system-status lit rps eth1"
+expect_out "irq.119=f" "system-status lit irq 119"
+expect_out "cpus=0-3" "system-status lit les threads NAPI"
+expect_out "ifb_queues=4" "system-status lit le nombre de files ifb"
+grep -q 'qdisc replace\|qdisc del' "$T/tc.log" && ko "system-status ne modifie pas tc" || ok "system-status ne modifie pas tc"
+[ "$(cat "$T/hash")" = "ipv4=7 ipv6=7" ] && ok "system-status ne modifie pas le hash" || ko "system-status a ecrit le hash"
 teardown
 
 echo "[usage]"

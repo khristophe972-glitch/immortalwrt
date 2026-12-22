@@ -2,4 +2,5 @@
 # Active le service qosmark au premier demarrage apres l'installation du paquet.
 [ -x /etc/init.d/qosmark ] && /etc/init.d/qosmark enable
 [ -x /etc/init.d/qosmark ] && /etc/init.d/qosmark start >/dev/null 2>&1
+[ -x /etc/init.d/qos-mt6000-system ] && /etc/init.d/qos-mt6000-system enable
 exit 0
