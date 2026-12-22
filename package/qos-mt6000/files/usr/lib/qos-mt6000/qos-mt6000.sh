@@ -4,7 +4,7 @@
 # qos-mt6000.sh : gere le qdisc racine cake_mq du port WAN a partir de
 # /etc/config/qos-mt6000.
 #
-# usage : qos-mt6000.sh start | stop | check | status | stats | chain | dscp | snapshot | undo | system | system-status
+# usage : qos-mt6000.sh start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash
 #   start  : valide la configuration, refuse un root pose par un autre outil,
 #            remplace le qdisc racine (tc qdisc replace, jamais change),
 #            applique les reglages debugfs de cake_mq, pose les filtres
@@ -200,6 +200,12 @@ load_config() {
 	ECN_IG=$(get ecn_ingress keep)
 	QDMA_DIM=$(get qdma_tx_dim 0)
 	RX_DIM=$(get rx_dim_per_ring 0)
+	# Controle de propriete du root (issu de QoS-Ex) : 1 = refuse/ne supprime
+	# pas un root d'un autre outil ; 0 = ancien comportement (remplace le root).
+	OWNERSHIP_GUARD=$(get ownership_guard 1)
+	OWNERSHIP_STRICT=$(get ownership_strict 1)
+	OWNERSHIP_PROTECTED=$(get ownership_protected_kinds "cake cake_mq hfsc htb")
+	OWNERSHIP_DEFAULTS=$(get ownership_default_kinds "none mq mqprio pfifo_fast fq_codel noqueue")
 	# Reglages systeme : defauts = etat live du 22/12 (rc.local + hotplug RSS)
 	SYS_IFB_QUEUES=$(get sys_ifb_queues 16)
 	SYS_IFB_XPS=$(get sys_ifb_xps 1,2,4,8)
@@ -585,6 +591,21 @@ validate() {
 		log "rx_dim_per_ring=1 mais $RX_DIM_PARAM absent : noyau sans 999-9940"
 		err=1
 	fi
+	is_bool "$OWNERSHIP_GUARD" || { log "ownership_guard invalide : '$OWNERSHIP_GUARD' (0 ou 1)"; err=1; }
+	is_bool "$OWNERSHIP_STRICT" || { log "ownership_strict invalide : '$OWNERSHIP_STRICT' (0 ou 1)"; err=1; }
+	for k in "$OWNERSHIP_PROTECTED" "$OWNERSHIP_DEFAULTS"; do
+		[ -n "$k" ] || continue
+		for v in $k; do
+			printf '%s\n' "$v" | grep -Eq '^[A-Za-z0-9_-]+$' ||
+				{ log "liste de kinds invalide (ownership_protected_kinds/ownership_default_kinds) : '$k' (noms separes par des espaces)"; err=1; break; }
+		done
+	done
+	# Un kind dans les deux listes serait remplacable en silence (les defauts
+	# gagnent) : refuse explicitement.
+	for v in $OWNERSHIP_PROTECTED; do
+		sys_list_has "$OWNERSHIP_DEFAULTS" "$v" &&
+			{ log "kind '$v' present dans ownership_protected_kinds ET ownership_default_kinds"; err=1; }
+	done
 	is_bool "$NAT" || { log "nat invalide : '$NAT' (0 ou 1)"; err=1; }
 	is_bool "$WASH" || { log "wash invalide : '$WASH' (0 ou 1)"; err=1; }
 	case "$ACK" in
@@ -775,11 +796,16 @@ write_owner() {
 # differer si les arguments ont change depuis).
 ours_root() {
 	local ol
-	if [ "$(owner_dev)" = "$DEV" ] && [ "$(owner_root)" = "$1" ]; then
+	# OWNER present pour ce device : il fait foi seul (LINE comparee si connue :
+	# un root du meme kind pose ensuite par un autre outil n'est pas le notre,
+	# meme si l'ancienne empreinte STATE correspond encore).
+	if [ "$(owner_dev)" = "$DEV" ]; then
+		[ "$(owner_root)" = "$1" ] || return 1
 		ol=$(owner_line)
 		[ -z "$ol" ] || [ "$ol" = "$2" ]
 		return $?
 	fi
+	# Pas d'OWNER pour ce device : empreinte STATE (start avant OWNER).
 	[ -f "$STATE" ] || return 1
 	case "$(sed -n 1p "$STATE" 2> /dev/null)" in
 	"$DEV $1 "*) return 0 ;;
@@ -787,15 +813,27 @@ ours_root() {
 	return 1
 }
 
-# Un root d'un autre outil (shaper tiers) ne se remplace ni ne se supprime :
-# seuls les defauts noyau (mq, fq_codel, pfifo_fast, noqueue, none) sont
-# libres. Retourne 0 (vrai) si le root appartient a quelqu'un d'autre.
+# Liste de kinds espace-separes (ownership_default_kinds / protected_kinds).
+# Les blancs (newline/tab d'une option UCI liste) sont normalises.
+sys_list_has() {
+	local d
+	d=$(printf '%s' "$1" | tr '\n\t' '  ')
+	case " $d " in *" $2 "*) return 0 ;; esac
+	return 1
+}
+
 foreign_root() {
-	case "$1" in
-	'' | none | mq | mqprio | pfifo_fast | fq_codel | noqueue) return 1 ;;
-	cake | cake_mq | hfsc | htb) ours_root "$1" "$2" && return 1 ;;
-	esac
-	return 0
+	# Pas de root : libre. Kinds par defaut du noyau (liste UCI) : libres.
+	[ -n "$1" ] || return 1
+	sys_list_has "$OWNERSHIP_DEFAULTS" "$1" && return 1
+	# Kinds proteges (liste UCI, defaut cake cake_mq hfsc htb) : a nous ou
+	# etrangers. Hors listes : etrangers seulement si ownership_strict=1.
+	if sys_list_has "$OWNERSHIP_PROTECTED" "$1"; then
+		ours_root "$1" "$2" && return 1
+		return 0
+	fi
+	[ "$OWNERSHIP_STRICT" = 1 ] && return 0
+	return 1
 }
 
 # cake-wnd is not a qdisc of its own: cake-wnd ships a replacement sch_cake.ko
@@ -1228,8 +1266,8 @@ do_start() {
 	# (cake, cake_mq, hfsc, htb, ou tout kind non par defaut) n'est jamais
 	# remplace ; seuls les defauts noyau (mq, fq_codel, ...) et notre propre
 	# root (OWNER ou empreinte STATE) sont remplacables.
-	if foreign_root "$(root_kind_of "$cur")" "$cur"; then
-		log "$DEV porte deja un qdisc racine '$(root_kind_of "$cur")' non pose par $NAME (autre outil ?) : remplacement refuse"
+	if [ "$OWNERSHIP_GUARD" = 1 ] && foreign_root "$(root_kind_of "$cur")" "$cur"; then
+		log "$DEV porte deja un qdisc racine '$(root_kind_of "$cur")' non pose par $NAME (autre outil ?) : remplacement refuse (ownership_guard=1)"
 		return 1
 	fi
 	ifidx=$(cat "$SYSNET/$DEV/ifindex" 2> /dev/null)
@@ -1335,7 +1373,7 @@ do_stop() {
 	if [ -z "$curkind" ]; then
 		log "pas de qdisc racine sur $DEV, rien a supprimer"
 		cleanup_ecn=1
-	elif ours_root "$curkind" "$cur"; then
+	elif ours_root "$curkind" "$cur" || { [ "$OWNERSHIP_GUARD" = 0 ] && [ "$curkind" = "$kind" ]; }; then
 		if "$TC" qdisc del dev "$DEV" root 2> /dev/null; then
 			log "qdisc racine supprime sur $DEV ($curkind)"
 			removed=1
@@ -1344,7 +1382,7 @@ do_stop() {
 			log "echec de suppression du qdisc racine $curkind sur $DEV"
 			return 1
 		fi
-	elif foreign_root "$curkind" "$cur"; then
+	elif [ "$OWNERSHIP_GUARD" = 1 ] && foreign_root "$curkind" "$cur"; then
 		log "qdisc racine $curkind sur $DEV non pose par $NAME : non supprime"
 	else
 		log "pas de qdisc $kind racine sur $DEV, rien a supprimer"
@@ -1517,6 +1555,91 @@ do_undo() {
 	fi
 	log "undo : configuration restauree depuis $BKDIR"
 	return 0
+}
+
+# --- etat du portage QoS-Ex (lecture seule pour LuCI) ----------------------
+# owner-status : garde de propriete du root (OWNER/STATE, kind live, verdict).
+do_owner_status() {
+	local live kind state
+	load_config
+	echo "== Proprietaire du root (QoS-Ex ownership guard) =="
+	case "$OWNERSHIP_GUARD" in
+	1) printf 'ownership_guard=1 (refuse/ne supprime pas un root etranger)\n' ;;
+	0) printf 'ownership_guard=0 (ancien comportement : remplace/supprime selon le kind)\n' ;;
+	*) printf 'ownership_guard=%s (INVALIDE : 0 ou 1 attendu)\n' "$OWNERSHIP_GUARD" ;;
+	esac
+	printf 'ownership_strict=%s (kind hors listes = etranger si 1)\n' "$OWNERSHIP_STRICT"
+	printf 'ownership_protected_kinds=%s\n' "$OWNERSHIP_PROTECTED"
+	printf 'ownership_default_kinds=%s\n' "$OWNERSHIP_DEFAULTS"
+	live=$(current_qdisc)
+	kind=$(root_kind_of "$live")
+	printf 'owner_file=%s (%s)\n' "$([ -f "$OWNER" ] && echo present || echo absent)" "$OWNER"
+	if [ -f "$OWNER" ]; then
+		sed 's/^/  /' "$OWNER" 2> /dev/null
+	fi
+	printf 'live_root=%s\n' "${live:-aucun}"
+	printf 'live_kind=%s\n' "${kind:-aucun}"
+	if [ -z "$kind" ]; then
+		state=none
+	elif ours_root "$kind" "$live"; then
+		state=nous
+	elif foreign_root "$kind" "$live"; then
+		state=etranger
+	elif sys_list_has "$OWNERSHIP_DEFAULTS" "$kind"; then
+		state=defaut
+	else
+		state=libre
+	fi
+	printf 'state=%s\n' "$state"
+}
+
+# owner-adopt : ecrit OWNER depuis le root live (adoption explicite).
+do_owner_adopt() {
+	local live kind
+	load_config
+	live=$(current_qdisc)
+	kind=$(root_kind_of "$live")
+	[ -n "$kind" ] || { log "owner-adopt : aucun qdisc racine sur $DEV"; return 1; }
+	if sys_list_has "$OWNERSHIP_DEFAULTS" "$kind"; then
+		log "owner-adopt : kind par defaut noyau '$kind' non adoptable (il n'a pas besoin de marqueur)"
+		return 1
+	fi
+	write_owner "$kind" "$live"
+	log "owner-adopt : OWNER ecrit (kind $kind, $DEV)"
+	return 0
+}
+
+# owner-clear : retire OWNER et STATE sans toucher au qdisc.
+do_owner_clear() {
+	rm -f "$OWNER" "$STATE" 2> /dev/null
+	log "owner-clear : marqueurs OWNER/STATE retires (qdisc non modifie)"
+	return 0
+}
+
+# snapshot-status : contenu et date de la derniere sauvegarde.
+do_snapshot_status() {
+	local cfg f n s fw=0
+	echo "== Sauvegarde QoS (snapshot / undo) =="
+	printf 'backup_dir=%s\n' "$BKDIR"
+	if [ -f "$BKDIR/date" ]; then
+		printf 'date=%s\n' "$(cat "$BKDIR/date" 2> /dev/null)"
+	else
+		echo "date=absent"
+	fi
+	for cfg in $BK_CONFIGS; do
+		f="$BKDIR/$cfg.uci"
+		if [ -f "$f" ]; then
+			s=$(bk_section_keys "$f" | wc -l | tr -d ' ')
+			n=$(bk_option_keys "$f" | wc -l | tr -d ' ')
+			printf '%s: %s sections, %s options, %s octets\n' "$cfg" "$s" "$n" "$(wc -c < "$f" 2> /dev/null | tr -d ' ')"
+		else
+			printf '%s: absent\n' "$cfg"
+		fi
+	done
+	if [ -f "$BKDIR/firewall.keys" ]; then
+		fw=$(awk -F= 'NF == 2 && $2 != "" { n++ } END { print n + 0 }' "$BKDIR/firewall.keys")
+	fi
+	printf 'firewall.flow_offloading*: %s cles renseignees\n' "$fw"
 }
 
 # --- reglages systeme (options global.sys_*, actions `system`) -------------
@@ -2544,7 +2667,7 @@ do_dscp() {
 }
 
 usage() {
-	echo "usage : $0 start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo | system | system-check | system-status | rss-hash" >&2
+	echo "usage : $0 start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash" >&2
 }
 
 case "$1" in
@@ -2592,6 +2715,23 @@ snapshot)
 undo)
 	lock && do_undo
 	exit $?
+	;;
+owner-status)
+	do_owner_status
+	exit 0
+	;;
+owner-adopt)
+	lock && do_owner_adopt
+	exit $?
+	;;
+owner-clear)
+	lock && do_owner_clear
+	exit $?
+	;;
+snapshot-status)
+	load_config
+	do_snapshot_status
+	exit 0
 	;;
 system)
 	lock && do_system

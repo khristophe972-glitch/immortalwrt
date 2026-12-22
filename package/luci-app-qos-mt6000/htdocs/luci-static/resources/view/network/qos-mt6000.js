@@ -148,7 +148,12 @@ return view.extend({
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'stats' ]), ''),
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'dscp' ]), ''),
 			L.resolveDefault(fs.exec_direct(QOSMARK_SCRIPT, [ 'status' ]), ''),
-			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'system-status' ]), '')
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'system-status' ]), ''),
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'owner-status' ]), ''),
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'snapshot-status' ]), ''),
+			fs.exec_direct(QOSMARK_SCRIPT, [ 'check' ]).catch(function(e) {
+				return _('qosmark check failed: ') + ((e && e.message) || String(e));
+			})
 		]);
 	},
 
@@ -159,6 +164,9 @@ return view.extend({
 		var dscpText = (data && data[3]) || '';
 		var qosmarkText = (data && data[4]) || '';
 		var sysText = (data && data[5]) || '';
+		var ownerText = (data && data[6]) || '';
+		var snapText = (data && data[7]) || '';
+		var qosmarkCheckText = (data && data[8]) || '';
 		var m, s, o;
 
 		m = new form.Map('qos-mt6000', _('GL-MT6000 QoS'),
@@ -171,6 +179,7 @@ return view.extend({
 		s.tab('qdisc', _('Root qdisc'));
 		s.tab('tuning', _('cake_mq tuning'));
 		s.tab('wifi', _('Wi-Fi'));
+		s.tab('qosex', _('QoS-Ex'));
 		s.tab('system', _('System'));
 		s.tab('chain', _('Download chain'));
 		s.tab('dscp', _('DSCP'));
@@ -529,6 +538,85 @@ return view.extend({
 		o.value('0', _('Off (0)'));
 		o.default = '3';
 		o.rmempty = false;
+
+		o = s.taboption('qosex', form.Flag, 'ownership_guard', _('Root qdisc ownership guard'),
+			_('Ported from QoS-Ex: when on (1), start refuses to replace a root qdisc it did not ' +
+			  'build (cake, cake_mq, hfsc, htb or another non-default kind) and stop only removes ' +
+			  'its own root; when off (0), the previous behaviour replaces/deletes by kind.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.taboption('qosex', form.Flag, 'ownership_strict', _('Strict: unknown kinds are foreign'),
+			_('When on (1), any root kind not listed in the default kinds and not owned by ' +
+			  'qos-mt6000 is treated as foreign (refused by start, not removed by stop). When ' +
+			  'off (0), only the protected kinds below are checked; other kinds are replaceable.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s.taboption('qosex', form.Value, 'ownership_protected_kinds', _('Protected root kinds'),
+			_('Space-separated tc qdisc kinds whose root is replaced/removed only when it carries ' +
+			  'the qos-mt6000 owner marker (or STATE fingerprint). Default: cake cake_mq hfsc htb.'));
+		o.default = 'cake cake_mq hfsc htb';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			if (value == null || value.trim() === '')
+				return _('Use space-separated kind names such as cake cake_mq hfsc htb.');
+			var parts = value.trim().split(/\s+/);
+			for (var i = 0; i < parts.length; i++) {
+				if (!/^[A-Za-z0-9_-]+$/.test(parts[i]))
+					return _('Use space-separated kind names (letters, digits, _ and -).');
+			}
+			return true;
+		};
+
+		o = s.taboption('qosex', form.Value, 'ownership_default_kinds', _('Kernel default kinds (free)'),
+			_('Space-separated tc qdisc kinds that are always replaceable without an owner marker ' +
+			  '(kernel defaults). Default: none mq mqprio pfifo_fast fq_codel noqueue.'));
+		o.default = 'none mq mqprio pfifo_fast fq_codel noqueue';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			if (value == null || value.trim() === '')
+				return _('Use space-separated kind names such as none mq fq_codel.');
+			var parts = value.trim().split(/\s+/);
+			for (var i = 0; i < parts.length; i++) {
+				if (!/^[A-Za-z0-9_-]+$/.test(parts[i]))
+					return _('Use space-separated kind names (letters, digits, _ and -).');
+			}
+			return true;
+		};
+
+		o = s.taboption('qosex', form.DummyValue, '_owner', _('Root ownership (live)'),
+			_('Read-only view (snapshot at page load): ownership_guard, owner marker ' +
+			  '(/var/run/qos-mt6000.started), live root line and verdict ' +
+			  '(nous / etranger / defaut / none).'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<pre style="overflow:auto">' +
+				(ownerText && ownerText.trim() ? escHtml(ownerText) : _('No ownership view available.')) + '</pre>';
+		};
+
+		o = s.taboption('qosex', form.DummyValue, '_snapshot', _('Snapshot / undo (QoS-Ex undo)'),
+			_('Targeted backup of qos-mt6000, qosmark and the firewall flow_offloading* keys ' +
+			  'in /etc/qos-mt6000/backup. Read-only state below; use the "Backup configuration" ' +
+			  'and "Restore last backup" buttons at the bottom of the page to write / restore. ' +
+			  'Undo restores saved sections/options and removes options added since; empty or ' +
+			  'unreadable backups are refused.'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<pre style="overflow:auto">' +
+				(snapText && snapText.trim() ? escHtml(snapText) : _('No snapshot state available.')) + '</pre>';
+		};
+
+		o = s.taboption('qosex', form.DummyValue, '_nfcheck', _('Atomic nft transaction (qosmark check)'),
+			_('Read-only dry-run of the qosmark ruleset: qosmark builds the whole table ' +
+			  '(table + delete table + table { ... }) and sends it in one nft -f transaction ' +
+			  'with a prior validation. Editing/writing the rules is done in the "DSCP priorities ' +
+			  '(qosmark)" section below.'));
+		o.rawhtml = true;
+		o.cfgvalue = function() {
+			return '<pre style="overflow:auto">' +
+				(qosmarkCheckText && qosmarkCheckText.trim() ? escHtml(qosmarkCheckText) : _('No qosmark check output available.')) + '</pre>';
+		};
 
 		o = s.taboption('system', form.Value, 'sys_ifb_xps', _('IFB TX XPS masks'),
 			_('Hex CPU masks applied in turn to the TX queues of ifb4eth1 (tx-0, tx-1, ...), ' +
@@ -1208,10 +1296,12 @@ return view.extend({
 		}, 5);
 
 		var bkMsg = E('pre', { 'style': 'overflow:auto' }, '');
-		var bkSnapBtn, bkUndoBtn;
+		var bkSnapBtn, bkUndoBtn, bkAdoptBtn, bkClearBtn;
 		function bkBusy(v) {
 			bkSnapBtn.disabled = v;
 			bkUndoBtn.disabled = v;
+			bkAdoptBtn.disabled = v;
+			bkClearBtn.disabled = v;
 		}
 		function runBk(verb) {
 			bkBusy(true);
@@ -1232,14 +1322,24 @@ return view.extend({
 				return;
 			return runBk('undo');
 		} }, _('Restore last backup'));
-		var bkButtons = E('div', { 'class': 'cbi-page-actions' }, [ bkSnapBtn, ' ', bkUndoBtn ]);
+		bkAdoptBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', 'click': function() {
+			if (!window.confirm(_('Write the owner marker (OWNER) from the current live root qdisc? This marks the live root as built by qos-mt6000, so start may replace it and stop may remove it.')))
+				return;
+			return runBk('owner-adopt');
+		} }, _('Adopt current root'));
+		bkClearBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset', 'click': function() {
+			if (!window.confirm(_('Clear the ownership markers (OWNER and STATE fingerprint)? The qdisc itself is not touched. WARNING: a live root qdisc built by qos-mt6000 then becomes foreign, so start/stop will refuse it (and Save & Apply will stop applying) until you press "Adopt current root" or the qdisc is replaced/removed.')))
+				return;
+			return runBk('owner-clear');
+		} }, _('Clear owner marker'));
+		var bkButtons = E('div', { 'class': 'cbi-page-actions' }, [ bkSnapBtn, ' ', bkUndoBtn, ' ', bkAdoptBtn, ' ', bkClearBtn ]);
 
 		return Promise.all([ m.render(), m2.render(), m3.render(), L.resolveDefault(m4.render(), null) ]).then(function(nodes) {
 			var all = [ nodes[0], nodes[2] ];
 			if (nodes[3])
 				all.push(nodes[3]);
 			all.push(nodes[1], liveNode,
-				E('h3', {}, _('Backup / restore')),
+				E('h3', {}, _('QoS-Ex actions (snapshot / undo / ownership)')),
 				bkButtons, bkMsg,
 				E('h3', {}, _('Status')),
 				E('pre', { 'style': 'overflow:auto' }, (status && status.trim()) || _('No status available.')));

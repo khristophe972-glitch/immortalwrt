@@ -2130,6 +2130,174 @@ grep -q 'qdisc replace\|qdisc del' "$T/tc.log" && ko "system-status ne modifie p
 [ "$(cat "$T/hash")" = "ipv4=7 ipv6=7" ] && ok "system-status ne modifie pas le hash" || ko "system-status a ecrit le hash"
 teardown
 
+echo "[portage QoS-Ex : ownership_guard + owner-status + snapshot-status]"
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+set_cfg ownership_guard 0
+run start
+expect_rc 0 "ownership_guard=0 remplace un root etranger"
+expect_tc "qdisc replace dev eth1 root cake_mq" "replace autorise avec guard=0"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+set_cfg ownership_guard 0
+: > "$T/tc.log"
+run stop
+expect_rc 0 "ownership_guard=0 : stop supprime un cake_mq du meme kind"
+expect_tc "qdisc del dev eth1 root" "del avec guard=0"
+teardown
+
+setup
+set_cfg ownership_guard 2
+run check
+expect_rc 1 "ownership_guard hors 0/1 refuse"
+expect_out "ownership_guard invalide" "message ownership_guard invalide"
+teardown
+
+setup
+run owner-status
+expect_rc 0 "owner-status sans root"
+expect_out "ownership_guard=1" "owner-status affiche la garde"
+expect_out "state=none" "owner-status : aucun root -> none"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root" > "$T/state.eth1"
+run owner-status
+expect_out "state=etranger" "owner-status : cake_mq non estampille -> etranger"
+teardown
+
+setup
+echo "qdisc mq 1: root" > "$T/state.eth1"
+run owner-status
+expect_out "state=defaut" "owner-status : root par defaut -> defaut"
+teardown
+
+setup
+run start
+run owner-status
+expect_rc 0 "owner-status apres start"
+expect_out "state=nous" "owner-status : root a nous -> nous"
+expect_out "owner_file=present" "owner-status voit OWNER"
+expect_out "ROOT=cake_mq" "owner-status montre le kind du marqueur"
+teardown
+
+setup
+run snapshot-status
+expect_out "date=absent" "snapshot-status sans sauvegarde"
+teardown
+
+setup
+printf 'qos-mt6000.global.enabled=1\nqosmark.global.enabled=1\nfirewall.@defaults[0].flow_offloading=1\n' > "$T/uci.conf"
+run snapshot
+run snapshot-status
+expect_rc 0 "snapshot-status apres snapshot"
+expect_out "date=" "snapshot-status affiche la date"
+expect_out "qos-mt6000: 1 sections, 1 options" "snapshot-status compte qos-mt6000"
+expect_out "qosmark: 1 sections, 1 options" "snapshot-status compte qosmark"
+expect_out "firewall.flow_offloading*: 1 cles renseignees" "snapshot-status compte firewall"
+teardown
+
+setup
+set_cfg ownership_strict 0
+set_cfg ownership_protected_kinds hfsc
+echo "qdisc hfsc 8001: root" > "$T/state.eth1"
+run start
+expect_rc 1 "kinds proteges personnalises : hfsc refuse"
+echo "qdisc cake_mq 8001: root" > "$T/state.eth1"
+: > "$T/tc.log"
+run start
+expect_rc 0 "strict=0 : kind hors liste protegee remplacable"
+expect_tc "qdisc replace dev eth1 root cake_mq" "replace cake_mq hors liste avec strict=0"
+teardown
+
+setup
+set_cfg ownership_protected_kinds 'cake cake;rm'
+run check
+expect_rc 1 "liste de kinds invalide refusee"
+expect_out "liste de kinds invalide" "message liste invalide"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit" > "$T/state.eth1"
+run owner-adopt
+expect_rc 0 "owner-adopt sur root cake_mq"
+grep -qx 'DEV=eth1' "$T/qos.owner" && grep -qx 'ROOT=cake_mq' "$T/qos.owner" && ok "owner-adopt ecrit DEV/ROOT" || ko "OWNER apres owner-adopt"
+grep -q '^LINE=qdisc cake_mq ' "$T/qos.owner" && ok "owner-adopt ecrit LINE" || ko "LINE absent"
+run owner-status
+expect_out "state=nous" "owner-status : nous apres owner-adopt"
+expect_out "ownership_protected_kinds=cake cake_mq hfsc htb" "owner-status affiche la liste protegee"
+teardown
+
+setup
+run start
+: > "$T/tc.log"
+run owner-clear
+expect_rc 0 "owner-clear reussit"
+[ ! -e "$T/qos.owner" ] && [ ! -e "$T/qos.state" ] && ok "owner-clear retire OWNER et STATE" || ko "marqueurs restants"
+grep -q 'qdisc del' "$T/tc.log" && ko "owner-clear ne touche pas au qdisc" || ok "owner-clear ne touche pas au qdisc"
+run owner-status
+expect_out "state=etranger" "owner-status : etranger apres clear"
+teardown
+
+setup
+run start
+echo "qdisc cake_mq 8001: root bandwidth 999Mbit" > "$T/state"
+run owner-status
+expect_out "state=etranger" "OWNER LINE differente : root du meme kind vu etranger"
+: > "$T/tc.log"
+run stop
+grep -q 'qdisc del' "$T/tc.log" && ko "stop ne supprime pas un root du meme kind avec LINE differente" || ok "stop ne supprime pas un root du meme kind avec LINE differente"
+[ -f "$T/qos.owner" ] && ok "OWNER conserve quand root etranger" || ko "OWNER efface"
+teardown
+
+setup
+set_cfg ownership_default_kinds 'mq tbf'
+set_cfg ownership_strict 0
+echo "qdisc tbf 8001: root" > "$T/state.eth1"
+run start
+expect_rc 0 "ownership_default_kinds personnalise : tbf libre"
+expect_tc "qdisc replace dev eth1 root cake_mq" "tbf remplace avec default_kinds personnalise"
+teardown
+
+setup
+printf 'qos-mt6000.global.ownership_protected_kinds=cake\nqos-mt6000.global.ownership_protected_kinds=hfsc\n' > "$T/uci.conf"
+echo "qdisc hfsc 8001: root" > "$T/state.eth1"
+run start
+expect_rc 1 "liste UCI multi-lignes : hfsc protege reconnu"
+run owner-status
+expect_out "ownership_protected_kinds=cake" "owner-status liste multi-lignes"
+teardown
+
+setup
+set_cfg ownership_protected_kinds 'cake hfsc'
+set_cfg ownership_default_kinds 'mq cake'
+run check
+expect_rc 1 "kind present dans les deux listes refuse"
+expect_out "kind 'cake' present dans ownership_protected_kinds" "message intersection des listes"
+teardown
+
+setup
+run owner-adopt
+expect_rc 1 "owner-adopt sans root echoue"
+expect_out "aucun qdisc racine" "owner-adopt signale l absence de root"
+teardown
+
+setup
+echo "qdisc mq 1: root" > "$T/state.eth1"
+run owner-adopt
+expect_rc 1 "owner-adopt refuse un kind par defaut noyau"
+expect_out "non adoptable" "owner-adopt signale le kind par defaut"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root" > "$T/state.eth1"
+run start
+expect_rc 1 "start refuse un root etranger"
+[ ! -e "$T/qos.owner" ] && ok "refus start : aucun OWNER cree" || ko "OWNER cree malgre le refus"
+teardown
+
 echo "[usage]"
 setup
 run bogus

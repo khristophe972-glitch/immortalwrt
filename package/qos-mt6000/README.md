@@ -7,7 +7,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 
 | Fichier | Role |
 |---|---|
-| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp, wifi, snapshot, undo, system, system-check, system-status, rss-hash |
+| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp, wifi, snapshot, undo, snapshot-status, owner-status, owner-adopt, owner-clear, system, system-check, system-status, rss-hash |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000` et sur `ifup` de l'interface declenchante |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000-system` | service procd (START=96, apres rc.local) : applique les reglages systeme `sys_*` au boot et sur commit UCI |
 | `package/qos-mt6000/files/etc/hotplug.d/iface/99-mtk-rss-hash` | hotplug `ifup` : rappelle `qos-mt6000.sh rss-hash` (hash RSS MTK depuis `sys_rss_hash`) |
@@ -17,7 +17,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
 | `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active les services qosmark et qos-mt6000-system a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 627 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 677 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
@@ -192,6 +192,29 @@ lecture seule, AQM, airtime). L'onglet QDMA edite aussi `qdma-autorate.main.wan_
 (cap materiel WAN de la file QDMA 1, 0 = inactif) et `wifi_ac_scale` (echelle AQL adaptative
 par AC, 4 pourcentages VO,VI,BE,BK).
 
+### Portage QoS-Ex (onglet « QoS-Ex »)
+
+Reglages en lecture/ecriture des mecanismes portes de QoS-Ex :
+
+* `ownership_guard` (defaut 1, onglet QoS-Ex) : 1 = `start` refuse de remplacer un root
+  non pose par `qos-mt6000` et `stop` ne supprime que celui designe par `OWNER`/`STATE`
+  (toujours avec le controle avant tout `tc`, marqueur `/var/run/qos-mt6000.started`
+  `DEV/ROOT/LINE` 600, restauration si replace en echec) ; 0 = ancien comportement.
+* `ownership_protected_kinds` (defaut `cake cake_mq hfsc htb`) : kinds dont le root n'est
+  remplace/supprime que s'il est a nous ; `ownership_default_kinds` (defaut
+  `none mq mqprio pfifo_fast fq_codel noqueue`) : kinds par defaut noyau toujours
+  remplacables ; `ownership_strict` (defaut 1) : tout kind hors listes est etranger.
+* **Lecture** : `owner-status` (garde, listes, OWNER, root live, kind, verdict
+  nous/etranger/defaut/none), affiche dans l'onglet ; `snapshot-status` (date, sections,
+  options, cles firewall de la sauvegarde) ; `qosmark.sh check` (dry-run de la transaction
+  nft atomique `table` + `delete table` + `table { … }`).
+* **Ecriture** : `ownership_*` par le formulaire (Save & Apply = commit UCI + trigger procd) ;
+  boutons « Adopt current root » (`owner-adopt` ecrit `OWNER` depuis le root live ; refuse un
+  kind par defaut noyau), « Clear owner marker » (`owner-clear` retire `OWNER`/`STATE` sans
+  toucher au qdisc — apres un clear, un root a nous devient etranger : start/stop le refusent
+  jusqu'a « Adopt current root » ou remplacement/suppression du root), « Backup
+  configuration » (`snapshot`), « Restore last backup » (`undo`).
+
 ### Reglages systeme (onglet « System »)
 
 Options de section `global` (prefixe `sys_`), validees puis appliquees par
@@ -237,6 +260,10 @@ du service ; `system-check` / `system` n'appellent jamais `tc qdisc replace|del`
     /usr/lib/qos-mt6000/qos-mt6000.sh dscp    # marquage qosmark, gate flowtable et parametres DSCP (lecture seule)
     /usr/lib/qos-mt6000/qos-mt6000.sh snapshot # sauvegarde ciblee (qos-mt6000, qosmark, flow_offloading* firewall)
     /usr/lib/qos-mt6000/qos-mt6000.sh undo     # restaure la derniere sauvegarde (cles sauvegardees seulement)
+    /usr/lib/qos-mt6000/qos-mt6000.sh snapshot-status # etat de la sauvegarde (lecture seule)
+    /usr/lib/qos-mt6000/qos-mt6000.sh owner-status    # garde, listes, OWNER, root live, verdict (lecture seule)
+    /usr/lib/qos-mt6000/qos-mt6000.sh owner-adopt     # ecrit OWNER depuis le root live (adoption explicite)
+    /usr/lib/qos-mt6000/qos-mt6000.sh owner-clear     # retire OWNER/STATE (le qdisc n'est pas touche)
     /etc/init.d/qosmark check        # valide /etc/config/qosmark et affiche les commandes nft (dry-run)
     /etc/init.d/qosmark reload       # applique la table inet qosmark
     /etc/init.d/qosmark status       # regles UCI et table live (lecture seule)

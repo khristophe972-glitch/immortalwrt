@@ -19,6 +19,16 @@ config global 'global'
 	# Global au module mtk_eth, pas propre a eth1. Sans le patch, 0 est neutre
 	# et 1 est refuse explicitement.
 	option rx_dim_per_ring '0'
+	# Controle de propriete du root (portage QoS-Ex) : 1 = refuse de remplacer
+	# ou supprimer un qdisc racine pose par un autre outil ; 0 = ancien comportement.
+	option ownership_guard '1'
+	# 1 = tout kind hors listes est aussi etranger ; 0 = seuls les kinds
+	# proteges ci-dessous sont controles (les autres sont remplacables).
+	option ownership_strict '1'
+	# Kinds dont le root n'est remplace/supprime que s'il est estampille a nous.
+	option ownership_protected_kinds 'cake cake_mq hfsc htb'
+	# Kinds par defaut du noyau toujours remplacables (liste d'exclusion).
+	option ownership_default_kinds 'none mq mqprio pfifo_fast fq_codel noqueue'
 	option bandwidth '850Mbit'
 	option diffserv 'diffserv4'
 	option flow_isolation 'triple-isolate'
