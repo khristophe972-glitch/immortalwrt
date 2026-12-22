@@ -8,6 +8,7 @@
 SH=${1:-sh}
 HERE=$(cd "$(dirname "$0")" && pwd)
 SCRIPT=$HERE/../files/usr/lib/qos-mt6000/qos-mt6000.sh
+BASE_PATH=${PATH:-/usr/bin:/bin}
 PASS=0
 FAIL=0
 
@@ -21,13 +22,44 @@ setup() {
 	: > "$T/nft.log"
 	cat > "$T/bin/uci" <<'X'
 #!/bin/sh
-# Comme le vrai uci : une option LISTE sort une valeur par ligne. Toute
-# commande autre que get est journalisee (vue lecture seule).
+# Comme le vrai uci : une option LISTE sort une valeur par ligne. `get`,
+# `show`, `set`, `delete`, `commit` sont implementes pour snapshot/undo ;
+# toute autre commande est journalisee (vue lecture seule).
 [ "$1" = "-q" ] && shift
-if [ "$1" = get ]; then
+case "$1" in
+get)
 	awk -F= -v k="$2" '$1 == k { sub(/^[^=]*=/, ""); print }' "$QOS_T/uci.conf"
-	exit 0
-fi
+	exit 0 ;;
+show)
+	# Sections (cfg.sec=type) puis options (cfg.sec.opt='valeur').
+	awk -F= -v p="$2." 'index($1, p) == 1 {
+		n = split($1, part, ".")
+		if (n >= 2) { s = part[1] "." part[2]; if (!(seen[s]++)) print s "=" part[2] }
+	}' "$QOS_T/uci.conf"
+	awk -v p="$2." -v q="'" 'index($0, p) == 1 {
+		k = $0; sub(/=.*/, "", k)
+		n = split(k, part, ".")
+		if (n == 3) { v = $0; sub(/^[^=]*=/, "", v); print k "=" q v q }
+	}' "$QOS_T/uci.conf"
+	exit 0 ;;
+set)
+	k=${2%%=*} v=${2#*=}
+	awk -v k="$k" '{ if (index($0,k)==1 && (substr($0,length(k)+1,1)=="=" || substr($0,length(k)+1,1)==".")) next; print }' "$QOS_T/uci.conf" > "$QOS_T/uci.tmp"
+	printf '%s=%s\n' "$k" "$v" >> "$QOS_T/uci.tmp"
+	mv "$QOS_T/uci.tmp" "$QOS_T/uci.conf"
+	exit 0 ;;
+add_list)
+	k=${2%%=*} v=${2#*=}
+	printf '%s=%s\n' "$k" "$v" >> "$QOS_T/uci.conf"
+	exit 0 ;;
+delete)
+	k=$2
+	awk -v k="$k" '{ if (index($0,k)==1 && (substr($0,length(k)+1,1)=="=" || substr($0,length(k)+1,1)==".")) next; print }' "$QOS_T/uci.conf" > "$QOS_T/uci.tmp"
+	mv "$QOS_T/uci.tmp" "$QOS_T/uci.conf"
+	exit 0 ;;
+commit)
+	exit 0 ;;
+esac
 echo "$*" >> "$QOS_T/uci.log"
 exit 1
 X
@@ -60,10 +92,19 @@ if [ "$1 $2" = "qdisc replace" ]; then
 	[ -n "$TC_FAIL" ] && { echo "RTNETLINK answers: Invalid argument" >&2; exit 2; }
 	dev=$4; type=$6; shift 6
 	[ -n "$TC_BAD_VERIFY" ] && type=cake
-	echo "qdisc $type 8001: root $*" > "$QOS_T/state"
+	if [ -f "$QOS_T/state.$dev" ]; then
+		echo "qdisc $type 8001: root $*" > "$QOS_T/state.$dev"
+	else
+		echo "qdisc $type 8001: root $*" > "$QOS_T/state"
+	fi
 	exit 0
 fi
-if [ "$1 $2" = "qdisc del" ]; then rm -f "$QOS_T/state"; exit 0; fi
+if [ "$1 $2" = "qdisc del" ]; then
+	dev=$4
+	rm -f "$QOS_T/state"
+	[ -n "$dev" ] && rm -f "$QOS_T/state.$dev"
+	exit 0
+fi
 if [ "$1 $2" = "qdisc add" ]; then
 	[ -n "$TC_CLSACT_FAIL" ] && { echo "RTNETLINK answers: File exists" >&2; exit 2; }
 	exit 0
@@ -155,7 +196,8 @@ X
 		QOS_VO_AGGR_PARAM="$T/mod/vo_aggr" QOS_INDEXED_TOKENS_PARAM="$T/mod/indexed_tokens" \
 		QOS_WED_ENABLE_PARAM="$T/mod/wed_enable" \
 		QOS_LOCKDIR="$T/lock" QOS_STATE="$T/qos.state" \
-		QOS_LOCK_TRIES=2 PATH="$T/bin:$PATH"
+		QOS_OWNER="$T/qos.owner" QOS_BACKUP_DIR="$T/backup" \
+		QOS_LOCK_TRIES=2 PATH="$T/bin:$BASE_PATH"
 	unset TC_FAIL TC_BAD_VERIFY QOS_FLOCK
 }
 
@@ -1740,6 +1782,181 @@ run stats
 expect_json "stats airtime_flags inconnu : JSON valide"
 expect_out '"airtime_flags":null' "airtime_flags inconnu expose en null"
 expect_out '"wifi_airtime_flags: config 0 sur phy0, reel absent"' "airtime_flags inconnu signale"
+teardown
+
+echo "[proprietaire du root : OWNER, refus et adoption]"
+setup
+run start
+expect_rc 0 "start nominal pose le root"
+[ -f "$T/qos.owner" ] && ok "OWNER ecrit par start" || ko "OWNER absent apres start"
+grep -qx 'DEV=eth1' "$T/qos.owner" && grep -qx 'ROOT=cake_mq' "$T/qos.owner" && ok "OWNER nomme eth1/cake_mq" || ko "OWNER contenu : $(cat "$T/qos.owner" 2>/dev/null)"
+[ "$(stat -c %a "$T/qos.owner")" = 600 ] && ok "OWNER en 600" || ko "OWNER permissions $(stat -c %a "$T/qos.owner" 2>/dev/null)"
+: > "$T/tc.log"
+run stop
+expect_rc 0 "stop d un root a nous"
+expect_tc "qdisc del dev eth1 root" "stop supprime le root a nous"
+[ ! -e "$T/qos.owner" ] && ok "OWNER retire par stop" || ko "OWNER reste apres stop"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+run start
+expect_rc 1 "start refuse un cake_mq etranger"
+expect_out "remplacement refuse" "message remplacement refuse"
+grep -q 'qdisc replace' "$T/tc.log" && ko "aucun replace sur root etranger" || ok "aucun replace sur root etranger"
+[ "$(cat "$T/state.eth1")" = "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" ] && ok "root etranger intact" || ko "root etranger modifie"
+teardown
+
+setup
+echo "qdisc mq 1: root" > "$T/state.eth1"
+run start
+expect_rc 0 "start remplace un root par defaut mq"
+expect_tc "qdisc replace dev eth1 root cake_mq" "replace sur root mq"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+run stop
+expect_rc 0 "stop sur cake_mq etranger : rc 0"
+grep -q 'qdisc del' "$T/tc.log" && ko "stop ne supprime pas un cake_mq etranger" || ok "stop ne supprime pas un cake_mq etranger"
+expect_out "non pose par qos-mt6000" "stop signale le proprietaire inconnu"
+[ -s "$T/state.eth1" ] && ok "root etranger intact apres stop" || ko "root etranger supprime"
+teardown
+
+setup
+run start
+rm -f "$T/qos.owner"
+: > "$T/tc.log"
+run start
+expect_rc 0 "start adopte via l empreinte STATE (root pose avant OWNER)"
+[ -f "$T/qos.owner" ] && ok "OWNER reecrit par adoption" || ko "OWNER non recree"
+grep -q 'qdisc replace' "$T/tc.log" && ko "adoption : replace non refait" || ok "adoption : replace non refait"
+: > "$T/tc.log"
+run stop
+expect_rc 0 "stop apres adoption"
+expect_tc "qdisc del dev eth1 root" "del apres adoption"
+teardown
+
+setup
+run start
+echo "qdisc cake 8001: root bandwidth unlimited" > "$T/state"
+: > "$T/tc.log"
+run stop
+expect_rc 0 "stop sur root etranger apres le notre : rc 0"
+grep -q 'qdisc del' "$T/tc.log" && ko "aucun del sur root etranger posterieur" || ok "aucun del sur root etranger posterieur"
+[ -f "$T/qos.owner" ] && ok "OWNER conserve quand root etranger laisse en place" || ko "OWNER efface malgre root etranger"
+teardown
+
+setup
+run start
+set_cfg qdisc cake
+: > "$T/tc.log"
+run stop
+expect_rc 0 "stop apres changement de qdisc dans l UCI"
+expect_tc "qdisc del dev eth1 root" "l ancien root a nous est supprime malgre la config changee"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf '1' > "$T/wnd"
+set_cfg qdisc cake-wnd
+run stop
+expect_rc 0 "stop cake-wnd sur root etranger"
+[ "$(cat "$T/wnd")" = 1 ] && ok "wnd_clamp intact sur root etranger refuse" || ko "wnd_clamp modifie sur root etranger"
+grep -q 'qdisc del' "$T/tc.log" && ko "aucun del sur root etranger" || ok "aucun del sur root etranger"
+teardown
+
+setup
+for k in hfsc htb tbf; do
+	echo "qdisc $k 8001: root" > "$T/state.eth1"
+	: > "$T/tc.log"
+	rm -f "$T/qos.owner" "$T/qos.state"
+	run start
+	expect_rc 1 "start refuse un root $k etranger"
+	grep -v 'qdisc show' "$T/tc.log" | grep -q . && ko "refus $k : aucune commande tc sauf show" || ok "refus $k : aucune commande tc sauf show"
+done
+teardown
+
+setup
+run start
+old_owner=$(cat "$T/qos.owner")
+old_state=$(cat "$T/qos.state")
+set_cfg bandwidth 900Mbit
+: > "$T/tc.log"
+TC_FAIL=1
+export TC_FAIL
+run start
+unset TC_FAIL
+expect_rc 1 "replace en echec apres un start reussi"
+[ "$(cat "$T/qos.owner")" = "$old_owner" ] && ok "OWNER restaure apres echec de replace" || ko "OWNER perdu apres echec de replace"
+[ "$(cat "$T/qos.state")" = "$old_state" ] && ok "STATE restaure apres echec de replace" || ko "STATE perdu apres echec de replace"
+run stop
+expect_rc 0 "stop apres echec de replace"
+expect_tc "qdisc del dev eth1 root" "root toujours a nous supprime apres echec de replace"
+teardown
+
+setup
+set_cfg qdisc cake-wnd
+run start
+expect_rc 0 "start cake-wnd"
+grep -qx 'ROOT=cake_mq' "$T/qos.owner" && ok "OWNER ROOT=cake_mq pour cake-wnd" || ko "OWNER cake-wnd : $(cat "$T/qos.owner" 2>/dev/null)"
+teardown
+
+setup
+printf 'qos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\n' > "$T/uci.conf"
+run start
+rm -f "$T/qos.owner"
+set_cfg bandwidth 900Mbit
+run start
+expect_rc 0 "adoption STATE avec arguments changes"
+grep -q '^LINE=qdisc cake_mq ' "$T/qos.owner" && ok "OWNER LINE mis a jour" || ko "OWNER LINE absent"
+teardown
+
+echo "[snapshot / undo : restauration ciblee]"
+setup
+printf 'qos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.tin_hold=8\nqosmark.global.enabled=1\nqosmark.base_230.name=PC .230 (base CS0)\nqosmark.base_230.protect=1\nqosmark.liste.vals=x\nqosmark.liste.vals=y\nfirewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=0\nfirewall.@defaults[0].flow_offloading_ctmark=1\nqdma-autorate.main.rate_mbps=2300\n' > "$T/uci.conf"
+run snapshot
+expect_rc 0 "snapshot reussit"
+[ -f "$T/backup/qos-mt6000.uci" ] && ok "fichier qos-mt6000 sauvegarde" || ko "fichier qos-mt6000 absent"
+[ -f "$T/backup/qosmark.uci" ] && ok "fichier qosmark sauvegarde" || ko "fichier qosmark absent"
+[ "$(stat -c %a "$T/backup/qos-mt6000.uci")" = 600 ] && ok "snapshot en 600" || ko "snapshot permissions $(stat -c %a "$T/backup/qos-mt6000.uci" 2>/dev/null)"
+grep -q '^flow_offloading_ctmark=1$' "$T/backup/firewall.keys" && ok "cles firewall sauvegardees" || ko "cles firewall absentes"
+grep -q 'qdisc ' "$T/tc.log" && ko "snapshot ne touche pas tc" || ok "snapshot ne touche pas tc"
+printf 'qos-mt6000.global.enabled=0\nqos-mt6000.global.qdisc=hfsc\nqos-mt6000.global.newopt=x\nqosmark.global.enabled=1\nqosmark.newrule=rule\nqosmark.newrule.enabled=1\nqosmark.liste.vals=z\nfirewall.@defaults[0].flow_offloading=0\nqdma-autorate.main.rate_mbps=2300\n' > "$T/uci.conf"
+set_uci 'firewall.@defaults[0].flow_offloading_ctmark' '0'
+set_uci 'firewall.@defaults[0].flow_offloading_dscp0' '1'
+: > "$T/tc.log"
+run undo
+expect_rc 0 "undo reussit"
+grep -qx 'qos-mt6000.global.enabled=1' "$T/uci.conf" && ok "option modifiee restauree" || ko "enabled non restaure"
+grep -qx 'qos-mt6000.global.qdisc=cake_mq' "$T/uci.conf" && ok "qdisc restaure" || ko "qdisc non restaure"
+grep -qx 'qos-mt6000.global.tin_hold=8' "$T/uci.conf" && ok "option supprimee restauree" || ko "tin_hold non restaure"
+grep -q 'qos-mt6000.global.newopt=' "$T/uci.conf" && ko "option ajoutee non retiree" || ok "option ajoutee retiree par undo"
+grep -qx 'qosmark.base_230.protect=1' "$T/uci.conf" && ok "qosmark restaure" || ko "qosmark non restaure"
+grep -q '^qosmark.base_230=' "$T/uci.conf" && ok "section qosmark supprimee recreee" || ko "section qosmark non recreee"
+grep -qxF 'qosmark.base_230.name=PC .230 (base CS0)' "$T/uci.conf" && ok "nom qosmark avec espaces/points restaure" || ko "nom qosmark non restaure"
+grep -q '^qosmark.newrule' "$T/uci.conf" && ko "section ajoutee non retiree" || ok "section ajoutee retiree par undo"
+[ "$(grep -c '^qosmark.liste.vals=' "$T/uci.conf")" = 2 ] && ok "option liste restauree (2 valeurs)" || ko "option liste non restauree ($(grep -c '^qosmark.liste.vals=' "$T/uci.conf") valeurs)"
+grep -qxF 'firewall.@defaults[0].flow_offloading=1' "$T/uci.conf" && ok "gate restore" || ko "gate non restaure"
+grep -qxF 'firewall.@defaults[0].flow_offloading_ctmark=1' "$T/uci.conf" && ok "ctmark restaure" || ko "ctmark non restaure"
+grep -qF 'firewall.@defaults[0].flow_offloading_dscp0=' "$T/uci.conf" && ko "cle firewall ajoutee non retiree" || ok "cle firewall ajoutee retiree"
+grep -qx 'qdma-autorate.main.rate_mbps=2300' "$T/uci.conf" && ok "config hors liste intacte" || ko "qdma-autorate touche"
+grep -q 'qdisc ' "$T/tc.log" && ko "undo ne touche pas tc" || ok "undo ne touche pas tc"
+teardown
+
+setup
+run undo
+expect_rc 1 "undo sans sauvegarde echoue"
+expect_out "aucune sauvegarde" "undo signale l absence de sauvegarde"
+teardown
+
+setup
+mkdir -p "$T/backup"
+: > "$T/backup/qos-mt6000.uci"
+printf 'qos-mt6000.global.enabled=1\n' > "$T/uci.conf"
+run undo
+expect_rc 1 "undo refuse une sauvegarde vide"
+grep -qx 'qos-mt6000.global.enabled=1' "$T/uci.conf" && ok "configuration intacte apres undo refuse" || ko "configuration modifiee par undo vide"
 teardown
 
 echo "[usage]"

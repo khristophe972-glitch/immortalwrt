@@ -15,7 +15,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
 | `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active le service qosmark a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 500 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 570 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
@@ -24,6 +24,20 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 * `start` valide TOUTES les valeurs UCI avant de construire la commande ; une valeur invalide
   arrete l'operation sans toucher au qdisc (aucune injection possible : chaque valeur est
   comparee a une liste ou a un motif strict).
+* **Proprietaire du root** : avant tout `tc`, `start` lit le qdisc racine live. Un root pose par
+  un autre outil (`cake`, `cake_mq`, `hfsc`, `htb`, ou tout kind hors defauts noyau `mq`,
+  `mqprio`, `pfifo_fast`, `fq_codel`, `noqueue`) n'est **jamais remplace** : `start` journalise
+  « remplacement refuse » et s'arrete (rc 1) sans toucher au qdisc. Seuls les defauts noyau et
+  notre propre root sont remplacables. `start` ecrit le marqueur `/var/run/qos-mt6000.started`
+  (`DEV=eth1`, `ROOT=cake_mq`, `LINE=<ligne tc>` apres pose, mode 600) avant le `replace` ;
+  si le `replace` echoue, les marqueurs precedents sont restaures (un root a nous toujours en
+  place n'est pas orphelin). `stop` ne supprime le root que si ce marqueur (ou l'empreinte
+  `STATE` ecrite par un `start` anterieur, pour adopter un root pose avant cette version) designe
+  le device et le kind live — et la meme ligne `tc` si `LINE` est connue ; changer `qdisc` dans
+  l'UCI avant `stop` supprime bien l'ancien root. Sinon il journalise « non pose par
+  qos-mt6000 » et ne supprime rien ; il ne desarme alors ni `wnd_clamp` ni les filtres ECN.
+  Les root par defaut ou d'un autre kind restent intacts. `ifb4eth1`, le `clsact` d'`eth1` et
+  les filtres (bpf, ctinfo, mirred, Test A) restent hors de son perimetre.
 * Le qdisc est remplace par `tc qdisc replace` (jamais `change`), puis verifie par `tc qdisc show`.
   Si `start` retrouve le meme qdisc deja pose a l'identique (memes entrees device/kind/arguments
   et meme ifindex, et ligne de `tc qdisc show root` identique a celle relevee au dernier
@@ -103,6 +117,19 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   (`dscp_*`) sont valides et appliques comme avec `enabled '1'`. `stop` supprime le qdisc
   racine (retour au qdisc par defaut) ; il ne remet pas les parametres DSCP a 0 (ce sont
   des options UCI, pas un etat du qdisc).
+* **Snapshot / undo** : `snapshot` ecrit dans `/etc/qos-mt6000/backup/` (0700, fichiers 600)
+  la configuration effective de `qos-mt6000` et `qosmark` (`uci show`) et les options
+  `flow_offloading*` de `firewall` (liste blanche) ; `undo` restaure les sections et options
+  sauvegardees (listes via `uci add_list`), supprime les sections et options ajoutees depuis
+  dans ces deux configs et restaure les options firewall, puis `uci commit` (le trigger procd
+  recharge les services). Les sections anonymes (`@rule[N]`) sont ignorees et signalees
+  (indices instables). Les autres configs (`qdma-autorate`, etc.) ne sont pas touchees ; les
+  commentaires UCI ne sont pas conserves (seules les valeurs sont restaurees). Sauvegarde
+  absente ou vide, config illisible : `undo` echoue (rc 1) sans rien modifier. `snapshot` et
+  `undo` prennent le verrou et n'appellent jamais `tc`. Le dossier `/etc/qos-mt6000/backup`
+  n'est pas dans `sysupgrade.conf` (perdu au flash sauf ajout explicite). La page LuCI expose
+  deux boutons « Sauvegarder la configuration » / « Restaurer la derniere sauvegarde »
+  (confirmation pour `undo` ; ACL `exec` deja ouverte).
 * Un verrou (`/tmp/qos-mt6000.lock`) evite deux applications simultanees : `flock` sur un
   fichier (le noyau le libere a la mort du processus, SIGKILL compris), avec repli `mkdir`
   si `flock` est absent. `stop` sur une interface disparue ne fait rien et le dit ; il ne
@@ -170,6 +197,8 @@ lecture seule, AQM, airtime).
     /usr/lib/qos-mt6000/qos-mt6000.sh stats   # meme etat, en JSON (page LuCI)
     /usr/lib/qos-mt6000/qos-mt6000.sh chain   # vue de la chaine du descendant (lecture seule)
     /usr/lib/qos-mt6000/qos-mt6000.sh dscp    # marquage qosmark, gate flowtable et parametres DSCP (lecture seule)
+    /usr/lib/qos-mt6000/qos-mt6000.sh snapshot # sauvegarde ciblee (qos-mt6000, qosmark, flow_offloading* firewall)
+    /usr/lib/qos-mt6000/qos-mt6000.sh undo     # restaure la derniere sauvegarde (cles sauvegardees seulement)
     /etc/init.d/qosmark check        # valide /etc/config/qosmark et affiche les commandes nft (dry-run)
     /etc/init.d/qosmark reload       # applique la table inet qosmark
     /etc/init.d/qosmark status       # regles UCI et table live (lecture seule)

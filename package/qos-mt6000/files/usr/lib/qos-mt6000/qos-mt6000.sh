@@ -4,12 +4,15 @@
 # qos-mt6000.sh : gere le qdisc racine cake_mq du port WAN a partir de
 # /etc/config/qos-mt6000.
 #
-# usage : qos-mt6000.sh start | stop | check | status | stats | chain | dscp
-#   start  : valide la configuration, remplace le qdisc racine (tc qdisc
-#            replace, jamais change), applique les reglages debugfs de
-#            cake_mq, pose les filtres d'effacement ECN demandes, puis
-#            verifie le resultat
-#   stop   : supprime le qdisc racine du port (retour au qdisc par defaut)
+# usage : qos-mt6000.sh start | stop | check | status | stats | chain | dscp | snapshot | undo
+#   start  : valide la configuration, refuse un root pose par un autre outil,
+#            remplace le qdisc racine (tc qdisc replace, jamais change),
+#            applique les reglages debugfs de cake_mq, pose les filtres
+#            d'effacement ECN demandes, puis verifie le resultat
+#   stop   : supprime le qdisc racine du port s'il est a nous (OWNER ou
+#            empreinte STATE), retour au qdisc par defaut
+#   snapshot : sauvegarde ciblee (qos-mt6000, qosmark, flow_offloading* fw)
+#   undo   : restaure la derniere sauvegarde (cles sauvegardees seulement)
 #   check  : valide la configuration et affiche les commandes, sans rien
 #            appliquer (dry-run)
 #   status : affiche la configuration, le qdisc reel et les reglages debugfs
@@ -77,6 +80,20 @@ FLOCK=${QOS_FLOCK:-flock}
 # compteurs et flots a zero) et reapplique seulement les reglages. Fichier
 # dans /tmp : perdu au reboot, donc le premier start apres boot remplace.
 STATE=${QOS_STATE:-/tmp/qos-mt6000.qdisc}
+# Proprietaire du root : start ecrit DEV/ROOT avant le replace et le finalise
+# apres verification ; stop ne retire que le root que ce fichier (ou l'empreinte
+# STATE ci-dessus, pour adopter un root pose avant cette version) designe.
+# Fichier a nom fixe, ecrit en 0600 (DEV/ROOT/LINE uniquement), sous /var/run
+# (tmpfs), comme le verrou. Perdu au reboot, comme le qdisc (le noyau remet
+# mq) : le premier start apres boot remplace donc un root par defaut sans
+# controle.
+OWNER=${QOS_OWNER:-/var/run/qos-mt6000.started}
+# Sauvegarde/undo : copie ciblee de la config qos-mt6000, de qosmark et des
+# options flow_offloading* de firewall. `snapshot` ecrit, `undo` restaure
+# uniquement les cles sauvegardees (les autres restent telles quelles).
+BKDIR=${QOS_BACKUP_DIR:-/etc/qos-mt6000/backup}
+BK_CONFIGS="qos-mt6000 qosmark"
+BK_FW_KEYS="flow_offloading flow_offloading_hw flow_offloading_bulk flow_offloading_bulk_bytes flow_offloading_bulk_avgpkt flow_offloading_dscp0 flow_offloading_ctmark"
 KNOBS="sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct flow_weight"
 
 log() {
@@ -701,6 +718,64 @@ current_qdisc() {
 	"$TC" qdisc show dev "$DEV" root 2> /dev/null | head -n 1
 }
 
+# Kind du root d'une ligne `tc qdisc show root` (vide si aucune).
+root_kind_of() {
+	local rk
+	case "$1" in
+	"qdisc "*) rk=${1#qdisc }; printf '%s' "${rk%% *}" ;;
+	esac
+}
+
+owner_dev() { sed -n 's/^DEV=//p' "$OWNER" 2> /dev/null | head -n 1; }
+owner_root() { sed -n 's/^ROOT=//p' "$OWNER" 2> /dev/null | head -n 1; }
+owner_line() { sed -n 's/^LINE=//p' "$OWNER" 2> /dev/null | head -n 1; }
+
+# OWNER : DEV=, ROOT= et, une fois le root pose, LINE= (ligne tc show).
+# Un marqueur partiel (avant replace) n'a pas encore de LINE.
+write_owner() {
+	case "$OWNER" in
+	*/*) mkdir -p "${OWNER%/*}" 2> /dev/null ;;
+	esac
+	rm -f "$OWNER" 2> /dev/null
+	{
+		umask 077
+		printf 'DEV=%s\nROOT=%s\n' "$DEV" "$1"
+		[ -n "${2:-}" ] && printf 'LINE=%s\n' "$2"
+	} > "$OWNER" 2> /dev/null
+	chmod 600 "$OWNER" 2> /dev/null
+}
+
+# Le root live (kind $1, ligne tc $2) est-il a nous ? OWNER d'abord (avec
+# comparaison de LINE si connue : un root de meme kind pose ensuite par un
+# autre outil ne nous appartient pas) ; sinon l'empreinte STATE (device +
+# kind en tete de la 1re ligne), ecrite par un start de ce service avant
+# l'introduction de OWNER (adoption sans interruption ; la ligne tc peut
+# differer si les arguments ont change depuis).
+ours_root() {
+	local ol
+	if [ "$(owner_dev)" = "$DEV" ] && [ "$(owner_root)" = "$1" ]; then
+		ol=$(owner_line)
+		[ -z "$ol" ] || [ "$ol" = "$2" ]
+		return $?
+	fi
+	[ -f "$STATE" ] || return 1
+	case "$(sed -n 1p "$STATE" 2> /dev/null)" in
+	"$DEV $1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# Un root d'un autre outil (shaper tiers) ne se remplace ni ne se supprime :
+# seuls les defauts noyau (mq, fq_codel, pfifo_fast, noqueue, none) sont
+# libres. Retourne 0 (vrai) si le root appartient a quelqu'un d'autre.
+foreign_root() {
+	case "$1" in
+	'' | none | mq | mqprio | pfifo_fast | fq_codel | noqueue) return 1 ;;
+	cake | cake_mq | hfsc | htb) ours_root "$1" "$2" && return 1 ;;
+	esac
+	return 0
+}
+
 # cake-wnd is not a qdisc of its own: cake-wnd ships a replacement sch_cake.ko
 # and arms its wnd_clamp module parameter. The kind stays cake_mq, so the
 # multi-queue root, the shared shaper and the 999-71x knobs are kept.
@@ -1110,7 +1185,7 @@ apply_ecn_filters() {
 }
 
 do_start() {
-	local out cur ifidx stamp
+	local out cur ifidx stamp old_owner old_state had_owner had_state
 	load_config
 	is_bool "$ENABLED" || { log "enabled invalide : '$ENABLED' (0 ou 1)"; return 1; }
 	if [ "$ENABLED" = 0 ]; then
@@ -1127,6 +1202,14 @@ do_start() {
 	fi
 	check_tx_queues || return 1
 	cur=$(current_qdisc)
+	# Controle de propriete AVANT tout tc : un root pose par un autre outil
+	# (cake, cake_mq, hfsc, htb, ou tout kind non par defaut) n'est jamais
+	# remplace ; seuls les defauts noyau (mq, fq_codel, ...) et notre propre
+	# root (OWNER ou empreinte STATE) sont remplacables.
+	if foreign_root "$(root_kind_of "$cur")" "$cur"; then
+		log "$DEV porte deja un qdisc racine '$(root_kind_of "$cur")' non pose par $NAME (autre outil ?) : remplacement refuse"
+		return 1
+	fi
 	ifidx=$(cat "$SYSNET/$DEV/ifindex" 2> /dev/null)
 	stamp="$DEV $(tc_kind "$QDISC") $ARGS if=$ifidx"
 	# Meme qdisc demande et toujours en place (meme entree, meme ligne
@@ -1136,12 +1219,32 @@ do_start() {
 	if [ -f "$STATE" ] && [ -n "$cur" ] &&
 		[ "$(sed -n 1p "$STATE" 2> /dev/null)" = "$stamp" ] &&
 		[ "$cur" = "$(sed -n 2p "$STATE" 2> /dev/null)" ]; then
+		write_owner "$(tc_kind "$QDISC")" "$cur"
 		log "qdisc inchange sur $DEV ($(tc_kind "$QDISC")), replace non refait"
 	else
+		# Marqueurs d'avant ce start : restaures si le replace echoue (un
+		# root precedent, a nous, est alors toujours en place).
+		had_owner=0
+		had_state=0
+		[ -f "$OWNER" ] && { had_owner=1; old_owner=$(cat "$OWNER" 2> /dev/null); }
+		[ -f "$STATE" ] && { had_state=1; old_state=$(cat "$STATE" 2> /dev/null); }
+		# Marqueur partiel avant le replace : un start tue a mi-chemin
+		# laisse la trace que ce root a ete pose par nous.
+		write_owner "$(tc_kind "$QDISC")"
 		# shellcheck disable=SC2086
 		if ! out=$("$TC" qdisc replace dev "$DEV" root "$(tc_kind "$QDISC")" $ARGS 2>&1); then
 			log "echec de tc qdisc replace : $out"
-			rm -f "$STATE" 2> /dev/null
+			if [ "$had_owner" = 1 ]; then
+				printf '%s\n' "$old_owner" > "$OWNER" 2> /dev/null
+				chmod 600 "$OWNER" 2> /dev/null
+			else
+				rm -f "$OWNER" 2> /dev/null
+			fi
+			if [ "$had_state" = 1 ]; then
+				printf '%s\n' "$old_state" > "$STATE" 2> /dev/null
+			else
+				rm -f "$STATE" 2> /dev/null
+			fi
 			return 1
 		fi
 		cur=$(current_qdisc)
@@ -1149,12 +1252,16 @@ do_start() {
 		"qdisc $(tc_kind "$QDISC") "*) ;;
 		*)
 			log "verification echouee, qdisc racine de $DEV : '$cur'"
-			"$TC" qdisc del dev "$DEV" root 2> /dev/null &&
+			if "$TC" qdisc del dev "$DEV" root 2> /dev/null; then
 				log "qdisc retire : un start rate ne laisse rien en place"
-			rm -f "$STATE" 2> /dev/null
+				rm -f "$STATE" "$OWNER" 2> /dev/null
+			else
+				log "echec de suppression du qdisc apres verification ratee"
+			fi
 			return 1
 			;;
 		esac
+		write_owner "$(tc_kind "$QDISC")" "$cur"
 		printf '%s\n%s\n' "$stamp" "$cur" > "$STATE" 2> /dev/null
 	fi
 	apply_wnd || {
@@ -1190,39 +1297,203 @@ do_start() {
 }
 
 do_stop() {
-	local cur
+	local cur kind curkind removed=0 cleanup_ecn=0
 	load_config
 	is_ifname "$DEV" || { log "device invalide : '$DEV'"; return 1; }
 	if [ ! -d "$SYSNET/$DEV" ]; then
 		log "interface $DEV absente, rien a supprimer"
-		rm -f "$STATE" 2> /dev/null
 		return 0
 	fi
 	cur=$(current_qdisc)
-	case "$cur" in
-	"qdisc $(tc_kind "$QDISC") "*)
-		"$TC" qdisc del dev "$DEV" root && log "qdisc racine supprime sur $DEV"
-		;;
-	*)
-		log "pas de qdisc $(tc_kind "$QDISC") racine sur $DEV, rien a supprimer"
-		;;
-	esac
-	rm -f "$STATE" 2> /dev/null
-	# The clamp is a module parameter: only disarm what this service may have
-	# armed (cake-wnd, or a cake_mq root still present). Un stop avec un autre
-	# qdisc laisse le parametre tel quel.
-	case "$cur" in
-	"qdisc cake_mq "*|"qdisc cake "*)
-		if [ -e "$WND_PARAM" ] &&
-			{ [ "$QDISC" = cake-wnd ] || [ "$(tc_kind "$QDISC")" = cake_mq ]; }; then
-			printf '0' > "$WND_PARAM" 2> /dev/null && log "wnd_clamp=0"
+	kind=$(tc_kind "$QDISC")
+	curkind=$(root_kind_of "$cur")
+	# L'appartenance se juge sur le root LIVE (OWNER/STATE), pas sur le kind
+	# de la config courante : changer qdisc dans l'UCI avant stop supprime
+	# bien notre ancien root. Un root etranger n'est ni supprime ni nettoye.
+	if [ -z "$curkind" ]; then
+		log "pas de qdisc racine sur $DEV, rien a supprimer"
+		cleanup_ecn=1
+	elif ours_root "$curkind" "$cur"; then
+		if "$TC" qdisc del dev "$DEV" root 2> /dev/null; then
+			log "qdisc racine supprime sur $DEV ($curkind)"
+			removed=1
+			cleanup_ecn=1
+		else
+			log "echec de suppression du qdisc racine $curkind sur $DEV"
+			return 1
 		fi
-		;;
-	esac
+	elif foreign_root "$curkind" "$cur"; then
+		log "qdisc racine $curkind sur $DEV non pose par $NAME : non supprime"
+	else
+		log "pas de qdisc $kind racine sur $DEV, rien a supprimer"
+	fi
+	# Marqueurs : retires seulement si le root a ete supprime ou est absent ;
+	# laisses tels quels sinon (un root etranger reste etranger).
+	if [ "$removed" = 1 ] || [ -z "$curkind" ]; then
+		rm -f "$STATE" "$OWNER" 2> /dev/null
+	fi
+	# The clamp is a module parameter: only disarm what this service may have
+	# armed (cake-wnd, or a cake_mq root it just removed). Un stop sur un
+	# root etranger laisse le parametre tel quel.
+	if [ "$removed" = 1 ]; then
+		case "$cur" in
+		"qdisc cake_mq "*|"qdisc cake "*)
+			if [ -e "$WND_PARAM" ] &&
+				{ [ "$QDISC" = cake-wnd ] || [ "$curkind" = cake_mq ]; }; then
+				printf '0' > "$WND_PARAM" 2> /dev/null && log "wnd_clamp=0"
+			fi
+			;;
+		esac
+	fi
 	# Un sens n'a pose de filtres ECN que s'il etait configure a clear : ne
-	# retirer que ceux-la (prio 1/2 de $DEV appartiennent au service).
-	[ "$ECN_EG" = clear ] && ecn_del_filters egress
-	[ "$ECN_IG" = clear ] && ecn_del_filters ingress
+	# retirer que ceux-la (prio 1/2 de $DEV appartiennent au service), et
+	# seulement si aucun root etranger n'a ete laisse en place.
+	if [ "$cleanup_ecn" = 1 ]; then
+		[ "$ECN_EG" = clear ] && ecn_del_filters egress
+		[ "$ECN_IG" = clear ] && ecn_del_filters ingress
+	fi
+	return 0
+}
+
+# --- snapshot / undo : sauvegarde ciblee avant modification ---------------
+# snapshot ecrit dans $BKDIR la config effective de qos-mt6000, de qosmark
+# (uci show) et les options flow_offloading* de firewall (liste blanche).
+# undo restaure les cles sauvegardees et SUPPRIME les options ajoutees depuis
+# dans ces deux configs ; les autres cles (qdma-autorate, etc.) ne sont pas
+# touchees. uci show ne rend pas les commentaires : seules les valeurs sont
+# restaurees.
+bk_option_keys() {
+	# cles d'options (cfg.section.option=...) d'une sortie uci show
+	sed -n 's/^\([^=.]*\.[^=.]*\.[^=.]*\)=.*/\1/p' "$1" | sort -u
+}
+
+bk_section_keys() {
+	# cles de sections (cfg.section=type) d'une sortie uci show
+	sed -n 's/^\([^=.]*\.[^=.]*\)=.*/\1/p' "$1" | sort -u
+}
+
+bk_has_key() {
+	# $1 = cle exacte, $2 = fichier de cles (une par ligne)
+	awk -v k="$1" '$0 == k { f = 1 } END { exit !f }' "$2"
+}
+
+bk_clean() {
+	rm -f "$BKDIR/keys.tmp" "$BKDIR/cur.tmp" "$BKDIR/curkeys.tmp" \
+		"$BKDIR/vals.tmp" "$BKDIR/secs.tmp" "$BKDIR/cursecs.tmp" 2> /dev/null
+}
+
+do_snapshot() {
+	local cfg k v tmp
+	umask 077
+	mkdir -p "$BKDIR" 2> /dev/null || { log "snapshot : $BKDIR impossible a creer"; return 1; }
+	chmod 700 "$BKDIR" 2> /dev/null
+	# Ecrire tous les .new d'abord, puis renommer : un echec au milieu ne
+	# laisse pas une sauvegarde mixte (ancien + nouveau).
+	for cfg in $BK_CONFIGS; do
+		tmp="$BKDIR/$cfg.uci.new"
+		if ! "$UCI" -q show "$cfg" > "$tmp" 2> /dev/null; then
+			rm -f "$tmp" "$BKDIR"/*.new 2> /dev/null
+			log "snapshot : $cfg illisible, sauvegarde abandonnee"
+			return 1
+		fi
+	done
+	tmp="$BKDIR/firewall.keys.new"
+	: > "$tmp" 2> /dev/null || { rm -f "$BKDIR"/*.new 2> /dev/null; return 1; }
+	for k in $BK_FW_KEYS; do
+		v=$("$UCI" -q get "firewall.@defaults[0].$k" 2> /dev/null) || v=
+		printf '%s=%s\n' "$k" "$(printf '%s' "$v" | tr '\n' ' ')" >> "$tmp"
+	done
+	for cfg in $BK_CONFIGS; do
+		mv -f "$BKDIR/$cfg.uci.new" "$BKDIR/$cfg.uci" ||
+			{ rm -f "$BKDIR"/*.new 2> /dev/null; log "snapshot : ecriture $cfg impossible"; return 1; }
+		chmod 600 "$BKDIR/$cfg.uci" 2> /dev/null
+	done
+	mv -f "$tmp" "$BKDIR/firewall.keys" || { rm -f "$tmp"; log "snapshot : ecriture firewall impossible"; return 1; }
+	chmod 600 "$BKDIR/firewall.keys" 2> /dev/null
+	date '+%Y-%m-%d %H:%M:%S' > "$BKDIR/date" 2> /dev/null
+	chmod 600 "$BKDIR/date" 2> /dev/null
+	log "snapshot ecrit dans $BKDIR"
+	return 0
+}
+
+do_undo() {
+	local cfg snap k val st nvals mode
+	umask 077
+	[ -s "$BKDIR/qos-mt6000.uci" ] || { log "undo : aucune sauvegarde dans $BKDIR"; return 1; }
+	trap 'bk_clean; rmdir "$LOCKDIR" 2> /dev/null' EXIT INT TERM
+	for cfg in $BK_CONFIGS; do
+		snap="$BKDIR/$cfg.uci"
+		[ -f "$snap" ] || continue
+		bk_option_keys "$snap" > "$BKDIR/keys.tmp"
+		if [ "$cfg" = qos-mt6000 ] && [ ! -s "$BKDIR/keys.tmp" ]; then
+			log "undo : sauvegarde qos-mt6000 vide ou illisible, abandon"
+			return 1
+		fi
+		if ! "$UCI" -q show "$cfg" > "$BKDIR/cur.tmp" 2> /dev/null; then
+			log "undo : $cfg illisible, restauration abandonnee"
+			return 1
+		fi
+		bk_section_keys "$snap" > "$BKDIR/secs.tmp"
+		bk_section_keys "$BKDIR/cur.tmp" > "$BKDIR/cursecs.tmp"
+		# Sections ajoutees apres le snapshot : les supprimer (une section
+		# qosmark 'rule' vide ferait echouer le service). Anonymes (@rule[N]) :
+		# index instables, ignorees et signalees.
+		while IFS= read -r k; do
+			[ -n "$k" ] || continue
+			case "$k" in *@*) continue ;; esac
+			bk_has_key "$k" "$BKDIR/secs.tmp" || "$UCI" -q delete "$k" 2> /dev/null
+		done < "$BKDIR/cursecs.tmp"
+		# Sections supprimees depuis le snapshot : les recreer (key=type).
+		while IFS= read -r k; do
+			[ -n "$k" ] || continue
+			case "$k" in
+			*@*) log "undo : section anonyme $k ignoree"; continue ;;
+			esac
+			if ! bk_has_key "$k" "$BKDIR/cursecs.tmp"; then
+				st=$(awk -F= -v k="$k" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$snap")
+				"$UCI" -q set "$k=$st" || { log "undo : section $k impossible a recreer"; return 1; }
+			fi
+		done < "$BKDIR/secs.tmp"
+		bk_option_keys "$BKDIR/cur.tmp" > "$BKDIR/curkeys.tmp"
+		# Options presentes aujourd'hui mais absentes de la sauvegarde :
+		# retirer (une option ajoutee apres le snapshot ne doit pas survivre).
+		while IFS= read -r k; do
+			[ -n "$k" ] || continue
+			case "$k" in *@*) continue ;; esac
+			bk_has_key "$k" "$BKDIR/keys.tmp" || "$UCI" -q delete "$k" 2> /dev/null
+		done < "$BKDIR/curkeys.tmp"
+		# Restaurer chaque option sauvegardee. Plusieurs lignes = liste UCI :
+		# uci set remplace l'option, add_list ajoute une valeur.
+		while IFS= read -r k; do
+			[ -n "$k" ] || continue
+			case "$k" in
+			*@*) log "undo : option anonyme $k ignoree"; continue ;;
+			esac
+			"$UCI" -q delete "$k" 2> /dev/null
+			awk -F= -v k="$k" '$1 == k { sub(/^[^=]*=/, ""); print }' "$snap" > "$BKDIR/vals.tmp"
+			nvals=$(wc -l < "$BKDIR/vals.tmp" 2> /dev/null | tr -d ' ')
+			if [ "${nvals:-0}" -gt 1 ]; then mode=add_list; else mode=set; fi
+			while IFS= read -r val; do
+				case "$val" in
+				\'*\') val=${val#\'}; val=${val%\'} ;;
+				esac
+				"$UCI" -q "$mode" "$k=$val" || { log "undo : $mode $k en echec"; return 1; }
+			done < "$BKDIR/vals.tmp"
+		done < "$BKDIR/keys.tmp"
+		"$UCI" commit "$cfg" 2> /dev/null || { log "undo : commit $cfg en echec"; return 1; }
+	done
+	if [ -f "$BKDIR/firewall.keys" ]; then
+		while IFS='=' read -r k val; do
+			[ -n "$k" ] || continue
+			if [ -n "$val" ]; then
+				"$UCI" -q set "firewall.@defaults[0].$k=$val" || { log "undo : set firewall $k en echec"; return 1; }
+			else
+				"$UCI" -q delete "firewall.@defaults[0].$k" 2> /dev/null
+			fi
+		done < "$BKDIR/firewall.keys"
+		"$UCI" commit firewall 2> /dev/null || { log "undo : commit firewall en echec"; return 1; }
+	fi
+	log "undo : configuration restauree depuis $BKDIR"
 	return 0
 }
 
@@ -1971,7 +2242,7 @@ do_dscp() {
 }
 
 usage() {
-	echo "usage : $0 start | stop | check | status | stats | chain | dscp | wifi" >&2
+	echo "usage : $0 start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo" >&2
 }
 
 case "$1" in
@@ -2010,6 +2281,14 @@ wifi)
 	[ "$ENABLED" = 1 ] || exit 0
 	validate_wifi || exit 1
 	apply_wifi
+	exit $?
+	;;
+snapshot)
+	lock && do_snapshot
+	exit $?
+	;;
+undo)
+	lock && do_undo
 	exit $?
 	;;
 *)

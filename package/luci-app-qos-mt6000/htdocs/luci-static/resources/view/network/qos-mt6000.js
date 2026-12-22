@@ -1070,11 +1070,40 @@ return view.extend({
 			});
 		}, 5);
 
+		var bkMsg = E('pre', { 'style': 'overflow:auto' }, '');
+		var bkSnapBtn, bkUndoBtn;
+		function bkBusy(v) {
+			bkSnapBtn.disabled = v;
+			bkUndoBtn.disabled = v;
+		}
+		function runBk(verb) {
+			bkBusy(true);
+			bkMsg.textContent = _('Running...');
+			var done = function(txt) {
+				bkBusy(false);
+				bkMsg.textContent = txt;
+			};
+			return fs.exec_direct(SCRIPT, [ verb ]).then(function(out) {
+				done((out && out.trim()) || _('Done.'));
+			}, function(e) {
+				done((e && e.message) || String(e));
+			});
+		}
+		bkSnapBtn = E('button', { 'class': 'btn cbi-button cbi-button-action', 'click': function() { return runBk('snapshot'); } }, _('Backup configuration'));
+		bkUndoBtn = E('button', { 'class': 'btn cbi-button cbi-button-reset', 'click': function() {
+			if (!window.confirm(_('Restore the last backup? The saved options of qos-mt6000, qosmark and the flowtable gate will be put back, and options added since will be removed.')))
+				return;
+			return runBk('undo');
+		} }, _('Restore last backup'));
+		var bkButtons = E('div', { 'class': 'cbi-page-actions' }, [ bkSnapBtn, ' ', bkUndoBtn ]);
+
 		return Promise.all([ m.render(), m2.render(), m3.render(), L.resolveDefault(m4.render(), null) ]).then(function(nodes) {
 			var all = [ nodes[0], nodes[2] ];
 			if (nodes[3])
 				all.push(nodes[3]);
 			all.push(nodes[1], liveNode,
+				E('h3', {}, _('Backup / restore')),
+				bkButtons, bkMsg,
 				E('h3', {}, _('Status')),
 				E('pre', { 'style': 'overflow:auto' }, (status && status.trim()) || _('No status available.')));
 			return E('div', {}, all);
