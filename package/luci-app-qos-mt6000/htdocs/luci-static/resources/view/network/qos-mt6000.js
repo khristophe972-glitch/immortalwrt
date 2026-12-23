@@ -193,18 +193,22 @@ return view.extend({
 			_('Network device that carries the qdisc (the WAN port).'));
 		o.datatype = 'netdevname';
 		o.placeholder = 'eth1';
+		o.default = 'eth1';
 		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.Value, 'trigger_iface', _('Trigger interface'),
 			_('The configuration is applied again when this interface comes up.'));
 		o.datatype = 'uciname';
 		o.placeholder = 'wan';
+		o.default = 'wan';
+		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.ListValue, 'qdisc', _('Qdisc'));
 		o.value('cake_mq', _('cake_mq (one instance per queue)'));
 		o.value('cake', _('cake (single instance)'));
 		o.value('cake-wnd', _('cake_mq with the TCP window clamp (cake-wnd)'));
 		o.default = 'cake-wnd';
+		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.ListValue, 'qdma_tx_dim', _('QDMA TX moderation'),
 			_('Layout of QDMA\'s delay interrupt register: off keeps the in-tree one, on writes it as upstream. ' +
@@ -212,6 +216,7 @@ return view.extend({
 		o.value('0', _('off (in-tree layout)'));
 		o.value('1', _('on (as upstream)'));
 		o.default = '1';
+		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.ListValue, 'rx_dim_per_ring', _('QDMA RX moderation'),
 			_('Adaptive RX interrupt moderation: off keeps one setting for all RX rings, ' +
@@ -220,10 +225,12 @@ return view.extend({
 		o.value('0', _('off (one DIM for all RX rings)'));
 		o.value('1', _('on (one DIM per RX ring)'));
 		o.default = '1';
+		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.Value, 'bandwidth', _('Bandwidth'),
 			_('Shaper rate with its unit, for example 850Mbit, or "unlimited".'));
 		o.placeholder = '850Mbit';
+		o.default = '850Mbit';
 		o.rmempty = false;
 		o.validate = validateRate;
 
@@ -234,6 +241,7 @@ return view.extend({
 		o.value('diffserv4', _('diffserv4 (4 tins)'));
 		o.value('diffserv8', _('diffserv8 (8 tins)'));
 		o.default = 'diffserv4';
+		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.ListValue, 'flow_isolation', _('Flow isolation'));
 		o.value('triple-isolate', 'triple-isolate');
@@ -245,6 +253,7 @@ return view.extend({
 		o.value('flows', 'flows');
 		o.value('flowblind', 'flowblind');
 		o.default = 'dual-srchost';
+		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.Flag, 'nat', _('NAT lookup'),
 			_('Look up the pre-NAT addresses in conntrack for flow isolation.'));
@@ -277,6 +286,7 @@ return view.extend({
 		o.value('ack-filter', 'ack-filter');
 		o.value('ack-filter-aggressive', 'ack-filter-aggressive');
 		o.default = 'ack-filter';
+		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.Flag, 'split_gso', _('Split GSO'),
 			_('Split GSO super-packets so that each flow is shaped by real packets.'));
@@ -288,6 +298,7 @@ return view.extend({
 			  '(metro 10ms, regional 30ms, internet 100ms). It should cover the RTT of the flows ' +
 			  'that must keep their full throughput.'));
 		o.placeholder = '10ms';
+		o.default = '10ms';
 		o.rmempty = false;
 		o.validate = validateRtt;
 
@@ -296,15 +307,18 @@ return view.extend({
 		o.value('ptm', _('PTM (VDSL2)'));
 		o.value('atm', _('ATM'));
 		o.default = 'noatm';
+		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.Value, 'overhead', _('Overhead (bytes)'),
 			_('Per-packet overhead added by the link layer.'));
 		o.placeholder = '18';
+		o.default = '18';
 		o.rmempty = false;
 		o.validate = validateRange(-64, 256, _('Overhead'));
 
 		o = s.taboption('qdisc', form.Value, 'mpu', _('Minimum packet unit (bytes)'));
 		o.placeholder = '64';
+		o.default = '64';
 		o.rmempty = false;
 		o.validate = validateRange(0, 256, _('MPU'));
 
@@ -344,7 +358,7 @@ return view.extend({
 		o.value('0', _('Off'));
 		o.value('1', _('On'));
 		o.default = '1';
-		o.optional = true;
+		o.rmempty = false;
 
 		o = s.taboption('tuning', form.Value, 'tin_hold', _('Tin hold (sync periods)'),
 			_('How many sync periods a tin stays active on an instance after its last packet.'));
@@ -364,7 +378,7 @@ return view.extend({
 		o.value('1', _('v1: reserve the headroom of the light instances'));
 		o.value('2', _('v2: never below the equal share'));
 		o.default = '2';
-		o.optional = true;
+		o.rmempty = false;
 
 		o = s.taboption('tuning', form.Value, 'ewma_shift', _('Served rate smoothing shift'),
 			_('Smoothing of the served rate, as a power of two. 1 to 8.'));
@@ -396,7 +410,7 @@ return view.extend({
 		o.value('0', _('Off: equal share'));
 		o.value('1', _('On: weighted by bulk flows'));
 		o.default = '1';
-		o.optional = true;
+		o.rmempty = false;
 
 		o = s.taboption('tuning', form.Value, 'wnd_min_bytes', _('Window clamp floor (bytes)'),
 			_('Module parameter wnd_min_bytes (999-723, global to sch_cake): the TCP window clamp ' +
@@ -439,7 +453,7 @@ return view.extend({
 		o.value('0', _('Off'));
 		o.value('1', _('On'));
 		o.default = '1';
-		o.optional = true;
+		o.rmempty = false;
 		o = s.taboption('tuning', form.ListValue, 'rtt_track', _('RTT tracking'),
 			_('Module parameter rtt_track (999-741, global to sch_cake): follow each TCP ' +
 			  'connection\'s WAN and LAN round trips for rtt_conns/rtt_stats. An estimate ' +
@@ -447,7 +461,7 @@ return view.extend({
 		o.value('0', _('Off'));
 		o.value('1', _('On'));
 		o.default = '1';
-		o.optional = true;
+		o.rmempty = false;
 
 		o = s.taboption('tuning', form.Value, 'rtt_wan', _('WAN devices for RTT tracking'),
 			_('Module parameter rtt_wan (999-741, global to sch_cake): up to four WAN device names, ' +
@@ -673,11 +687,12 @@ return view.extend({
 			  'separated by commas. Empty: default 1,2,4,8.'));
 		o.datatype = 'string';
 		o.default = '1,2,4,8';
-		o.rmempty = false;
+		o.optional = true;
+		o.rmempty = true;
 		o.validate = function(section_id, value) {
-			if (value == null || value === '')
-				return _('Use hex masks between 1 and f, separated by commas.');
-			var parts = value.split(',');
+			if (value == null || value.trim() === '')
+				return true;
+			var parts = value.trim().split(',');
 			for (var i = 0; i < parts.length; i++) {
 				if (!/^[0-9a-fA-F]{1,2}$/.test(parts[i]) || parseInt(parts[i], 16) < 1 || parseInt(parts[i], 16) > 15)
 					return _('Use hex masks between 1 and f, separated by commas.');
@@ -690,16 +705,22 @@ return view.extend({
 			  'interface; changing it requires recreating ifb4eth1, which is not done automatically.'));
 		o.datatype = 'range(1,16)';
 		o.default = '16';
-		o.rmempty = false;
+		o.optional = true;
+		o.rmempty = true;
 
 		o = s.taboption('system', form.Value, 'sys_rps', _('RPS mask (RX queues)'),
 			_('Value written to rps_cpus of every RX queue of eth0, eth1, phy0-ap0 and phy1-ap0 ' +
 			  '(hex, 0 = RPS off). Empty: default 0.'));
 		o.datatype = 'string';
 		o.default = '0';
-		o.rmempty = false;
+		o.optional = true;
+		o.rmempty = true;
 		o.validate = function(section_id, value) {
-			if (!/^[0-9a-fA-F]{1,2}$/.test(value || '') || parseInt(value, 16) > 15)
+			if (value == null || value === '')
+				return true;
+			if (value !== value.trim())
+				return _('No leading or trailing spaces.');
+			if (!/^[0-9a-fA-F]{1,2}$/.test(value) || parseInt(value, 16) > 15)
 				return _('Use a hex mask between 0 and f.');
 			return true;
 		};
@@ -711,10 +732,11 @@ return view.extend({
 		o.rows = 2;
 		o.monospace = true;
 		o.default = '119:2 120:4 121:4 122:8 123:8 128:1 137:6';
-		o.rmempty = false;
+		o.optional = true;
+		o.rmempty = true;
 		o.validate = function(section_id, value) {
 			if (value == null || value.trim() === '')
-				return _('Use irq:mask pairs such as 119:2 (mask between 1 and f).');
+				return true;
 			var parts = value.trim().split(/\s+/);
 			for (var i = 0; i < parts.length; i++) {
 				var m = /^([0-9]{1,4}):([0-9a-fA-F]{1,2})$/.exec(parts[i]);
@@ -728,32 +750,48 @@ return view.extend({
 			_('Comma separated CPUs (0-3) assigned round-robin to the napi/phy0-0 threads. ' +
 			  'Empty: default 0,2,3.'));
 		o.default = '0,2,3';
-		o.rmempty = false;
+		o.optional = true;
+		o.rmempty = true;
 		o.validate = function(section_id, value) {
-			return /^[0-3](,[0-3])*$/.test(value || '') ? true : _('Use CPUs 0-3 separated by commas.');
+			if (value == null || value === '')
+				return true;
+			if (value !== value.trim())
+				return _('No leading or trailing spaces.');
+			return /^[0-3](,[0-3])*$/.test(value) ? true : _('Use CPUs 0-3 separated by commas.');
 		};
 
 		o = s.taboption('system', form.Value, 'sys_napi_mtketh', _('napi/mtk_eth-0 CPUs'),
 			_('CPU set (cpuset, e.g. 0-3 or 0,1) for the napi/mtk_eth-0 threads. Empty: default 0-3.'));
 		o.default = '0-3';
-		o.rmempty = false;
+		o.optional = true;
+		o.rmempty = true;
 		o.validate = function(section_id, value) {
-			return /^[0-3](-[0-3])?(,[0-3](-[0-3])?)*$/.test(value || '') ? true : _('Use a cpuset such as 0-3 or 0,1.');
+			if (value == null || value === '')
+				return true;
+			if (value !== value.trim())
+				return _('No leading or trailing spaces.');
+			return /^[0-3](-[0-3])?(,[0-3](-[0-3])?)*$/.test(value) ? true : _('Use a cpuset such as 0-3 or 0,1.');
 		};
 
 		o = s.taboption('system', form.Value, 'sys_mt76_tx_cpu', _('mt76-tx CPU'),
 			_('CPU (0-3) for the mt76-tx threads. Empty: default 1.'));
 		o.datatype = 'range(0,3)';
 		o.default = '1';
-		o.rmempty = false;
+		o.optional = true;
+		o.rmempty = true;
 
 		o = s.taboption('system', form.Value, 'sys_rss_hash', _('RSS hash type'),
 			_('MTK RSS hash type written to mtk_rss/hash_type as "<ipv4> <ipv6>" (0-7 each), ' +
 			  'e.g. 3 6. Also reapplied by the ifup hotplug. Empty: default 3 6.'));
 		o.default = '3 6';
-		o.rmempty = false;
+		o.optional = true;
+		o.rmempty = true;
 		o.validate = function(section_id, value) {
-			return /^[0-7] [0-7]$/.test(value || '') ? true : _('Use two values 0-7 separated by a space.');
+			if (value == null || value === '')
+				return true;
+			if (value !== value.trim())
+				return _('No leading or trailing spaces.');
+			return /^[0-7]\x20[0-7]$/.test(value) ? true : _('Use two values 0-7 separated by a space.');
 		};
 
 		o = s.taboption('system', form.ListValue, 'sys_egress_qm', _('eth1 egress queue steering'),
@@ -763,7 +801,8 @@ return view.extend({
 		for (var qm = 8; qm <= 15; qm++)
 			o.value(String(qm), _('TX queue %d').format(qm));
 		o.default = '12';
-		o.rmempty = false;
+		o.optional = true;
+		o.rmempty = true;
 
 		o = s.taboption('system', form.DummyValue, '_sys', _('System tuning (live)'),
 			_('Read-only view (snapshot taken when the page was loaded): live RSS hash, RPS, ' +
@@ -937,6 +976,7 @@ return view.extend({
 		o.value('tcp', _('tcp'));
 		o.value('udp', _('udp'));
 		o.default = 'any';
+		o.rmempty = false;
 
 		o = s4.option(form.Value, 'ports', _('Destination ports'),
 			_('Optional: one port or a range, for example 3074 or 3478-3481.'));
@@ -977,6 +1017,8 @@ return view.extend({
 		o.value('wired', _('Wired only'));
 		o.value('wifi', _('Wi-Fi only'));
 		o.value('wired wifi', _('Wired and Wi-Fi'));
+		o.default = 'wired';
+		o.rmempty = false;
 
 		o = s2.option(form.Value, 'wan_rate', _('WAN hardware cap (Mbit/s)'),
 			_('Cap of QDMA TX queue 1 (WAN/GMAC1) by the qdma_rl module: the only hardware pacing ' +
@@ -990,6 +1032,8 @@ return view.extend({
 			_('What the rate means: per queue, or shared by the queues of one scheduler.'));
 		o.value('queue', _('queue: each queue gets its own cap (the aggregate is N times it)'));
 		o.value('scheduler', _('scheduler: the queues share one cap (the aggregate is the rate)'));
+		o.default = 'scheduler';
+		o.rmempty = false;
 
 		o = s2.option(form.Value, 'queues', _('LAN queues'),
 			_('QDMA TX queues of the LAN ports, comma separated (DSA p0-p3, p5 = 3,4,5,6,8).'));
