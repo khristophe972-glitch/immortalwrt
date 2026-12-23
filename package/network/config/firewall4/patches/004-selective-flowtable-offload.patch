@@ -1,8 +1,8 @@
 From: khristophe972-glitch <khristophe972@gmail.com>
 Subject: [PATCH] firewall4: allow narrowing the flowtable offload selection
 
-Add opt-in defaults that restrict which flows are added to the hardware
-flowtable: DSCP 0 only, exclude flows whose conntrack mark matches a
+Add opt-in defaults that restrict which flows are added to the flowtable:
+DSCP 0 only, exclude flows whose conntrack mark matches a
 configured mask, and/or bulk flows only (per-direction byte count and
 average packet size, both directions). All options default to off, in
 which case the flows selected are unchanged.
@@ -12,10 +12,15 @@ that excludes SYN, FIN and RST packets (tcp flags & (syn | fin | rst) ==
 0), so a handshake or teardown segment never reaches the flow add
 expression.
 
-This keeps latency-sensitive flows in the netfilter path and therefore
-in cake_mq, while bulk traffic stays on the PPE. The DSCP condition is
-evaluated per packet; protecting a flow in both directions requires
-either marking both directions or using the conntrack mark mask.
+This keeps the selected flows in the netfilter slow path (where hooks
+such as qosmark run; 999-736 DSCP restore runs there too but also in the
+software flowtable fast path) and lets the others enter the flowtable
+fast path. Under HFO the fast path was the PPE and bypassed
+cake_mq; under SFO (the chosen regime) both paths traverse cake_mq, so
+the gate only selects slow netfilter vs software flowtable, not whether
+cake_mq sees the traffic. The DSCP condition is evaluated per packet;
+protecting a flow in both directions requires either marking both
+directions or using the conntrack mark mask.
 
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc

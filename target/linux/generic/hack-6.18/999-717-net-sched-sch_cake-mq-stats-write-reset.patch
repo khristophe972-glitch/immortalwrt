@@ -30,7 +30,7 @@ Not built, not flashed.
 
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -2239,9 +2239,14 @@
+@@ -2241,9 +2241,14 @@
  					if (tin_share) {
  						u32 i;
  
@@ -48,7 +48,7 @@ Not built, not flashed.
  					}
  				}
  
-@@ -3670,7 +3675,34 @@
+@@ -3672,7 +3677,34 @@
  
  	return 0;
  }
@@ -84,7 +84,7 @@ Not built, not flashed.
  
  static int __init cake_module_init(void)
  {
-@@ -3691,7 +3723,7 @@
+@@ -3693,7 +3725,7 @@
  				   &g_active_window_ns);
  		debugfs_create_u32("active_release", 0644, cake_mq_debugfs,
  				   &g_active_release);

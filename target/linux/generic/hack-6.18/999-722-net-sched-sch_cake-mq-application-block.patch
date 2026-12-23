@@ -51,7 +51,7 @@ Requires 999-718, 999-719 and 999-721. Not built, not flashed. Local port only.
 
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -2395,9 +2395,36 @@
+@@ -2397,9 +2397,36 @@
  			spin_unlock(&cfg->sync_lock);
  		}
 

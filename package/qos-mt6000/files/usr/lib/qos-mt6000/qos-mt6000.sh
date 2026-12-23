@@ -59,8 +59,9 @@ DSCP_PARAMS="dscp_learn dscp_restore dscp_restore_nf"
 # `stats` (config contre sysfs) et affiches par `status`. Les compteurs
 # wnd_* (0444) sont en lecture seule.
 SC_PARAM_DIR=${QOS_SC_PARAM_DIR:-/sys/module/sch_cake/parameters}
-SC_PARAMS="wnd_min_bytes wnd_hold_ms wake_slack_us ecn_fail_count l4s_ramp mq_bulk_ahead"
-SC_BOOLS="mq_bulk_ahead"
+SC_PARAMS="wnd_min_bytes wnd_hold_ms wake_slack_us ecn_fail_count l4s_ramp mq_bulk_ahead rtt_track rtt_wan rtt_interval rwnd_clamp"
+SC_BOOLS="mq_bulk_ahead rtt_track"
+SC_STRS="rtt_wan"
 SC_COUNTERS="wnd_flagged wnd_cuts wnd_raises wnd_clamped wnd_skip_noct wnd_skip_other wnd_skip_collide"
 # Chaine du descendant, posee par rc.local et qdma-autorate : qos-mt6000 en donne la
 # vue mais n'en est PAS le proprietaire (regle 10 : un seul ecrivain par objet).
@@ -346,6 +347,45 @@ is_sc_bool() {
 	return 1
 }
 
+is_sc_str() {
+	case " $SC_STRS " in
+	*" $1 "*) return 0 ;;
+	esac
+	return 1
+}
+
+# rtt_wan : jusqu'a 4 noms d'interfaces separes par des virgules (max 15
+# octets chacun, sous-ensemble strict des caracteres admis par dev_valid_name).
+is_devlist() {
+	local s=$1 rest name n=0
+	[ -n "$s" ] || return 1
+	[ "${#s}" -le 63 ] || return 1
+	case "$s" in
+	*[!A-Za-z0-9_.@,-]*) return 1 ;;
+	esac
+	while :; do
+		rest=${s#*,}
+		name=${s%%,*}
+		[ "${#name}" -ge 1 ] && [ "${#name}" -le 15 ] || return 1
+		case "$name" in .|..) return 1 ;; esac
+		n=$((n + 1))
+		[ "$n" -le 4 ] || return 1
+		[ "$rest" = "$s" ] && break
+		s=$rest
+	done
+	return 0
+}
+
+# Bornes des u32 propres aux parametres 999-741 (le setter noyau refuse
+# au-dela) ; les autres restent des u32 ordinaires.
+sc_uint_max() {
+	case "$1" in
+	rtt_interval) printf '1000' ;;
+	rwnd_clamp) printf '4' ;;
+	*) printf '4294967295' ;;
+	esac
+}
+
 # Un module_param uint du noyau accepte 0 a 4294967295 (UINT_MAX) ; au-dela
 # l'ecriture echouerait en -EINVAL apres le qdisc. Les zeros de tete sont
 # retires avant la comparaison de longueur (norm_uint).
@@ -369,18 +409,28 @@ uint_range() {
 }
 
 # Options UCI global.{wnd_min_bytes,wnd_hold_ms,wake_slack_us,ecn_fail_count,
-# l4s_ramp,mq_bulk_ahead} : vide = ne rien changer, sinon u32 (mq_bulk_ahead :
-# 0 ou 1), comme les options dscp_*.
+# l4s_ramp,mq_bulk_ahead,rtt_track,rtt_wan,rtt_interval,rwnd_clamp} : vide = ne
+# rien changer ; booleens 0/1, rtt_wan liste d'interfaces, le reste u32 borne
+# (rtt_interval 0..1000, rwnd_clamp 0..4), comme les options dscp_*.
 validate_sc() {
-	local k v err=0
+	local k v err=0 max
 	for k in $SC_PARAMS; do
 		v=$(cfg "$k")
 		[ -n "$v" ] || continue
 		if is_sc_bool "$k"; then
 			is_bool "$v" || { log "$k invalide : '$v' (0 ou 1)"; err=1; }
+		elif is_sc_str "$k"; then
+			is_devlist "$v" ||
+				{ log "$k invalide : '$v' (1 a 4 interfaces separees par des virgules)"; err=1; }
 		else
-			is_u32 "$v" ||
-				{ log "$k invalide : '$v' (entier de 0 a 4294967295)"; err=1; }
+			max=$(sc_uint_max "$k")
+			if [ "$max" = 4294967295 ]; then
+				is_u32 "$v" ||
+					{ log "$k invalide : '$v' (entier de 0 a 4294967295)"; err=1; }
+			else
+				uint_range "$v" 0 "$max" ||
+					{ log "$k invalide : '$v' (entier de 0 a $max)"; err=1; }
+			fi
 		fi
 	done
 	return "$err"
@@ -954,7 +1004,7 @@ apply_sc_params() {
 			log "$k=$v demande mais $p absent : ignore"
 			continue
 		fi
-		if ! is_sc_bool "$k"; then
+		if ! is_sc_bool "$k" && ! is_sc_str "$k"; then
 			v=$(norm_uint "$v")
 		fi
 		if ! { printf '%s' "$v" > "$p"; } 2> /dev/null; then
@@ -973,7 +1023,7 @@ sc_check_cmds() {
 		v=$(cfg "$k")
 		[ -n "$v" ] || continue
 		p=$(sc_param_path "$k")
-		is_sc_bool "$k" || v=$(norm_uint "$v")
+		is_sc_bool "$k" || is_sc_str "$k" || v=$(norm_uint "$v")
 		if [ ! -e "$p" ]; then
 			echo "# $k=$v demande mais $p absent : ignore"
 		elif [ ! -w "$p" ]; then
@@ -2141,7 +2191,7 @@ problem() {
 # ecrit, aucun debugfs ecrit, aucun verrou pris (une lecture pendant un start
 # peut voir l'instant d'avant ou d'apres, jamais un etat arme).
 do_stats() {
-	local root kind sep k v f st q actual exp ecn_eg ecn_ig p got bad qdma_wphy qdma_wlim wphys wpair wlo whi wthr
+	local root kind sep k v f st q actual exp ecn_eg ecn_ig p got bad qdma_wphy qdma_wlim wphys wpair wlo whi wthr max
 	local ifb_present=false ifb_up=false ifb_cake=false ifb_ingress=false ifb_clsact=false mirred=false
 	load_config
 	PROBLEMS=
@@ -2296,8 +2346,12 @@ do_stats() {
 		printf '%s%s:' "$sep" "$(json_string "$k")"
 		if [ -r "$f" ]; then
 			v=$(cat "$f" 2> /dev/null)
-			if is_sc_bool "$k"; then v=$(norm_bool "$v"); else v=$(norm_uint "$v"); fi
-			json_uint_or_null "$v"
+			if is_sc_str "$k"; then
+				json_string "$v"
+			else
+				if is_sc_bool "$k"; then v=$(norm_bool "$v"); else v=$(norm_uint "$v"); fi
+				json_uint_or_null "$v"
+			fi
 		else
 			printf 'null'
 		fi
@@ -2543,9 +2597,21 @@ do_stats() {
 					problem "$k: valeur invalide '$v' (0 ou 1)"
 					continue
 				fi
-			elif ! is_u32 "$v"; then
-				problem "$k: valeur invalide '$v' (entier de 0 a 4294967295)"
-				continue
+			elif is_sc_str "$k"; then
+				if ! is_devlist "$v"; then
+					problem "$k: valeur invalide '$v' (1 a 4 interfaces separees par des virgules)"
+					continue
+				fi
+			else
+				max=$(sc_uint_max "$k")
+				if ! uint_range "$v" 0 "$max"; then
+					if [ "$max" = 4294967295 ]; then
+						problem "$k: valeur invalide '$v' (entier de 0 a 4294967295)"
+					else
+						problem "$k: valeur invalide '$v' (entier de 0 a $max)"
+					fi
+					continue
+				fi
 			fi
 			p=$(sc_param_path "$k")
 			if [ ! -r "$p" ]; then
@@ -2556,6 +2622,9 @@ do_stats() {
 			if is_sc_bool "$k"; then
 				exp=$(norm_bool "$v")
 				got=$(norm_bool "$actual")
+			elif is_sc_str "$k"; then
+				exp="$v"
+				got="$actual"
 			else
 				exp=$(norm_uint "$v")
 				got=$(norm_uint "$actual")

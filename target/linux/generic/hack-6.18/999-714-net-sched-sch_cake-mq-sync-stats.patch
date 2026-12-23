@@ -90,7 +90,7 @@ Not built, not flashed.
  };
  
  enum {
-@@ -2101,6 +2126,55 @@
+@@ -2103,6 +2128,55 @@
  					num_active_qs = active_queues - min(drop, g_active_release);
  				}
  
@@ -146,7 +146,7 @@ Not built, not flashed.
  				WRITE_ONCE(cfg->shared_last_checked, now);
  				WRITE_ONCE(cfg->shared_active_queues, num_active_qs);
  				active_queues = num_active_qs;
-@@ -2302,6 +2376,7 @@
+@@ -2304,6 +2378,7 @@
  		if (q->config->rate_flags & CAKE_FLAG_INGRESS) {
  			len = cake_advance_shaper(q, b, skb,
  						  now, true);
@@ -154,7 +154,7 @@ Not built, not flashed.
  			flow->deficit -= len;
  			b->tin_deficit -= len;
  		}
-@@ -2329,6 +2404,7 @@
+@@ -2331,6 +2406,7 @@
  			     delay < b->base_delay ? 2 : 8));
  
  	len = cake_advance_shaper(q, b, skb, now, false);
@@ -162,7 +162,7 @@ Not built, not flashed.
  	flow->deficit -= len;
  	b->tin_deficit -= len;
  
-@@ -3426,6 +3502,29 @@
+@@ -3428,6 +3504,29 @@
  };
  MODULE_ALIAS_NET_SCH("cake_mq");
  
@@ -192,7 +192,7 @@ Not built, not flashed.
  static int __init cake_module_init(void)
  {
  	int ret;
-@@ -3445,6 +3544,8 @@
+@@ -3447,6 +3546,8 @@
  				   &g_active_window_ns);
  		debugfs_create_u32("active_release", 0644, cake_mq_debugfs,
  				   &g_active_release);

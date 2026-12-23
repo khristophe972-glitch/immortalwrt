@@ -23,11 +23,14 @@ interval until it reaches the advertised window. Off by default: wnd_clamp=0
 leaves cake byte-for-byte identical to stock, so this patch is inert until
 asked for.
 
-No effect on this box as configured: no CAKE instance drops (ifb4eth1 is
-capped at 5Gbit, above the ~2.3Gbit the line delivers; eth0 is unlimited)
-and the actual limiter is the QDMA hardware scheduler, invisible to CAKE.
-Arming it means giving an ingress cake a rate below the line -- see the
-qos-mt6000 qdisc option.
+No effect without drops: when written ifb4eth1 was capped at 5Gbit (it is
+now 2500 Mbit, 20/12/2026), only ~9 % above the ~2.3Gbit line; eth0 is
+unlimited.
+Under SFO the root cake_mq is nowash and sees the forwarded upload, while
+ifb4eth1 only receives the selective mirred flows (catch-all removed
+19/12); the QDMA scheduler is still the hardware limiter on the LAN
+path. Arming the clamp means giving an ingress cake a rate below the
+line -- see the qos-mt6000 qdisc option.
 
 --- a/net/sched/sch_cake.c	2026-11-25 03:35:47.050941496 +0100
 +++ b/net/sched/sch_cake.c	2026-11-25 03:35:47.055412443 +0100
@@ -330,7 +333,7 @@ qos-mt6000 qdisc option.
  /* Cake has several subtle multiple bit settings. In these cases you
   *  would be matching triple isolate mode as well.
   */
-@@ -1893,6 +2178,12 @@
+@@ -1895,6 +2180,12 @@
  	struct cake_flow *flow;
  	bool same_flow = false;
  
@@ -343,7 +346,7 @@ qos-mt6000 qdisc option.
  	/* choose flow to insert into */
  	idx = cake_classify(sch, &b, skb, q->config->flow_mode, &ret);
  	if (idx == 0) {
-@@ -2682,6 +2973,11 @@
+@@ -2684,6 +2975,11 @@
  		}
  		flow->dropped++;
  		WRITE_ONCE(b->tin_dropped, b->tin_dropped + 1);
@@ -355,7 +358,7 @@ qos-mt6000 qdisc option.
  		qdisc_tree_reduce_backlog(sch, 1, qdisc_pkt_len(skb));
  		qdisc_qstats_drop(sch);
  		kfree_skb_reason(skb, reason);
-@@ -2690,6 +2986,12 @@
+@@ -2692,6 +2988,12 @@
  	}
  
  	WRITE_ONCE(b->tin_ecn_mark, b->tin_ecn_mark + !!flow->cvars.ecn_marked);

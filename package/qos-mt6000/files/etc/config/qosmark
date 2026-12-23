@@ -22,7 +22,11 @@
 # 15/12 : le bulk des hotes .230/.231 reste CS0 (base + protect : l'hote
 # garde son bit hors flowtable) ; seuls les services temps reel sont
 # marques au-dessus (voix UDP 3478-3481, jeu 3074 et 27015-27030 TCP/UDP,
-# video UDP 5004-5005).
+# video UDP 5004-5005). En SFO (les deux chemins traversent cake_mq), ce
+# protect=1 sur base garde aussi le bulk CS0 sur le chemin netfilter lent
+# (cout CPU assume : qosmark s'y execute ; 999-736 restaure le DSCP y
+# compris sur le fast-path flowtable ; a reviser si un jour le gate ctmark
+# n'est plus utile, cf. audit bufferbloat 23/12).
 
 config global 'global'
 	option enabled '1'

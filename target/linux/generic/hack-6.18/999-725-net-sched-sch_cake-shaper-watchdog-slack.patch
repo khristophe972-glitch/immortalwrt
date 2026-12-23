@@ -41,7 +41,7 @@ time (qdisc_watchdog_schedule_ns()).
 
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -1881,6 +1881,39 @@
+@@ -2184,6 +2184,39 @@
  
  static void cake_reconfigure(struct Qdisc *sch);
  
@@ -81,7 +81,7 @@ time (qdisc_watchdog_schedule_ns()).
  static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
  			struct sk_buff **to_free)
  {
-@@ -1921,7 +1954,7 @@
+@@ -2230,7 +2263,7 @@
  					    ktime_to_ns(
  						   q->failsafe_next_packet));
  				sch->qstats.overlimits++;
@@ -90,7 +90,7 @@ time (qdisc_watchdog_schedule_ns()).
  			}
  		}
  	}
-@@ -2502,7 +2535,7 @@
+@@ -2822,7 +2855,7 @@
  		 */
  		WRITE_ONCE(q->rb_demand, 1);
  		sch->qstats.overlimits++;
@@ -99,7 +99,7 @@ time (qdisc_watchdog_schedule_ns()).
  		return NULL;
  	}
  
-@@ -2714,7 +2747,7 @@
+@@ -3045,7 +3078,7 @@
  		u64 next = min(ktime_to_ns(q->time_next_packet),
  			       ktime_to_ns(q->failsafe_next_packet));
  
@@ -108,7 +108,7 @@ time (qdisc_watchdog_schedule_ns()).
  	} else if (!sch->q.qlen) {
  		int i;
  
-@@ -2724,8 +2757,7 @@
+@@ -3055,8 +3088,7 @@
  					ktime_add_ns(now,
  						     q->tins[i].cparams.target);
  

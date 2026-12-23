@@ -28,7 +28,7 @@ host tables of 760-01 stay out): the threshold is reached sooner there.
 ---
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -2771,6 +2771,42 @@
+@@ -2773,6 +2773,42 @@
  	return NET_XMIT_SUCCESS;
  }
  
@@ -71,7 +71,7 @@ host tables of 760-01 stay out): the threshold is reached sooner there.
  static struct sk_buff *cake_dequeue_one(struct Qdisc *sch)
  {
  	struct cake_sched_data *q = qdisc_priv(sch);
-@@ -3138,8 +3174,15 @@
+@@ -3140,8 +3176,15 @@
  					/* rate 0 = tin non shappe : ne pas y tomber */
  					if (!thr)
  						continue;
@@ -88,7 +88,7 @@ host tables of 760-01 stay out): the threshold is reached sooner there.
  				}
  				cake_mq_set_shaper_rate(q, new_rate);
  
-@@ -3375,6 +3418,8 @@
+@@ -3377,6 +3420,8 @@
  			goto retry;
  	}
  
@@ -97,7 +97,7 @@ host tables of 760-01 stay out): the threshold is reached sooner there.
  	WRITE_ONCE(b->tin_ecn_mark, b->tin_ecn_mark + !!flow->cvars.ecn_marked);
  #if IS_ENABLED(CONFIG_NF_CONNTRACK)
  	if (READ_ONCE(wnd_clamp) &&
-@@ -3743,6 +3788,16 @@
+@@ -3745,6 +3790,16 @@
  		break;
  	}
  

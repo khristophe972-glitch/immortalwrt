@@ -37,7 +37,7 @@ CAKE_QUEUES heap in cake_drop().
 
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -321,6 +321,7 @@
+@@ -325,6 +325,7 @@
  	u64		rate_ns;
  	u16		rate_shft;
  	u16		overflow_timeout;
@@ -45,7 +45,7 @@ CAKE_QUEUES heap in cake_drop().
  	u16		tin_cnt;
  
  	/* resource tracking */
-@@ -1605,9 +1606,9 @@
+@@ -1906,9 +1907,9 @@
  
  static void cake_heapify(struct cake_sched_data *q, u16 i)
  {
@@ -57,7 +57,7 @@ CAKE_QUEUES heap in cake_drop().
  
  	while (m < a) {
  		u32 l = m + m + 1;
-@@ -1634,6 +1635,10 @@
+@@ -1935,6 +1936,10 @@
  		if (m != i) {
  			cake_heap_swap(q, i, m);
  			i = m;
@@ -68,7 +68,7 @@ CAKE_QUEUES heap in cake_drop().
  		} else {
  			break;
  		}
-@@ -1642,7 +1647,7 @@
+@@ -1943,7 +1948,7 @@
  
  static void cake_heapify_up(struct cake_sched_data *q, u16 i)
  {
@@ -77,7 +77,7 @@ CAKE_QUEUES heap in cake_drop().
  		u16 p = (i - 1) >> 1;
  		u32 ib = cake_heap_get_backlog(q, i);
  		u32 pb = cake_heap_get_backlog(q, p);
-@@ -1689,6 +1694,33 @@
+@@ -1990,6 +1995,33 @@
  	return len;
  }
  
@@ -111,7 +111,7 @@ CAKE_QUEUES heap in cake_drop().
  static unsigned int cake_drop(struct Qdisc *sch, struct sk_buff **to_free)
  {
  	struct cake_sched_data *q = qdisc_priv(sch);
-@@ -1698,12 +1730,11 @@
+@@ -1999,12 +2031,11 @@
  	struct cake_tin_data *b;
  	struct cake_flow *flow;
  	struct sk_buff *skb;
@@ -127,7 +127,7 @@ CAKE_QUEUES heap in cake_drop().
  	}
  	q->overflow_timeout = 65535;
  
-@@ -1716,9 +1747,23 @@
+@@ -2017,9 +2048,23 @@
  	flow = &b->flows[idx];
  	skb = dequeue_head(flow);
  	if (unlikely(!skb)) {
@@ -154,7 +154,7 @@ CAKE_QUEUES heap in cake_drop().
  	}
  
  	if (cobalt_queue_full(&flow->cvars, &b->cparams, now))
-@@ -3084,6 +3129,8 @@
+@@ -3415,6 +3460,8 @@
  	}
  
  	if (!rate_adjust) {

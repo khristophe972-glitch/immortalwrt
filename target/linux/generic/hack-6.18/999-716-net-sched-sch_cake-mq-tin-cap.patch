@@ -72,7 +72,7 @@ Not built, not flashed.
  
  static unsigned int cake_mq_queue_count(const struct net_device *dev)
  {
-@@ -2124,6 +2131,7 @@
+@@ -2126,6 +2133,7 @@
  		u32 tin_share = READ_ONCE(g_mq_tin_share);
  		u64 now_ns = ktime_to_ns(now);
  		u64 active_since = now_ns - min(now_ns, g_active_window_ns);
@@ -80,7 +80,7 @@ Not built, not flashed.
  
  		if (now - last_checked >= g_sync_time_ns &&
  		    spin_trylock(&cfg->sync_lock)) {
-@@ -2141,6 +2149,10 @@
+@@ -2143,6 +2151,10 @@
  			active_queues = cfg->shared_active_queues;
  
  			if (now - last_checked >= g_sync_time_ns) {
@@ -91,7 +91,7 @@ Not built, not flashed.
  				for (ntx = 0; ntx < cake_mq_queue_count(dev); ntx++) {
  					other_sch = rcu_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
  					other_priv = qdisc_priv(other_sch);
-@@ -2257,7 +2269,9 @@
+@@ -2259,7 +2271,9 @@
  				new_rate = div64_u64(cfg->rate_bps, active_queues);
  
  			if (tin_share && new_rate < cfg->rate_bps) {
@@ -102,7 +102,7 @@ Not built, not flashed.
  
  				/* seuils de tin sur le debit global, chacun divise
  				 * par le nombre d'instances qui portent ce tin ; le
-@@ -2268,17 +2282,44 @@
+@@ -2270,17 +2284,44 @@
  				for (i = 0; i < q->tin_cnt; i++) {
  					struct cake_tin_data *b = &q->tins[i];
  					u32 n = READ_ONCE(cfg->shared_tin_active[i]);
@@ -152,7 +152,7 @@ Not built, not flashed.
  			} else {
  				cake_configure_rates(sch, new_rate, true);
  			}
-@@ -3620,6 +3661,11 @@
+@@ -3622,6 +3663,11 @@
  			seq_printf(m, " %lld",
  				   (s64)atomic64_read(&st->tin_nact_sum[i]));
  		seq_puts(m, "\n");
@@ -164,7 +164,7 @@ Not built, not flashed.
  	}
  
  	return 0;
-@@ -3651,6 +3697,8 @@
+@@ -3653,6 +3699,8 @@
  				   &g_mq_tin_share);
  		debugfs_create_u32("tin_hold", 0644, cake_mq_debugfs,
  				   &g_mq_tin_hold);

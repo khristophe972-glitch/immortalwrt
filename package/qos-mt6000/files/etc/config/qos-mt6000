@@ -1,5 +1,5 @@
 # Qdisc racine du port WAN. Les valeurs par defaut reproduisent la
-# configuration validee du GL-MT6000 (04/10/2026).
+# configuration live validee du GL-MT6000 (23/12/2026).
 config global 'global'
 	option enabled '1'
 	option device 'eth1'
@@ -7,18 +7,18 @@ config global 'global'
 	# cake_mq | cake | cake-wnd. cake-wnd n'est pas une qdisc distincte :
 	# c'est cake_mq avec le parametre de module wnd_clamp=1 (clamp de la
 	# fenetre TCP des flux vus en file sur une instance ingress).
-	option qdisc 'cake_mq'
+	option qdisc 'cake-wnd'
 	# qdma_tx_dim (0/1) : agencement du registre de moderation QDMA (patch
 	# 999-2731). 0 = celui des patchs RSS (defaut), 1 = comme l'amont.
 	# Global au module mtk_eth, pas propre a eth1. Sans le patch, 0 est neutre
 	# et 1 est refuse explicitement.
-	option qdma_tx_dim '0'
+	option qdma_tx_dim '1'
 	# rx_dim_per_ring (0/1) : moderation RX adaptative par anneau RX (patch
 	# 999-9940). 0 = un seul DIM pour les 4 anneaux (defaut), 1 = un DIM
 	# par anneau, chacun n'ecrivant que son propre registre de delai.
 	# Global au module mtk_eth, pas propre a eth1. Sans le patch, 0 est neutre
 	# et 1 est refuse explicitement.
-	option rx_dim_per_ring '0'
+	option rx_dim_per_ring '1'
 	# Controle de propriete du root (portage QoS-Ex) : 1 = refuse de remplacer
 	# ou supprimer un qdisc racine pose par un autre outil ; 0 = ancien comportement.
 	option ownership_guard '1'
@@ -31,15 +31,16 @@ config global 'global'
 	option ownership_default_kinds 'none mq mqprio pfifo_fast fq_codel noqueue'
 	option bandwidth '850Mbit'
 	option diffserv 'diffserv4'
-	option flow_isolation 'triple-isolate'
+	option flow_isolation 'dual-srchost'
 	option nat '1'
-	option wash '1'
+	option wash '0'
 	option ack_filter 'ack-filter'
 	option split_gso '1'
-	option rtt '30ms'
+	option memlimit '32Mb'
+	option rtt '10ms'
 	option link_type 'noatm'
-	option overhead '38'
-	option mpu '84'
+	option overhead '18'
+	option mpu '64'
 	# ECN, par sens : 'keep' laisse cake marquer CE, 'clear' efface les bits
 	# ECN des paquets de ce sens (filtre clsact + pedit, avant le qdisc).
 	# IPv4 : DSCP conserve. IPv6 : Traffic Class conserve. Cout : chemin lent.
@@ -48,31 +49,31 @@ config global 'global'
 	# Reglages debugfs de cake_mq (series 999-711 a 722), ecrits apres le qdisc.
 	# Une option absente ou vide n'est pas ecrite.
 	option sync_time_ns '200000'
-	option active_window_ns '250000'
-	option active_release '1'
-	option active_hold '0'
-	option tin_share '0'
+	option active_window_ns '1000000'
+	option active_release '5'
+	option active_hold '8'
+	option tin_share '1'
 	option tin_hold '8'
-	option tin_cap '0'
+	option tin_cap '90'
 	# 0 = partage egal amont, 1 = rebalance v1, 2 = rebalance v2.
-	option rebalance '0'
+	option rebalance '2'
 	option ewma_shift '2'
 	option v1_headroom_shift '2'
 	option v1_sat_shift '3'
-	option v2_spare_pct '100'
+	option v2_spare_pct '50'
 	# 0 = part egale entre instances saturees (defaut amont), 1 = pondere
 	# par les flux bulk de chaque instance. Sans effet si rebalance = 0.
-	option flow_weight '0'
+	option flow_weight '1'
 	# Parametres noyau DSCP (953 + 999-733 + 999-736), ecrits par start.
 	# 0/1 ; option absente ou vide = reglage laisse tel quel. dscp_restore_nf
 	# n'existe qu'avec un noyau portant 999-736 (absent = ignore et journalise).
 	option dscp_learn '1'
 	option dscp_restore '1'
-	option dscp_restore_nf '0'
+	option dscp_restore_nf '1'
 	# Parametres de module sch_cake des patchs portes (globaux au module),
 	# ecrits par start quand l'option est posee ; option absente ou vide =
 	# valeur runtime laissee telle quelle. Les valeurs par defaut sont celles
-	# du noyau.
+	# de la config live du 23/12 (dont les quatre 999-741, defauts noyau inactifs : 0 / vide / 0 / 0).
 	# 999-723 cake-wnd : plancher du clamp (octets) et duree du drapeau (ms).
 	option wnd_min_bytes '5792'
 	option wnd_hold_ms '200'
@@ -85,20 +86,27 @@ config global 'global'
 	# 999-735 : cake_mq laisse passer les petits paquets Voice/Video au-dela
 	# d'un Bulk hold (0/1).
 	option mq_bulk_ahead '1'
+	# 999-741 : rtt_track/rtt_wan/rtt_interval/rwnd_clamp (globaux au module).
+	option rtt_track '1'
+	option rtt_wan 'eth1'
+	option rtt_interval '200'
+	option rwnd_clamp '1'
 	# Wi-Fi (onglet Wi-Fi, aussi applique par le hotplug ieee80211) : options
 	# absentes = rien n'est touche. wifi_aql : socle AQL sur tous les phy
 	# (sauf celui tenu par qdma-autorate.main.wifi_ac_limits) ; threshold :
 	# total radio (auto = high x 6/5, own = 24000, custom = _us) ; fq_* :
 	# aqm ; airtime_flags 0..3 ; data_tx_count : sends per frame (1..31,
 	# module mt76_connac_lib) ; vo_aggr : agregation VO (1/0, 9999-fs).
-	# Valeurs = production validee du GL-MT6000 (19/12/2026).
-	option wifi_aql 'default'
-	option wifi_aql_threshold 'auto'
-	option wifi_data_tx_count '7'
+	# Valeurs = config live du GL-MT6000 (23/12/2026).
+	option wifi_aql 'custom'
+	option wifi_aql_low '2000'
+	option wifi_aql_high '4000'
+	option wifi_aql_threshold 'own'
+	option wifi_data_tx_count '15'
 	option wifi_vo_aggr '1'
 	option wifi_fq_limit '4096'
 	option wifi_fq_memory_limit '33554432'
-	option wifi_fq_quantum '300'
+	option wifi_fq_quantum '1500'
 	option wifi_airtime_flags '3'
 
 # Reglages systeme (onglet « System » LuCI, action `qos-mt6000.sh system`,

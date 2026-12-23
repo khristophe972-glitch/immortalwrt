@@ -220,6 +220,10 @@ X
 	printf '8' > "$T/sc/ecn_fail_count"
 	printf '100' > "$T/sc/l4s_ramp"
 	printf 'Y' > "$T/sc/mq_bulk_ahead"
+	printf 'N' > "$T/sc/rtt_track"
+	printf 'eth1' > "$T/sc/rtt_wan"
+	printf '0' > "$T/sc/rtt_interval"
+	printf '0' > "$T/sc/rwnd_clamp"
 	for k in wnd_flagged wnd_cuts wnd_raises wnd_clamped wnd_skip_noct wnd_skip_other wnd_skip_collide; do
 		printf '0' > "$T/sc/$k"
 	done
@@ -1442,6 +1446,28 @@ expect_rc 0 "start avec les six parametres sch_cake reussit"
 teardown
 
 setup
+set_cfg rtt_track 1
+set_cfg rtt_wan eth1
+set_cfg rtt_interval 0200
+set_cfg rwnd_clamp 4
+run start
+expect_rc 0 "start avec les parametres rtt 999-741 reussit"
+[ "$(cat "$T/sc/rtt_track")" = 1 ] && ok "rtt_track=1 ecrit (0/1)" || ko "rtt_track : $(cat "$T/sc/rtt_track")"
+[ "$(cat "$T/sc/rtt_wan")" = eth1 ] && ok "rtt_wan=eth1 ecrit (chaine)" || ko "rtt_wan : $(cat "$T/sc/rtt_wan")"
+[ "$(cat "$T/sc/rtt_interval")" = 200 ] && ok "rtt_interval=0200 normalise en 200" || ko "rtt_interval : $(cat "$T/sc/rtt_interval")"
+[ "$(cat "$T/sc/rwnd_clamp")" = 4 ] && ok "rwnd_clamp=4 ecrit" || ko "rwnd_clamp : $(cat "$T/sc/rwnd_clamp")"
+run check
+expect_out "printf 'eth1' > $T/sc/rtt_wan" "check affiche l'ecriture de rtt_wan sans normalisation numerique"
+teardown
+
+setup
+set_cfg rtt_wan eth0,eth1
+run start
+expect_rc 0 "rtt_wan accepte une liste de deux interfaces"
+[ "$(cat "$T/sc/rtt_wan")" = eth0,eth1 ] && ok "rtt_wan liste ecrite" || ko "rtt_wan : $(cat "$T/sc/rtt_wan")"
+teardown
+
+setup
 set_cfg wnd_min_bytes 05792
 run start
 expect_rc 0 "wnd_min_bytes avec zero de tete accepte"
@@ -1459,7 +1485,7 @@ expect_rc 0 "start sans option sch_cake reussit"
 [ "$(cat "$T/sc/mq_bulk_ahead")" = N ] && ok "option absente : mq_bulk_ahead laisse intact" || ko "mq_bulk_ahead modifie : $(cat "$T/sc/mq_bulk_ahead")"
 teardown
 
-for bad in "wnd_min_bytes abc" "wnd_min_bytes 4294967296" "wnd_hold_ms -1" "wake_slack_us 99999999999" "ecn_fail_count 1.5" "l4s_ramp x" "mq_bulk_ahead 2"; do
+for bad in "wnd_min_bytes abc" "wnd_min_bytes 4294967296" "wnd_hold_ms -1" "wake_slack_us 99999999999" "ecn_fail_count 1.5" "l4s_ramp x" "mq_bulk_ahead 2" "rtt_track 2" "rtt_wan eth1," "rtt_wan a/b" "rtt_wan eth0,eth1,eth2,eth3,eth4" "rtt_interval 1001" "rwnd_clamp 5"; do
 	set -- $bad
 	setup
 	set_cfg "$1" "$2"
@@ -1570,7 +1596,7 @@ printf '3' > "$T/sc/wnd_cuts"
 run stats
 expect_json "stats avec parametres sch_cake : JSON valide"
 expect_out '"sch_params":{"wnd_min_bytes":"4096","mq_bulk_ahead":"0"}' "config expose les options sch_cake posees"
-expect_out '"sch_params":{"wnd_min_bytes":5792,"wnd_hold_ms":200,"wake_slack_us":300,"ecn_fail_count":8,"l4s_ramp":100,"mq_bulk_ahead":1}' "live expose les six parametres normalises"
+expect_out '"sch_params":{"wnd_min_bytes":5792,"wnd_hold_ms":200,"wake_slack_us":300,"ecn_fail_count":8,"l4s_ramp":100,"mq_bulk_ahead":1,"rtt_track":0,"rtt_wan":"eth1","rtt_interval":0,"rwnd_clamp":0}' "live expose les dix parametres normalises"
 expect_out '"wnd_counters":{"wnd_flagged":11,"wnd_cuts":3,' "live expose les compteurs wnd"
 expect_out '"wnd_min_bytes: config 4096, reel 5792"' "ecart wnd_min_bytes signale"
 expect_out '"mq_bulk_ahead: config 0, reel Y"' "ecart mq_bulk_ahead signale"
@@ -1593,6 +1619,29 @@ run stats
 expect_json "stats enabled=0 avec parametre sch_cake : JSON valide"
 expect_out '"problems":[]' "enabled=0 : pas de faux ecart pour un parametre non applique"
 expect_out '"sch_params":{"wnd_min_bytes":5792,"wnd_hold_ms":200' "live expose quand meme la valeur"
+teardown
+
+setup
+set_cfg rtt_track 1
+set_cfg rtt_wan eth0
+printf 'N' > "$T/sc/rtt_track"
+printf 'eth1' > "$T/sc/rtt_wan"
+run stats
+expect_json "stats avec parametres rtt divergents : JSON valide"
+expect_out '"rtt_track":0,"rtt_wan":"eth1"' "live expose rtt_track normalise et rtt_wan en chaine"
+expect_out '"rtt_track: config 1, reel N"' "ecart rtt_track signale"
+expect_out '"rtt_wan: config eth0, reel eth1"' "ecart rtt_wan compare en chaine"
+teardown
+
+setup
+set_cfg rtt_interval 1001
+set_cfg rwnd_clamp 5
+set_cfg rtt_wan a/b
+run stats
+expect_json "stats avec valeurs rtt invalides : JSON valide"
+expect_out '"rtt_interval: valeur invalide '\''1001'\'' (entier de 0 a 1000)"' "borne rtt_interval signalee"
+expect_out '"rwnd_clamp: valeur invalide '\''5'\'' (entier de 0 a 4)"' "borne rwnd_clamp signalee"
+expect_out '"rtt_wan: valeur invalide '\''a/b'\'' (1 a 4 interfaces separees par des virgules)"' "rtt_wan invalide signale"
 teardown
 
 setup

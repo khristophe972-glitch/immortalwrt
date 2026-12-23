@@ -163,7 +163,7 @@ No upstream equivalent: fork-only cake_mq rebalance series (999-718..722,
  static u32 cake_calc_overhead(struct cake_sched_data *qd, u32 len, u32 off)
  {
  	struct cake_sched_config *q = qd->config;
-@@ -3294,350 +3373,317 @@
+@@ -3296,350 +3375,317 @@
  	now = ktime_get();
  
  	if (cfg->is_shared && q->rate_ns) {
@@ -756,7 +756,7 @@ No upstream equivalent: fork-only cake_mq rebalance series (999-718..722,
  		}
  	}
  
-@@ -3955,6 +4001,21 @@
+@@ -3957,6 +4003,21 @@
  	memset(q->dscp_memo, 0, sizeof(q->dscp_memo));
  	q->mq_bulk_due = 0;
  	q->mq_bulk_next = 0;
@@ -778,7 +778,7 @@ No upstream equivalent: fork-only cake_mq rebalance series (999-718..722,
  }
  
  static const struct nla_policy cake_policy[TCA_CAKE_MAX + 1] = {
-@@ -4590,8 +4651,22 @@
+@@ -4592,8 +4653,22 @@
  	struct cake_sched_data *qd = qdisc_priv(sch);
  
  	qd->config = cfg;
@@ -802,7 +802,7 @@ No upstream equivalent: fork-only cake_mq rebalance series (999-718..722,
  	cake_reconfigure(sch);
  }
  
-@@ -5103,7 +5178,10 @@
+@@ -5105,7 +5180,10 @@
  			atomic64_set(&st->nact[i], 0);
  		atomic64_set(&st->nact_changes, 0);
  		atomic64_set(&st->saturated, 0);

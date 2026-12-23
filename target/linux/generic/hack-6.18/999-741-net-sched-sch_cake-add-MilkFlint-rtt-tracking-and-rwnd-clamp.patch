@@ -11,7 +11,7 @@ already carried by 999-739), a3d3aa6130fb, c02a568a051e, 5a275f5d3ee9 and
 6174485eb28b.
 
 What it does:
- - rtt_track (default 0): a 4096-slot connection table measures each TCP
+ - rtt_track (default 0): a 4096-slot connection table follows each TCP
    connection's WAN and LAN round trips from TCP timestamps/handshake and
    emits them through rtt_conns/rtt_stats. rtt_wan names up to four WAN
    devices whose CAKEs are measured;
@@ -40,9 +40,19 @@ unconditional cb marking and zeroing in cake_rtt_mark_skb() and
 flow_queue_add(), with no functional effect until a user enables them.
 Note on coexistence: cake-wnd (999-723) and rwnd_clamp are independent
 mechanisms with separate edge tables (cake_wnd_tbl vs rw_home/right_edge);
-do not enable both at once without review, since cake_wnd_clamp() runs
-before cake_rtt_enqueue_skb() and would change the window rtt_parse()
-sees.
+both are armed live since 18/12 (wnd_clamp=Y + rwnd_clamp=1) after the A/B
+of 19/12 showed no separation beyond the 22 % variance; cake_wnd_clamp()
+runs before cake_rtt_enqueue_skb() and changes the window rtt_parse()
+sees, so revisit together if clamp behaviour changes.
+
+Scope after the 19/12 catch-all removal: eth1 ingress now mirreds only the
+targeted flows (UDP/game ports and restored DSCP 20-27) into ifb4eth1.
+The bulk CS0 no longer reaches that wash CAKE, so rtt_interval and
+rwnd_clamp act only on those targeted flows. rtt_track still follows any
+TCP connection at the WAN cake (slots/conns), but an estimate needs the
+far half sampled on a redirected ingress flow (ifb4eth1); a bulk CS0 flow
+that stays on the root nowash cake only gets a slot, no RTT sample. This
+is a documented arm-without-bulk-site state, not an inert parameter bug.
 
 Observable fact: with rtt_track=1 and
 rtt_wan=eth1, rtt_stats reports non-zero conns/slots and rtt_conns lists
@@ -3549,7 +3559,7 @@ window is rewritten.
  /* The DSCP to choose the tin by, for a CAKE that washes */
  static u8 cake_wash_diffserv(struct sk_buff *skb)
  {
-@@ -3025,6 +6357,7 @@
+@@ -3027,6 +6359,7 @@
  	struct cake_tin_data *b;
  	struct cake_flow *flow;
  	bool same_flow = false;
@@ -3557,7 +3567,7 @@ window is rewritten.
  
  #if IS_ENABLED(CONFIG_NF_CONNTRACK)
  	if (READ_ONCE(wnd_clamp) &&
-@@ -3044,6 +6377,12 @@
+@@ -3046,6 +6379,12 @@
  	idx--;
  	flow = &b->flows[idx];
  
@@ -3570,7 +3580,7 @@ window is rewritten.
  	/* ensure shaper state isn't stale */
  	if (!b->tin_backlog) {
  		if (ktime_before(b->time_next_packet, now))
-@@ -3107,6 +6446,8 @@
+@@ -3109,6 +6448,8 @@
  				last_off = seg_off;
  			}
  			get_cobalt_cb(seg)->adjusted_len = adjusted;
@@ -3579,7 +3589,7 @@ window is rewritten.
  
  			numsegs++;
  			slen += seg_len;
-@@ -3143,6 +6484,7 @@
+@@ -3145,6 +6486,7 @@
  		cobalt_set_enqueue_time(skb, now);
  		get_cobalt_cb(skb)->adjusted_len = cake_overhead(q, skb);
  		flow_queue_add(flow, skb);
@@ -3587,7 +3597,7 @@ window is rewritten.
  
  		if (q->config->ack_filter)
  			ack = cake_ack_filter(q, flow);
-@@ -3849,8 +7191,19 @@
+@@ -3851,8 +7193,19 @@
  		skb = cake_dequeue_one(sch);
  		if (!skb) {
  			/* this queue was actually empty */
@@ -3609,7 +3619,7 @@ window is rewritten.
  
  			if (flow->cvars.p_drop || flow->cvars.count ||
  			    ktime_before(now, flow->cvars.drop_next)) {
-@@ -3917,6 +7270,8 @@
+@@ -3919,6 +7272,8 @@
  #endif
  		qdisc_tree_reduce_backlog(sch, 1, qdisc_pkt_len(skb));
  		qdisc_qstats_drop(sch);
@@ -3618,7 +3628,7 @@ window is rewritten.
  		kfree_skb_reason(skb, reason);
  		if (q->config->rate_flags & CAKE_FLAG_INGRESS)
  			goto retry;
-@@ -3934,6 +7289,11 @@
+@@ -3936,6 +7291,11 @@
  	qdisc_bstats_update(sch, skb);
  	WRITE_ONCE(q->last_active, now);
  
@@ -3630,7 +3640,7 @@ window is rewritten.
  	/* collect delay stats */
  	delay = ktime_to_ns(ktime_sub(now, cobalt_get_enqueue_time(skb)));
  	WRITE_ONCE(b->avge_delay, cake_ewma(b->avge_delay, delay, 8));
-@@ -4377,6 +7737,8 @@
+@@ -4379,6 +7739,8 @@
  				   q->buffer_config_limit));
  	qd->mq_bulk_due = 0;
  	qd->mq_bulk_next = 0;
@@ -3639,7 +3649,7 @@ window is rewritten.
  }
  
  static int cake_config_change(struct cake_sched_config *q, struct nlattr *opt,
-@@ -5202,7 +8564,7 @@
+@@ -5204,7 +8566,7 @@
  
  	ret = register_qdisc(&cake_qdisc_ops);
  	if (ret)
@@ -3648,7 +3658,7 @@ window is rewritten.
  
  	ret = register_qdisc(&cake_mq_qdisc_ops);
  	if (ret) {
-@@ -5238,6 +8600,10 @@
+@@ -5240,6 +8602,10 @@
  		debugfs_create_u32("tin_cap", 0644, cake_mq_debugfs,
  				   &g_mq_tin_cap);
  	}
@@ -3659,7 +3669,7 @@ window is rewritten.
  
  	return ret;
  }
-@@ -5246,6 +8612,7 @@
+@@ -5248,6 +8614,7 @@
  {
  	unregister_qdisc(&cake_qdisc_ops);
  	unregister_qdisc(&cake_mq_qdisc_ops);

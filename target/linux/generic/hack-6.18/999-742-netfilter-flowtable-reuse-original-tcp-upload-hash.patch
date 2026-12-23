@@ -1,0 +1,60 @@
+From: MilkFlint <milkflint@localhost>
+Subject: [PATCH] netfilter: flowtable: reuse original TCP upload hash
+
+Second half of pending 728-flow-neighbour-hash.patch (upload_hash). Moved
+from pending to hack-6.18 on 23/12/2026: its hunks are anchored on the
+nf_flow_offload_forward() context after 953/954/955/999-736 (hack patches
+applied after pending), so as a pending patch it only matched with fuzz 1
+against the pre-953 tree. No code change.
+
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -546,6 +546,39 @@
+ 		  IP_CT_ESTABLISHED : IP_CT_ESTABLISHED_REPLY);
+ }
+ 
++static bool upload_hash __read_mostly;
++module_param(upload_hash, bool, 0644);
++MODULE_PARM_DESC(upload_hash, "Reuse a software L4 hash on plain IPv4 TCP masquerade uploads");
++
++/* Only after a successful full-tuple lookup and before address translation.
++ * The original direction of a simple SNAT connection has exactly one TCP
++ * tuple. Keep the normal software hash so CAKE agrees with slow forwarding.
++ * Leave preexisting hashes, tunnels, UDP, labels and the reverse path alone.
++ */
++static void nf_flow_upload_hash(struct flow_offload *flow,
++				enum flow_offload_tuple_dir dir,
++				struct sk_buff *skb)
++{
++	u32 hash;
++
++	if (dir != FLOW_OFFLOAD_DIR_ORIGINAL || skb->hash || skb->sw_hash ||
++	    skb->l4_hash || skb->encapsulation || skb_vlan_tag_present(skb) ||
++	    !netif_is_bridge_master(skb->dev) ||
++	    !test_bit(NF_FLOW_SNAT, &flow->flags) || test_bit(NF_FLOW_DNAT, &flow->flags) ||
++	    flow->tuplehash[dir].tuple.encap_num || ip_hdr(skb)->protocol != IPPROTO_TCP)
++		return;
++
++	hash = READ_ONCE(flow->upload_hash);
++	if (hash) {
++		__skb_set_sw_hash(skb, hash, true);
++		return;
++	}
++
++	hash = skb_get_hash(skb);
++	if (hash && skb->sw_hash && skb->l4_hash)
++		WRITE_ONCE(flow->upload_hash, hash);
++}
++
+ static int nf_flow_offload_forward(struct nf_flowtable_ctx *ctx,
+ 				   struct nf_flowtable *flow_table,
+ 				   struct flow_offload_tuple_rhash *tuplehash,
+@@ -600,6 +633,8 @@
+ 	skb_set_transport_header(skb, thoff);
+ 
+ 	iph = ip_hdr(skb);
++	if (READ_ONCE(upload_hash))
++		nf_flow_upload_hash(flow, dir, skb);
+ 	nf_flow_nat_ip(flow, skb, thoff, dir, iph);
+ 
+ 	nf_flow_dscp_learn(flow, dir, ipv4_get_dsfield(iph));

@@ -26,8 +26,9 @@ counting and the split of cake_ack_filter() (his version shares the rest
 of its series' layout changes).
 
 Observable fact, named before committing: with ack-filter on an upload
-generated ON THE ROUTER (forwarded traffic is offloaded to the PPE and
-never reaches cake_mq) whose flow queue runs deep, the enqueue path stops
+generated ON THE ROUTER (under HFO forwarded traffic was offloaded to the
+PPE and never reached cake_mq; since SFO 09/12/2026 the forwarded upload
+traverses cake_mq too) whose flow queue runs deep, the enqueue path stops
 reading every queued packet's headers -- per-packet CPU of the run
 (/proc/stat) falls at unchanged delivered rate and no more ACKs dropped
 (cake stats "ack_drops" do not rise; they may fall slightly in corner
@@ -41,7 +42,7 @@ in cake_ack_filter().
 
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -221,6 +221,7 @@
+@@ -225,6 +225,7 @@
  	u16		  srchost; /* index into cake_host table */
  	u16		  dsthost;
  	u8		  set;
@@ -49,7 +50,7 @@ in cake_ack_filter().
  }; /* please try to keep this structure <= 64 bytes */
  
  struct cake_host {
-@@ -387,6 +388,7 @@
+@@ -391,6 +392,7 @@
  struct cobalt_skb_cb {
  	ktime_t enqueue_time;
  	u32     adjusted_len;
@@ -57,7 +58,7 @@ in cake_ack_filter().
  };
  
  static u64 us_to_ns(u64 us)
-@@ -409,6 +411,8 @@
+@@ -413,6 +415,8 @@
  				    ktime_t now)
  {
  	get_cobalt_cb(skb)->enqueue_time = now;
@@ -66,7 +67,7 @@ in cake_ack_filter().
  }
  
  static u16 quantum_div[CAKE_QUEUES + 1] = {0};
-@@ -1019,6 +1023,8 @@
+@@ -1306,6 +1310,8 @@
  	if (skb) {
  		flow->head = skb->next;
  		skb_mark_not_on_list(skb);
@@ -75,7 +76,7 @@ in cake_ack_filter().
  	}
  
  	return skb;
-@@ -1311,17 +1317,48 @@
+@@ -1598,17 +1604,48 @@
  	return true;
  }
  
@@ -130,7 +131,7 @@ in cake_ack_filter().
  	const struct sk_buff *skb;
  	int seglen, num_found = 0;
  	u32 tstamp = 0, tsecr = 0;
-@@ -1333,10 +1370,6 @@
+@@ -1620,10 +1657,6 @@
  		return NULL;
  
  	skb = flow->tail;
@@ -141,7 +142,7 @@ in cake_ack_filter().
  
  	cake_tcph_get_tstamp(tcph, &tstamp, &tsecr);
  
-@@ -1355,6 +1388,13 @@
+@@ -1642,6 +1675,13 @@
  	for (skb_check = flow->head;
  	     skb_check && skb_check != skb;
  	     skb_prev = skb_check, skb_check = skb_check->next) {
@@ -155,7 +156,7 @@ in cake_ack_filter().
  		iph_check = cake_get_iphdr(skb_check, &_iph_check);
  		tcph_check = cake_get_tcphdr(skb_check, &_tcph_check,
  					     sizeof(_tcph_check));
-@@ -1462,10 +1502,47 @@
+@@ -1749,10 +1789,47 @@
  		flow->head = elig_ack->next;
  
  	skb_mark_not_on_list(elig_ack);

@@ -12,12 +12,12 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000-system` | service procd (START=96, apres rc.local) : applique les reglages systeme `sys_*` au boot et sur commit UCI |
 | `package/qos-mt6000/files/etc/hotplug.d/iface/99-mtk-rss-hash` | hotplug `ifup` : rappelle `qos-mt6000.sh rss-hash` (hash RSS MTK depuis `sys_rss_hash`) |
 | `package/qos-mt6000/files/etc/hotplug.d/ieee80211/40-qos-mt6000-wifi` | hotplug `add` : attend le debugfs du phy puis rappelle `qos-mt6000.sh wifi` |
-| `package/qos-mt6000/files/etc/config/qos-mt6000` | configuration UCI, valeurs par defaut = qdisc de production du 04/10/2026 |
+| `package/qos-mt6000/files/etc/config/qos-mt6000` | configuration UCI, valeurs par defaut = config live du 23/12/2026 |
 | `package/qos-mt6000/files/usr/lib/qosmark/qosmark.sh` | programme du marquage DSCP : start, stop, check (dry-run), status |
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
 | `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active les services qosmark et qos-mt6000-system a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 681 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 709 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
@@ -50,7 +50,8 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   apres `replace` retire le qdisc (`tc qdisc del`) ; un echec d'un reglage posterieur laisse
   le qdisc pose et le journal dit « reglages incomplets : stop pour defaire ».
 * `qdisc` prend trois valeurs :
-  - `cake_mq` (defaut) : une instance cake par file, partage du shaper entre elles ;
+  - `cake-wnd` (defaut du fichier livre) : `cake_mq` avec le clamp de fenetre TCP (voir ci-dessous) ;
+  - `cake_mq` : une instance cake par file, partage du shaper entre elles ;
   - `cake` : une instance unique ;
   - `cake-wnd` : `cake_mq` **avec le clamp de fenetre TCP**. Ce n'est pas un kind a part :
     `cake-wnd` remplace `sch_cake.ko` et expose le parametre de module `wnd_clamp`
@@ -68,12 +69,14 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   `active_hold`, `tin_share`, `tin_hold`, `tin_cap`, `rebalance`, `ewma_shift`,
   `v1_headroom_shift`, `v1_sat_shift`, `v2_spare_pct`) sont ecrits avec `printf` apres le
   qdisc. Une option absente ou vide n'est pas ecrite.
-* `flow_weight` : `0` (defaut) partage egal entre instances saturees ; `1` pondere par le nombre
+* `flow_weight` : `1` (defaut livre) pondere par le nombre de flux bulk de chacune ; `0` partage
+  egal entre instances saturees ;
   de flux bulk de chacune (compteur `bulk_flow_count` de cake). Sans effet si `rebalance = 0`.
   Corrige l'ecart par flux quand deux flux partagent une instance et un seul en occupe une autre.
-* `rebalance` : `0` partage egal amont (defaut du paquet), `1` v1 (une instance non saturee
-  reserve sa marge disponible), `2` v2 (une instance saturee ne descend jamais sous la part
-  egale). Hors `0`, le partage est recalcule a chaque synchronisation.
+* `rebalance` : `2` (defaut livre) v2 (une instance saturee ne descend jamais sous la part
+  egale), `1` v1 (une instance non saturee
+  reserve sa marge disponible), `0` partage egal amont. Hors `0`, le partage est recalcule
+  a chaque synchronisation.
 * Reglages fins du partage : `ewma_shift` (1 a 8), `v1_headroom_shift` (1 a 8) et `v1_sat_shift`
   (1 a 8) reglent le lissage et les seuils de `rebalance 1` ; `v2_spare_pct` (0 a 100) regle la
   part rendue aux instances saturees en `rebalance 2`. Sans effet hors du mode concerne.
@@ -109,9 +112,16 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   duree du drapeau, ms), `wake_slack_us` (999-725, retard du watchdog du shaper, us),
   `ecn_fail_count` (999-729, nombre d'echecs ECN avant de jeter un flux qui ignore l'ECN),
   `l4s_ramp` (999-729, debut du ramp L4S en % de la cible), `mq_bulk_ahead` (999-735,
-  0/1 : les petits paquets Voice/Video passent un Bulk hold). Les cinq premiers sont des
-  u32 (0 a 4294967295, zeros de tete retires avant ecriture), `mq_bulk_ahead` un booleen
-  0/1. Meme contrat que les parametres DSCP : parametre absent = ignore et journalise,
+  0/1 : les petits paquets Voice/Video passent un Bulk hold), `rtt_track` (999-741, 0/1 :
+  suit le RTT par connexion TCP ; une estimation exige un flux redirige vers `ifb4eth1`),
+  `rtt_wan` (999-741, 1 a 4 noms d'interfaces WAN separes par des virgules, ex. `eth1` ;
+  laisser vide ne l'efface pas, mettre `rtt_track` a 0 pour arreter),
+  `rtt_interval` (999-741, 0..1000 % : intervalle COBALT de chaque flux TCP depuis son
+  aller-retour), `rwnd_clamp` (999-741, 0..4 ms : le CAKE upload abaisse la fenetre annoncee
+  dans les ACKs qu'il renvoie, d'apres le RTT et le debit mesures du CAKE descendant). Les cinq premiers et `rtt_interval`/`rwnd_clamp`
+  sont des u32 (bornes 0..1000 et 0..4 pour ces deux derniers, zeros de tete retires avant
+  ecriture), `mq_bulk_ahead`/`rtt_track` des booleens 0/1, `rtt_wan` une chaine. Meme
+  contrat que les parametres DSCP : parametre absent = ignore et journalise,
   present mais non inscriptible = `start` echoue (journal « reglages incomplets
   (sch_cake) : stop pour defaire »). `stop` ne les remet pas a leur defaut, `enabled '0'`
   ne les ecrit pas. Les compteurs `wnd_*` (0444) sont en lecture seule.
@@ -148,7 +158,8 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   divergent ou parametre noyau absent quand il vaut 1 (999-9940), `dscp_learn` /
   `dscp_restore` / `dscp_restore_nf` configures mais divergents ou parametre absent,
   `wnd_min_bytes` / `wnd_hold_ms` / `wake_slack_us` / `ecn_fail_count` / `l4s_ramp` /
-  `mq_bulk_ahead` configures mais divergents ou parametre absent, `bridge_flow_offloading_hw=1`
+  `mq_bulk_ahead` / `rtt_track` / `rtt_wan` / `rtt_interval` / `rwnd_clamp` configures mais
+  divergents ou parametre absent, `bridge_flow_offloading_hw=1`
   (HFO du bridge alors que SFO attendu) (les parametres de module
   booleens s'affichent `Y`/`N` dans sysfs : normalises en 0/1 avant comparaison et dans le
   JSON ; le JSON expose `config.sch_params`, `live.sch_params` normalises et
@@ -167,11 +178,11 @@ hotplug `/etc/hotplug.d/ieee80211/40-qos-mt6000-wifi` (action `add`) quand un ph
   `custom` avec `wifi_aql_low`/`wifi_aql_high` (500..50000, low <= high). Le phy tenu par
   `qdma-autorate` (`qdma-autorate.main.wifi_phy`, quand `wifi_ac_limits` est pose) est
   **laisse a qdma-autorate** : son vecteur par AC n'est pas ecrase.
-* `wifi_aql_threshold` : total radio (`aql_threshold`), `auto` (= `high` x 6/5, soit 6000 sur
-  le socle), `own` (24000), `custom` avec `wifi_aql_threshold_us` (1..50000) ou un nombre
-  direct (1..50000). Une valeur explicite (`custom`, `_us` ou nombre) doit être >= `high`
-  (5000 sur le socle) ; `low`/`high` ne sont validés qu'en mode `custom`. Ecrit sur **tous**
-  les phy (qdma-autorate n'y touche pas).
+* `wifi_aql_threshold` : total radio (`aql_threshold`), `auto` (= `high` x 6/5, soit 4800
+  avec high 4000 en mode `custom` ; 6000 avec le socle 5000), `own` (24000, valeur live),
+  `custom` avec `wifi_aql_threshold_us` (1..50000) ou un nombre direct (1..50000). Une valeur
+  explicite (`custom`, `_us` ou nombre) doit être >= `high` ; `low`/`high` ne sont validés
+  qu'en mode `custom`. Ecrit sur **tous** les phy (qdma-autorate n'y touche pas).
 * `wifi_fq_limit`, `wifi_fq_memory_limit`, `wifi_fq_quantum` : parametres `aqm` (fq_*) sur
   tous les phy.
 * `wifi_airtime_flags` : 0..3 (3 = TX|RX), sur tous les phy. Le debugfs se relit en
@@ -280,7 +291,7 @@ onglet editent les options `dscp_learn`, `dscp_restore` et `dscp_restore_nf` de 
 `sch_cake/parameters/dscp_restore`) ; une option absente ne change rien, un parametre absent
 du noyau (ex. `dscp_restore_nf` avant un noyau avec 999-736) est ignore et signale, un echec
 d'ecriture (present mais non inscriptible) fait echouer `start`. Le fichier livre contient
-ces trois options (`1`/`1`/`0`) ; un `/etc/config/qos-mt6000` existant (conffile) n'est pas
+ces trois options (`1`/`1`/`1`) ; un `/etc/config/qos-mt6000` existant (conffile) n'est pas
 regenere au flash et doit etre complete (voir Migration). Le declencheur procd du service
 reapplique tout le formulaire : changer un parametre DSCP reapplique les parametres noyau ;
 le qdisc racine n'est remplace que si ses entrees ont change (sinon l'empreinte le fait
@@ -296,10 +307,17 @@ rpcd du paquet LuCI inclut `firewall` en lecture/ecriture pour cela. Pour chaque
 `dscp0`), fw4 emet deux regles : une pour UDP (`meta l4proto udp`) et une pour TCP qui exclut
 SYN/FIN/RST (`meta l4proto tcp tcp flags & (syn | fin | rst) == 0`) — un paquet de poignee de
 main ou de fermeture n'atteint jamais l'expression `flow add @ft` (patch fw4 `004`).
+En SFO (regime retenu), le flowtable logiciel et le chemin lent netfilter traversent tous deux
+`cake_mq` : le gate ne retire donc pas le trafic de cake, il choisit le chemin netfilter lent
+(ou `qosmark` s'execute ; `999-736` restaure le DSCP cote netfilter et aussi sur le
+fast-path flowtable) contre le flowtable logiciel. Les
+flux proteges par `protect=1` (regles de base `.230`/`.231`, y compris le bulk CS0) restent sur
+le chemin lent et paient ce cout CPU ; c'est un choix assume, a reviser si le gate `ctmark`
+n'est plus utile.
 
-L'onglet « cake_mq tuning » edite aussi les six parametres de module `sch_cake`
+L'onglet « cake_mq tuning » edite aussi les dix parametres de module `sch_cake`
 (`wnd_min_bytes`, `wnd_hold_ms`, `wake_slack_us`, `ecn_fail_count`, `l4s_ramp`,
-`mq_bulk_ahead`) ; la section « Live » les affiche en « configuration contre sysfs »
+`mq_bulk_ahead`, `rtt_track`, `rtt_wan`, `rtt_interval`, `rwnd_clamp`) ; la section « Live » les affiche en « configuration contre sysfs »
 (lus dans `stats`, `config.sch_params` / `live.sch_params`), plus les compteurs `wnd_*`
 en lecture seule (`live.wnd_counters`).
 
@@ -318,14 +336,14 @@ qdisc ni au gate. Chaque section `rule` :
 | `protocol` | `any` (defaut), `tcp`, `udp` | restriction L4 (`meta l4proto`) |
 | `ports` | `3074`, `3478-3481` | port(s) **destination** du service, optionnel (`th dport`) |
 | `priority` | `normal` CS0, `bulk` CS1, `gaming` CS4, `video` AF41, `voice` EF | DSCP pose (`ip dscp set` / `ip6 dscp set`) |
-| `protect` | `1` (defaut), `0` | ajoute `ct mark set ct mark \| ((DSCP << 26) \| 0x01)` (CS0=`0x00000001`, CS1=`0x20000001`, CS4=`0x80000001`, AF41=`0x88000001`, EF=`0xb8000001`) : le masque `flow_offloading_ctmark=1` garde le flux hors `ft` dans les deux sens ; `(ct mark & 0xfc000000) >> 26` = DSCP pour `tc ctinfo dscp 0xfc000000 0x01` (eth1 ingress, rc.local l.143) |
+| `protect` | `1` (defaut), `0` | ajoute `ct mark set ct mark \| ((DSCP << 26) \| 0x01)` (CS0=`0x00000001`, CS1=`0x20000001`, CS4=`0x80000001`, AF41=`0x88000001`, EF=`0xb8000001`) : le masque `flow_offloading_ctmark=1` garde le flux hors `ft` dans les deux sens (chemin netfilter lent, en SFO comme sous HFO ; les regles `base_*` protegent tout le poste, bulk CS0 compris ; `qosmark` seul est exclusif au chemin lent) ; `(ct mark & 0xfc000000) >> 26` = DSCP pour `tc ctinfo dscp 0xfc000000 0x01` (eth1 ingress, rc.local l.143) |
 
 * Sans `protocol`/`ports`, une regle IP marque **les deux sens** (`saddr` et `daddr`,
   comportement de l'ancien `/etc/qosmark-start.sh`). Avec `protocol` ou `ports`, ou avec un
   `device` MAC (`ether saddr`), seul le **sens sortant** est marque : les ports sont ceux du
   service. Le sens retour n'est restaure par `999-736` que si `qos-mt6000.global.dscp_learn=1`
-  **et** `dscp_restore_nf=1` (onglet DSCP ; le fichier livre `dscp_restore_nf '0'`, le live du
-  15/12 l'a passe a `1`) ; sinon les reponses gardent le DSCP recu du WAN.
+  **et** `dscp_restore_nf=1` (onglet DSCP ; fichier livre et live a `1`) ; sinon les reponses
+  gardent le DSCP recu du WAN.
 * Les regles sont evaluees dans l'ordre du fichier : la **derniere** qui matche l'emporte pour
   le DSCP ; le bit de protection s'ajoute (OR). `global.enabled=0` ou aucune regle active
   retire la table.
@@ -360,32 +378,42 @@ les options UCI, sinon le reboot retombe sur les defauts du noyau (`dscp_learn=N
     grep -n -E 'tc qdisc replace dev eth1|/sys/kernel/debug/cake_mq/|parameters/dscp_' /etc/rc.local
     uci set qos-mt6000.global.dscp_learn='1'
     uci set qos-mt6000.global.dscp_restore='1'
-    uci set qos-mt6000.global.dscp_restore_nf='0'
+    uci set qos-mt6000.global.dscp_restore_nf='1'
     uci commit qos-mt6000
 
 (ou un Save & Apply de la page LuCI). Sauvegarder `rc.local`, montrer le diff, puis
 commenter ces lignes (voir la procedure de deploiement fournie avec le paquet). Tant que
 le bloc `rc.local` est en place, un choix UCI a `0` est ecrase a `1` au reboot.
 
-Les six options de module `sch_cake` (`wnd_min_bytes`, `wnd_hold_ms`, `wake_slack_us`,
-`ecn_fail_count`, `l4s_ramp`, `mq_bulk_ahead`) sont livrees dans le fichier par defaut avec
-les valeurs du noyau ; un `/etc/config/qos-mt6000` existant ne les porte pas et reste
-valide (option absente = valeur runtime laissee), ou on les ajoute par `uci set` / LuCI.
+Les dix options de module `sch_cake` (`wnd_min_bytes`, `wnd_hold_ms`, `wake_slack_us`,
+`ecn_fail_count`, `l4s_ramp`, `mq_bulk_ahead`, `rtt_track`, `rtt_wan`, `rtt_interval`,
+`rwnd_clamp`) sont livrees dans le fichier par defaut avec les valeurs de la config live du
+23/12 (`rtt_track=1`, `rtt_wan=eth1`, `rtt_interval=200`, `rwnd_clamp=1`) ; un
+`/etc/config/qos-mt6000` existant ne les porte pas et reste valide (option absente =
+valeur runtime laissee), ou on les ajoute par `uci set` / LuCI. Si `rc.local` pose encore
+les memes parametres (bloc 999-741), le retirer apres migration pour que l'UCI soit seule
+source de verite (comme pour les options Wi-Fi). Les replis `load_config` du script pour
+une option absente restent les anciens defauts (`cake_mq`, `wash 1`, `rtt 30ms`, `overhead 38`,
+`mpu 84`, etc.) par compatibilite ; le fichier livre pose les options live.
 
 Wi-Fi : `rc.local` (S95) passe **apres** `S26qos-mt6000` et ecrase au boot les options
 AQL / `aql_threshold` / `data_tx_count` / `airtime_flags` / `aqm` posees en UCI ; le hotplug
 ieee80211 les reapplique quand le phy apparait, mais la derniere ecriture gagne. Poser
-d'abord les options (valeurs de production dans le fichier livre : `wifi_aql default`,
-`wifi_aql_threshold auto`, `wifi_data_tx_count 7`, `wifi_vo_aggr 1`, `wifi_airtime_flags 3`,
+d'abord les options (valeurs de production dans le fichier livre : `wifi_aql custom`
+2000/4000, `wifi_aql_threshold own`, `wifi_data_tx_count 15`, `wifi_vo_aggr 1`,
+`wifi_airtime_flags 3`, `wifi_fq_quantum 1500`,
 `wifi_fq_*`), **puis** commenter/retirer dans `rc.local` les lignes `aql_txq_limit`,
 `aql_threshold`, `data_tx_count`, `airtime_flags` et `aqm` :
 
     grep -n -E 'aql_txq_limit|aql_threshold|data_tx_count|airtime_flags|/aqm' /etc/rc.local
-    uci set qos-mt6000.global.wifi_aql='default'
-    uci set qos-mt6000.global.wifi_aql_threshold='auto'
-    uci set qos-mt6000.global.wifi_data_tx_count='7'
+    uci set qos-mt6000.global.wifi_aql='custom'
+    uci set qos-mt6000.global.wifi_aql_low='2000'
+    uci set qos-mt6000.global.wifi_aql_high='4000'
+    uci set qos-mt6000.global.wifi_aql_threshold='own'
+    uci set qos-mt6000.global.wifi_data_tx_count='15'
     uci set qos-mt6000.global.wifi_vo_aggr='1'
     uci set qos-mt6000.global.wifi_airtime_flags='3'
+    uci set qos-mt6000.global.wifi_fq_quantum='1500'
     uci commit qos-mt6000
 
 Le vecteur `qdma-autorate.main.wifi_ac_limits` (phy1) n'est pas concerne : qdma-autorate le

@@ -24,7 +24,7 @@ field. Anchors regenerated on 6.18.66 with this tree's cake_mq series
 ---
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -2802,28 +2802,57 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
+@@ -2804,28 +2804,57 @@ static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
  		b->max_skblen = len;
  
  	if (skb_is_gso(skb) && q->config->rate_flags & CAKE_FLAG_SPLIT_GSO) {

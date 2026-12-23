@@ -54,7 +54,7 @@ saturation criterion (the shaper's refusal, 999-721) and our knobs stay, and
  static u32 cake_calc_overhead(struct cake_sched_data *qd, u32 len, u32 off)
  {
  	struct cake_sched_config *q = qd->config;
-@@ -2472,6 +2488,8 @@
+@@ -2474,6 +2490,8 @@
  			u32 head_shift = clamp_t(u32, READ_ONCE(g_mq_v1_headroom_shift), 1, 8);
  			u32 sat_shift = clamp_t(u32, READ_ONCE(g_mq_v1_sat_shift), 1, 8);
  			u32 spare_pct = min_t(u32, READ_ONCE(g_mq_v2_spare_pct), 100);
@@ -63,7 +63,7 @@ saturation criterion (the shaper's refusal, 999-721) and our knobs stay, and
  			u64 rate = cfg->rate_bps;
  			u64 floor = rate >> 5;
  			u64 light_sum = 0;	/* v1 : caps reserves par les autres non saturees */
-@@ -2480,6 +2498,7 @@
+@@ -2482,6 +2500,7 @@
  			u32 num_light = 0;	/* v2 : autres non saturees */
  			u32 num_sat = 0;	/* instances saturees, soi comprise */
  			u64 new_rate = rate;	/* part de cette instance, calculee une fois */
@@ -71,7 +71,7 @@ saturation criterion (the shaper's refusal, 999-721) and our knobs stay, and
  
  			last_checked = cfg->shared_last_checked;
  			active_queues = cfg->shared_active_queues;
-@@ -2526,6 +2545,8 @@
+@@ -2528,6 +2547,8 @@
  
  					if (READ_ONCE(other_priv->rb_saturated)) {
  						num_sat++;
@@ -80,7 +80,7 @@ saturation criterion (the shaper's refusal, 999-721) and our knobs stay, and
  					} else {
  						u64 r = READ_ONCE(other_priv->rb_rate);
  
-@@ -2614,8 +2635,14 @@
+@@ -2616,8 +2637,14 @@
  					 * l'hysteresis : rb_cap y decrivait alors un tick
  					 * de retard sur le debit reellement pose.
  					 */
@@ -96,7 +96,7 @@ saturation criterion (the shaper's refusal, 999-721) and our knobs stay, and
  					new_rate = num_active_qs > 1 ?
  						div64_u64(rate, num_active_qs) : rate;
  					if (mode == 1 && num_active_qs > 1) {
-@@ -2624,8 +2651,8 @@
+@@ -2626,8 +2653,8 @@
  							 * laissent
  							 */
  							new_rate = light_sum + floor < rate ?
@@ -107,7 +107,7 @@ saturation criterion (the shaper's refusal, 999-721) and our knobs stay, and
  						else
  							new_rate = cake_mq_light_cap(
  								q->rb_rate, floor,
-@@ -2645,7 +2672,7 @@
+@@ -2647,7 +2674,7 @@
  
  						spare = div64_u64(spare * spare_pct, 100);
  						new_rate = min_t(u64,
@@ -116,7 +116,7 @@ saturation criterion (the shaper's refusal, 999-721) and our knobs stay, and
  								 rate);
  					}
  					atomic64_add(new_rate >> 10, &st->rate_kbs_sum);
-@@ -4202,6 +4229,8 @@
+@@ -4204,6 +4231,8 @@
  				   &g_mq_v1_sat_shift);
  		debugfs_create_u32("v2_spare_pct", 0644, cake_mq_debugfs,
  				   &g_mq_v2_spare_pct);

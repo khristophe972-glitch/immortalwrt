@@ -204,14 +204,14 @@ return view.extend({
 		o.value('cake_mq', _('cake_mq (one instance per queue)'));
 		o.value('cake', _('cake (single instance)'));
 		o.value('cake-wnd', _('cake_mq with the TCP window clamp (cake-wnd)'));
-		o.default = 'cake_mq';
+		o.default = 'cake-wnd';
 
 		o = s.taboption('qdisc', form.ListValue, 'qdma_tx_dim', _('QDMA TX moderation'),
 			_('Layout of QDMA\'s delay interrupt register: off keeps the in-tree one, on writes it as upstream. ' +
 			  'No effect on a kernel without the parameter (999-2731).'));
 		o.value('0', _('off (in-tree layout)'));
 		o.value('1', _('on (as upstream)'));
-		o.default = '0';
+		o.default = '1';
 
 		o = s.taboption('qdisc', form.ListValue, 'rx_dim_per_ring', _('QDMA RX moderation'),
 			_('Adaptive RX interrupt moderation: off keeps one setting for all RX rings, ' +
@@ -219,7 +219,7 @@ return view.extend({
 			  'No effect on a kernel without the parameter (999-9940).'));
 		o.value('0', _('off (one DIM for all RX rings)'));
 		o.value('1', _('on (one DIM per RX ring)'));
-		o.default = '0';
+		o.default = '1';
 
 		o = s.taboption('qdisc', form.Value, 'bandwidth', _('Bandwidth'),
 			_('Shaper rate with its unit, for example 850Mbit, or "unlimited".'));
@@ -244,7 +244,7 @@ return view.extend({
 		o.value('dsthost', 'dsthost');
 		o.value('flows', 'flows');
 		o.value('flowblind', 'flowblind');
-		o.default = 'triple-isolate';
+		o.default = 'dual-srchost';
 
 		o = s.taboption('qdisc', form.Flag, 'nat', _('NAT lookup'),
 			_('Look up the pre-NAT addresses in conntrack for flow isolation.'));
@@ -253,7 +253,7 @@ return view.extend({
 
 		o = s.taboption('qdisc', form.Flag, 'wash', _('Wash DSCP'),
 			_('Clear the DSCP field of outgoing packets after classification.'));
-		o.default = '1';
+		o.default = '0';
 		o.rmempty = false;
 
 		o = s.taboption('qdisc', form.ListValue, 'ecn_egress', _('ECN, outgoing'),
@@ -287,7 +287,7 @@ return view.extend({
 			_('Round-trip time that the AQM assumes: a duration such as 30ms, or a keyword ' +
 			  '(metro 10ms, regional 30ms, internet 100ms). It should cover the RTT of the flows ' +
 			  'that must keep their full throughput.'));
-		o.placeholder = '30ms';
+		o.placeholder = '10ms';
 		o.rmempty = false;
 		o.validate = validateRtt;
 
@@ -299,47 +299,51 @@ return view.extend({
 
 		o = s.taboption('qdisc', form.Value, 'overhead', _('Overhead (bytes)'),
 			_('Per-packet overhead added by the link layer.'));
-		o.placeholder = '38';
+		o.placeholder = '18';
 		o.rmempty = false;
 		o.validate = validateRange(-64, 256, _('Overhead'));
 
 		o = s.taboption('qdisc', form.Value, 'mpu', _('Minimum packet unit (bytes)'));
-		o.placeholder = '84';
+		o.placeholder = '64';
 		o.rmempty = false;
 		o.validate = validateRange(0, 256, _('MPU'));
 
 		o = s.taboption('qdisc', form.Value, 'memlimit', _('Memory limit'),
 			_('Optional, for example 32Mb. Left empty, cake chooses.'));
+		o.placeholder = '32Mb';
 		o.optional = true;
 		o.validate = validateMemlimit;
 
 		o = s.taboption('tuning', form.Value, 'sync_time_ns', _('Sync time (ns)'),
 			_('Interval between two synchronizations of the cake_mq instances. 1 to 1000000000.'));
 		o.datatype = 'range(1,1000000000)';
+		o.placeholder = '200000';
 		o.optional = true;
 
 		o = s.taboption('tuning', form.Value, 'active_window_ns', _('Activity window (ns)'),
 			_('How long an instance still counts as active after its last packet.'));
 		o.datatype = 'uinteger';
+		o.placeholder = '1000000';
 		o.optional = true;
 
 		o = s.taboption('tuning', form.Value, 'active_release', _('Activity release'),
 			_('Hysteresis of the activity count. Left empty, the kernel value is kept.'));
 		o.datatype = 'uinteger';
+		o.placeholder = '5';
 		o.optional = true;
 
 		o = s.taboption('tuning', form.Value, 'active_hold', _('Activity hold (sync periods)'),
 			_('How many sync periods an instance stays active after its last packet. 0 keeps the upstream rule. ' +
 			  'Bounded so that active_hold x sync_time_ns stays at or below 1000000000 ns.'));
 		o.datatype = 'range(0,1000000000)';
-		o.placeholder = '0';
+		o.placeholder = '8';
 		o.optional = true;
 
 		o = s.taboption('tuning', form.ListValue, 'tin_share', _('Per-tin share'),
 			_('Divide each tin threshold by the instances that recently served that tin.'));
 		o.value('0', _('Off'));
 		o.value('1', _('On'));
-		o.default = '0';
+		o.default = '1';
 		o.optional = true;
 
 		o = s.taboption('tuning', form.Value, 'tin_hold', _('Tin hold (sync periods)'),
@@ -351,7 +355,7 @@ return view.extend({
 		o = s.taboption('tuning', form.Value, 'tin_cap', _('Tin cap (%)'),
 			_('With per-tin share, a limited tin never exceeds this share of its instance rate. 0 disables.'));
 		o.datatype = 'range(0,100)';
-		o.placeholder = '0';
+		o.placeholder = '90';
 		o.optional = true;
 
 		o = s.taboption('tuning', form.ListValue, 'rebalance', _('Demand rebalance'),
@@ -359,7 +363,7 @@ return view.extend({
 		o.value('0', _('Off'));
 		o.value('1', _('v1: reserve the headroom of the light instances'));
 		o.value('2', _('v2: never below the equal share'));
-		o.default = '0';
+		o.default = '2';
 		o.optional = true;
 
 		o = s.taboption('tuning', form.Value, 'ewma_shift', _('Served rate smoothing shift'),
@@ -383,7 +387,7 @@ return view.extend({
 		o = s.taboption('tuning', form.Value, 'v2_spare_pct', _('v2 spare (%)'),
 			_('v2: share of the unused equal share handed to the saturated instances. 0 to 100.'));
 		o.datatype = 'range(0,100)';
-		o.placeholder = '100';
+		o.placeholder = '50';
 		o.optional = true;
 
 		o = s.taboption('tuning', form.ListValue, 'flow_weight', _('Flow-weighted share'),
@@ -391,7 +395,7 @@ return view.extend({
 			  'instead of equally. Only applies when demand rebalance is on.'));
 		o.value('0', _('Off: equal share'));
 		o.value('1', _('On: weighted by bulk flows'));
-		o.default = '0';
+		o.default = '1';
 		o.optional = true;
 
 		o = s.taboption('tuning', form.Value, 'wnd_min_bytes', _('Window clamp floor (bytes)'),
@@ -436,6 +440,52 @@ return view.extend({
 		o.value('1', _('On'));
 		o.default = '1';
 		o.optional = true;
+		o = s.taboption('tuning', form.ListValue, 'rtt_track', _('RTT tracking'),
+			_('Module parameter rtt_track (999-741, global to sch_cake): follow each TCP ' +
+			  'connection\'s WAN and LAN round trips for rtt_conns/rtt_stats. An estimate ' +
+			  'needs the flow redirected to ifb4eth1 (targeted mirred flows since 19/12).'));
+		o.value('0', _('Off'));
+		o.value('1', _('On'));
+		o.default = '1';
+		o.optional = true;
+
+		o = s.taboption('tuning', form.Value, 'rtt_wan', _('WAN devices for RTT tracking'),
+			_('Module parameter rtt_wan (999-741, global to sch_cake): up to four WAN device names, ' +
+			  'comma-separated (e.g. eth1). Required for rtt_interval and rwnd_clamp. Leaving it ' +
+			  'empty does not clear it; set rtt_track off to stop tracking.'));
+		o.placeholder = 'eth1';
+		o.optional = true;
+		o.validate = function(section_id, value) {
+			if (!value || value.trim() === '')
+				return true;
+			if (value.length > 63 || !/^[A-Za-z0-9_.@-]+(,[A-Za-z0-9_.@-]+){0,3}$/.test(value))
+				return _('Expected 1 to 4 interface names separated by commas');
+			var names = value.split(',');
+			for (var i = 0; i < names.length; i++) {
+				if (names[i].length > 15 || names[i] === '.' || names[i] === '..')
+					return _('Invalid interface name') + ': ' + names[i];
+			}
+			return true;
+		};
+
+		o = s.taboption('tuning', form.Value, 'rtt_interval', _('RTT-based COBALT interval (%)'),
+			_('Module parameter rtt_interval (999-741, global to sch_cake): each TCP flow\'s ' +
+			  'COBALT interval from its own round trip, as this percent of the loop plus the ' +
+			  'target (0 off, up to 1000). Needs rtt_track and rtt_wan and a measured flow: after ' +
+			  'the 19/12 catch-all removal only targeted mirred flows (redirected to ifb4eth1) ' +
+			  'have an estimate.'));
+		o.datatype = 'range(0,1000)';
+		o.placeholder = '200';
+		o.optional = true;
+
+		o = s.taboption('tuning', form.Value, 'rwnd_clamp', _('Receive-window clamp (ms)'),
+			_('Module parameter rwnd_clamp (999-741, global to sch_cake): the upload CAKE lowers ' +
+			  'the receive window in the ACKs it sends back, from the download CAKE\'s measured ' +
+			  'RTT and served rate, plus this standing queue allowance (0 off, 1 to 4 ms). ' +
+			  'Requires rtt_track and rtt_wan; coexists with cake-wnd (both are armed live).'));
+		o.datatype = 'range(0,4)';
+		o.placeholder = '1';
+		o.optional = true;
 
 		/*
 		 * Wi-Fi : reprise des reglages que rc.local portait (socle AQL,
@@ -448,17 +498,17 @@ return view.extend({
 			_('Airtime a device may have waiting in the Wi-Fi driver (AQL), per access category, ' +
 			  'on every radio at once. Shorter keeps latency down when a device\'s Wi-Fi is slower ' +
 			  'than the download. "mac80211" uses the kernel\'s own 5 000 / 12 000 µs.'));
-		o.value('default', _('2 500 / 5 000 µs (default)'));
+		o.value('default', _('2 500 / 5 000 µs (socle)'));
 		o.value('off', _('5 000 / 12 000 µs (mac80211\'s own)'));
 		o.value('custom', _('Custom'));
-		o.default = 'default';
+		o.default = 'custom';
 		o.rmempty = false;
 
 		o = s.taboption('wifi', form.Value, 'wifi_aql_low', _('Low limit (µs)'),
 			_('µs per device while the radio has more than its total below waiting: usually two or ' +
 			  'more busy devices. 500 to 50 000.'));
 		o.datatype = 'range(500,50000)';
-		o.placeholder = '2500';
+		o.placeholder = '2000';
 		o.optional = true;
 		o.depends('wifi_aql', 'custom');
 
@@ -466,7 +516,7 @@ return view.extend({
 			_('µs per device the rest of the time: with one busy device, nearly always. 500 to 50 000, ' +
 			  'at least the low limit.'));
 		o.datatype = 'range(500,50000)';
-		o.placeholder = '5000';
+		o.placeholder = '4000';
 		o.optional = true;
 		o.depends('wifi_aql', 'custom');
 
@@ -475,10 +525,10 @@ return view.extend({
 			  'limit, so several busy devices share this total rather than each keeping the high ' +
 			  'limit waiting. Smaller keeps latency down when the Wi-Fi is full, at a little speed. ' +
 			  'It never holds back a device on its own, and every radio takes it at once.'));
-		o.value('auto', _('Automatic: 1.2 times the high limit (default)'));
-		o.value('own', _('24 000 µs (mac80211\'s own)'));
+		o.value('auto', _('Automatic: 1.2 times the high limit (4 800 µs with 4 000)'));
+		o.value('own', _('24 000 µs (mac80211\'s own, live default)'));
 		o.value('custom', _('Custom'));
-		o.default = 'auto';
+		o.default = 'own';
 		o.rmempty = false;
 
 		o = s.taboption('wifi', form.Value, 'wifi_aql_threshold_us', _('Custom total (µs)'),
@@ -492,12 +542,12 @@ return view.extend({
 			_('How many times the driver sends a data frame before it gives up on it (mt76_connac_lib ' +
 			  'data_tx_count, 1 to 31). Fewer: when the air is busy, a device\'s later frames wait ' +
 			  'less behind one that keeps failing, and TCP resends what was given up. For a crowded ' +
-			  'neighbourhood; 15 is stock, 7 is this router\'s validated setting.'));
-		o.value('15', _('15 sends (stock)'));
+			  'neighbourhood; 15 is stock and the live default (7 was validated on 19/12).'));
+		o.value('15', _('15 sends (stock, live default)'));
 		o.value('10', _('10 sends'));
-		o.value('7', _('7 sends (default)'));
+		o.value('7', _('7 sends'));
 		o.value('4', _('4 sends'));
-		o.default = '7';
+		o.default = '15';
 		o.rmempty = false;
 
 		o = s.taboption('wifi', form.ListValue, 'wifi_vo_aggr', _('Voice queue aggregation'),
@@ -525,9 +575,9 @@ return view.extend({
 		o.optional = true;
 
 		o = s.taboption('wifi', form.Value, 'wifi_fq_quantum', _('fq_quantum (AQM)'),
-			_('Debugfs aqm fq_quantum (default 300), applied to every radio.'));
+			_('Debugfs aqm fq_quantum (kernel default 300 ; live 1500), applied to every radio.'));
 		o.datatype = 'range(0,4294967295)';
-		o.placeholder = '300';
+		o.placeholder = '1500';
 		o.optional = true;
 
 		o = s.taboption('wifi', form.ListValue, 'wifi_airtime_flags', _('Airtime fairness'),
@@ -772,7 +822,11 @@ return view.extend({
 			_('Options of /etc/config/firewall used by fw4 to decide which flows enter the ' +
 			  'flowtable (ft). Saved with Save & Apply: the firewall service reloads and ' +
 			  'regenerates the flow add @ft rules. With software offloading (SFO, the chosen ' +
-			  'regime) the gate does not move traffic out of cake_mq.'));
+			  'regime) both the flowtable fast path and the slow path traverse cake_mq; the gate ' +
+			  'selects the slow netfilter path (where qosmark runs; 999-736 DSCP restore runs there ' +
+			  'and also on the software flowtable fast path) rather than removing traffic from ' +
+			  'cake_mq. Flows kept out by ct mark (qosmark ' +
+			  'protect=1) therefore cost the full netfilter path, even for bulk CS0.'));
 		var s3 = m3.section(form.TypedSection, 'defaults', _('Defaults'),
 			_('Flow offloading options of the anonymous defaults section of /etc/config/firewall.'));
 		s3.anonymous = true;
@@ -900,7 +954,10 @@ return view.extend({
 
 		o = s4.option(form.Flag, 'protect', _('Keep out of flowtable'),
 			_('Adds ct mark |= 0x01: the fw4 flowtable gate (ctmark mask 1) keeps the flow on the ' +
-			  'slow path in both directions.'));
+			  'slow path in both directions (qosmark and netfilter hooks; 999-736 DSCP restore ' +
+			  'runs there and also on the flowtable fast path). ' +
+			  'In SFO this does not change whether cake_mq sees the flow, only exposes it to ' +
+			  'those hooks at a CPU cost; the qosmark base rules keep .230/.231 on the slow path.'));
 		o.default = '1';
 		o.rmempty = false;
 

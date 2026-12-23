@@ -55,7 +55,7 @@ series: hunk at 0 offset, 0 fuzz.
  	u64		rate_ns;
  	u16		rate_shft;
  	u16		overflow_timeout;
-@@ -2741,6 +2746,156 @@
+@@ -2743,6 +2748,156 @@
  					 (u64)READ_ONCE(wake_slack_us) * NSEC_PER_USEC);
  }
  
@@ -212,7 +212,7 @@ series: hunk at 0 offset, 0 fuzz.
  static s32 cake_enqueue(struct sk_buff *skb, struct Qdisc *sch,
  			struct sk_buff **to_free)
  {
-@@ -3088,6 +3243,8 @@
+@@ -3090,6 +3245,8 @@
  	struct cake_flow *flow;
  	struct list_head *head;
  	bool first_flow = true;
@@ -221,7 +221,7 @@ series: hunk at 0 offset, 0 fuzz.
  	struct sk_buff *skb;
  	u64 delay;
  	u32 len;
-@@ -3446,12 +3603,29 @@
+@@ -3448,12 +3605,29 @@
  	}
  
  begin:
@@ -251,7 +251,7 @@ series: hunk at 0 offset, 0 fuzz.
  		/* Ici et seulement ici : le shaper d'instance refuse, et le
  		 * paquet reste en file (la garde de tete a etabli qlen >= 1).
  		 * Le compteur overlimits ne distingue pas ce cas de celui de
-@@ -3528,6 +3702,14 @@
+@@ -3530,6 +3704,14 @@
  			return NULL;
  	}
  
@@ -266,7 +266,7 @@ series: hunk at 0 offset, 0 fuzz.
  retry:
  	/* service this class */
  	head = &b->decaying_flows;
-@@ -3546,6 +3728,7 @@
+@@ -3548,6 +3730,7 @@
  	q->cur_flow = flow - b->flows;
  	first_flow = false;
  
@@ -274,7 +274,7 @@ series: hunk at 0 offset, 0 fuzz.
  	/* flow isolation (DRR++) */
  	if (flow->deficit <= 0) {
  		/* Keep all flows with deficits out of the sparse and decaying
-@@ -3683,6 +3866,17 @@
+@@ -3685,6 +3868,17 @@
  	flow->deficit -= len;
  	b->tin_deficit -= len;
  
@@ -292,7 +292,7 @@ series: hunk at 0 offset, 0 fuzz.
  	if (ktime_after(q->time_next_packet, now) && sch->q.qlen) {
  		u64 next = min(ktime_to_ns(q->time_next_packet),
  			       ktime_to_ns(q->failsafe_next_packet));
-@@ -3720,6 +3914,8 @@
+@@ -3722,6 +3916,8 @@
  	for (c = 0; c < CAKE_MAX_TINS; c++)
  		cake_clear_tin(sch, c);
  	memset(q->dscp_memo, 0, sizeof(q->dscp_memo));
@@ -301,7 +301,7 @@ series: hunk at 0 offset, 0 fuzz.
  }
  
  static const struct nla_policy cake_policy[TCA_CAKE_MAX + 1] = {
-@@ -4079,6 +4275,8 @@
+@@ -4081,6 +4277,8 @@
  	qd->buffer_limit = min(qd->buffer_limit,
  			       max(sch->limit * psched_mtu(qdisc_dev(sch)),
  				   q->buffer_config_limit));

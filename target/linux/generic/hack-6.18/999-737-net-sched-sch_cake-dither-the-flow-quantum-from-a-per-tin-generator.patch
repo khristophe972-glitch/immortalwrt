@@ -58,7 +58,7 @@ Ported from openwrt PR #27039 (d134d035ed); rebased on the fork's cake series
  }
  
  /* The host hashes of the addresses in @keys: flow_hash_from_keys() sorts
-@@ -4518,6 +4521,7 @@
+@@ -4520,6 +4523,7 @@
  		INIT_LIST_HEAD(&b->new_flows);
  		INIT_LIST_HEAD(&b->old_flows);
  		INIT_LIST_HEAD(&b->decaying_flows);

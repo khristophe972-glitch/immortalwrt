@@ -251,10 +251,10 @@ keyed by skb->hash and also serves diffserv; cake_change leaves the memo
  {
  	struct cake_sched_data *qd = qdisc_priv(sch);
  	struct cake_sched_config *q = qd->config;
-@@ -2487,8 +2620,21 @@
- 	 */
- 	mark = (skb->mark & q->fwmark_mask) >> q->fwmark_shft;
+@@ -2489,8 +2622,21 @@
  	wash = !!(q->rate_flags & CAKE_FLAG_WASH);
+ 	handle = q->is_shared ? TC_H_MAJ(sch->parent) : sch->handle;
+ 
 -	if (wash)
 -		dscp = cake_handle_diffserv(skb, wash);
 +	if (wash) {
@@ -275,7 +275,7 @@ keyed by skb->hash and also serves diffserv; cake_change leaves the memo
  
  	if (q->tin_mode == CAKE_DIFFSERV_BESTEFFORT)
  		tin = 0;
-@@ -2503,7 +2649,7 @@
+@@ -2505,7 +2651,7 @@
  
  	else {
  		if (!wash)
@@ -284,7 +284,7 @@ keyed by skb->hash and also serves diffserv; cake_change leaves the memo
  		tin = qd->tin_index[dscp];
  
  		if (unlikely(tin >= qd->tin_cnt))
-@@ -2514,7 +2660,8 @@
+@@ -2516,7 +2662,8 @@
  }
  
  static u32 cake_classify(struct Qdisc *sch, struct cake_tin_data **t,
@@ -294,7 +294,7 @@ keyed by skb->hash and also serves diffserv; cake_change leaves the memo
  {
  	struct cake_sched_data *q = qdisc_priv(sch);
  	struct tcf_proto *filter;
-@@ -2547,7 +2694,15 @@
+@@ -2549,7 +2696,15 @@
  			host = TC_H_MAJ(res.classid) >> 16;
  	}
  hash:
@@ -311,7 +311,7 @@ keyed by skb->hash and also serves diffserv; cake_change leaves the memo
  	return cake_hash(*t, skb, flow_mode, flow, host) + 1;
  }
  
-@@ -2605,7 +2760,7 @@
+@@ -2607,7 +2762,7 @@
  #endif
  
  	/* choose flow to insert into */
@@ -320,7 +320,7 @@ keyed by skb->hash and also serves diffserv; cake_change leaves the memo
  	if (idx == 0) {
  		if (ret & __NET_XMIT_BYPASS)
  			qdisc_qstats_drop(sch);
-@@ -3535,6 +3690,7 @@
+@@ -3537,6 +3692,7 @@
  
  	for (c = 0; c < CAKE_MAX_TINS; c++)
  		cake_clear_tin(sch, c);

@@ -44,7 +44,7 @@ Linux 6.18 (netif_tx_owned, IS_ERR_OR_NULL, txq_trans_update(dev, txq)).
  #include <linux/etherdevice.h>
  #include <linux/ethtool.h>
  #include <linux/ethtool_netlink.h>
-@@ -3926,6 +3927,61 @@
+@@ -3926,6 +3927,65 @@
  }
  EXPORT_SYMBOL(netif_skb_features);
  
@@ -53,6 +53,10 @@ Linux 6.18 (netif_tx_owned, IS_ERR_OR_NULL, txq_trans_update(dev, txq)).
 + */
 +static const struct netdev_segment_ops __rcu *segment_ops;
 +static DEFINE_STATIC_KEY_FALSE(segment_enabled);
++/* Not RTNL: a module's parameter lock is held here as its switch is
++ * written, and mac80211 takes that one under RTNL as a radio registers.
++ */
++static DEFINE_MUTEX(segment_lock);
 +
 +int netdev_register_segments(const struct netdev_segment_ops *ops)
 +{
@@ -60,26 +64,26 @@ Linux 6.18 (netif_tx_owned, IS_ERR_OR_NULL, txq_trans_update(dev, txq)).
 +
 +	if (!ops || !ops->ops || !ops->xmit)
 +		return -EINVAL;
-+	rtnl_lock();
++	mutex_lock(&segment_lock);
 +	if (rcu_access_pointer(segment_ops))
 +		ret = -EBUSY;
 +	else {
 +		rcu_assign_pointer(segment_ops, ops);
 +		static_branch_enable(&segment_enabled);
 +	}
-+	rtnl_unlock();
++	mutex_unlock(&segment_lock);
 +	return ret;
 +}
 +EXPORT_SYMBOL_GPL(netdev_register_segments);
 +
 +void netdev_unregister_segments(const struct netdev_segment_ops *ops)
 +{
-+	rtnl_lock();
++	mutex_lock(&segment_lock);
 +	if (rcu_access_pointer(segment_ops) == ops) {
 +		static_branch_disable(&segment_enabled);
 +		RCU_INIT_POINTER(segment_ops, NULL);
 +	}
-+	rtnl_unlock();
++	mutex_unlock(&segment_lock);
 +	synchronize_net();
 +}
 +EXPORT_SYMBOL_GPL(netdev_unregister_segments);
@@ -106,7 +110,7 @@ Linux 6.18 (netif_tx_owned, IS_ERR_OR_NULL, txq_trans_update(dev, txq)).
  static int xmit_one(struct sk_buff *skb, struct net_device *dev,
  		    struct netdev_queue *txq, bool more)
  {
-@@ -4883,10 +4939,24 @@
+@@ -4883,10 +4943,24 @@
  
  	if (likely(!netif_tx_owned(txq, cpu))) {
  		bool is_list = false;
@@ -131,7 +135,7 @@ Linux 6.18 (netif_tx_owned, IS_ERR_OR_NULL, txq_trans_update(dev, txq)).
  		skb = validate_xmit_skb(skb, dev, &again);
  		if (IS_ERR_OR_NULL(skb)) {
  			if (PTR_ERR(skb) == -EINPROGRESS)
-@@ -4900,7 +4970,10 @@
+@@ -4900,7 +4974,10 @@
  			is_list = !!skb->next;
  
  			dev_xmit_recursion_inc();

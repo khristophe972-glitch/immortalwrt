@@ -84,7 +84,7 @@ live buffer limits.
  	return (cake_calc_overhead(q, len, off) * (segs - 1) +
  		cake_calc_overhead(q, last_len, off));
  }
-@@ -2745,7 +2751,9 @@
+@@ -2747,7 +2753,9 @@
  			if (ktime_after(now,
  					ktime_add_ms(q->last_reconfig_time,
  						     250))) {
@@ -95,7 +95,7 @@ live buffer limits.
  				cake_reconfigure(sch);
  			}
  		}
-@@ -2870,9 +2878,17 @@
+@@ -2872,9 +2880,17 @@
  static void cake_clear_tin(struct Qdisc *sch, u16 tin)
  {
  	struct cake_sched_data *q = qdisc_priv(sch);
@@ -113,7 +113,7 @@ live buffer limits.
  	for (q->cur_flow = 0; q->cur_flow < CAKE_QUEUES; q->cur_flow++)
  		while (!!(skb = cake_dequeue_one(sch)))
  			kfree_skb_reason(skb, SKB_DROP_REASON_QUEUE_PURGE);
-@@ -3552,6 +3568,7 @@
+@@ -3554,6 +3570,7 @@
  	u64 byte_target_ns;
  	u8  rate_shft = 0;
  	u64 rate_ns = 0;
@@ -121,7 +121,7 @@ live buffer limits.
  
  	b->flow_quantum = 1514;
  	if (rate) {
-@@ -3559,10 +3576,10 @@
+@@ -3561,10 +3578,10 @@
  		rate_shft = 34;
  		rate_ns = ((u64)NSEC_PER_SEC) << rate_shft;
  		rate_ns = div64_u64(rate_ns, max(MIN_RATE, rate));
@@ -136,7 +136,7 @@ live buffer limits.
  	} /* else unlimited, ie. zero delay */
  
  	b->tin_rate_bps  = rate;
-@@ -3835,12 +3852,19 @@
+@@ -3837,12 +3854,19 @@
  	}
  
  	if (!rate_adjust) {
@@ -156,7 +156,7 @@ live buffer limits.
  	}
  
  	qd->rate_ns   = qd->tins[ft].tin_rate_ns;
-@@ -4002,6 +4026,7 @@
+@@ -4004,6 +4028,7 @@
  	struct cake_sched_data *qd = qdisc_priv(sch);
  	struct cake_sched_config *q = qd->config;
  	bool overhead_changed = false;
@@ -164,7 +164,7 @@ live buffer limits.
  	int ret;
  
  	if (q->is_shared) {
-@@ -4009,9 +4034,16 @@
+@@ -4011,9 +4036,16 @@
  		return -EOPNOTSUPP;
  	}
  
@@ -182,7 +182,7 @@ live buffer limits.
  
  	if (overhead_changed) {
  		qd->max_netlen = 0;
-@@ -4020,13 +4052,22 @@
+@@ -4022,13 +4054,22 @@
  		qd->min_adjlen = ~0;
  	}
  
@@ -209,7 +209,7 @@ live buffer limits.
  }
  
  static void cake_destroy(struct Qdisc *sch)
-@@ -4083,10 +4124,6 @@
+@@ -4085,10 +4126,6 @@
  	if (err)
  		return err;
  
@@ -220,7 +220,7 @@ live buffer limits.
  	qd->tins = kvcalloc(CAKE_MAX_TINS, sizeof(struct cake_tin_data),
  			    GFP_KERNEL);
  	if (!qd->tins)
-@@ -4656,7 +4693,11 @@
+@@ -4658,7 +4695,11 @@
  
  static int __init cake_module_init(void)
  {
