@@ -790,6 +790,19 @@ return view.extend({
 		o.default = '0';
 		o.rmempty = false;
 
+		o = s3.option(form.Flag, 'bridge_flow_offloading', _('Bridge flow offloading'),
+			_('Software flowtable for bridged LAN traffic (bridge fw4 flowtable). Must follow ' +
+			  'the WAN setting: keep on (1) = SFO on both.'));
+		o.default = '1';
+		o.rmempty = false;
+
+		o = s3.option(form.Flag, 'bridge_flow_offloading_hw', _('Bridge hardware offloading'),
+			_('Must follow the WAN setting: keep off (0) = SFO on both. On would ask for hardware ' +
+			  'offload on the bridge flowtable (flags offload on fb); keep it 0 so the bridge ' +
+			  'follows the WAN SFO regime. stats reports a problem if it is 1.'));
+		o.default = '0';
+		o.rmempty = false;
+
 		o = s3.option(form.Flag, 'flow_offloading_bulk', _('Bulk flows only'),
 			_('Only add flows whose per-direction byte count and average packet size exceed the ' +
 			  'thresholds below.'));

@@ -17,7 +17,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
 | `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active les services qosmark et qos-mt6000-system a l'installation |
-| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 677 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
+| `package/qos-mt6000/tests/test-qos-mt6000.sh` | 681 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
 
@@ -121,7 +121,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   des options UCI, pas un etat du qdisc).
 * **Snapshot / undo** : `snapshot` ecrit dans `/etc/qos-mt6000/backup/` (0700, fichiers 600)
   la configuration effective de `qos-mt6000` et `qosmark` (`uci show`) et les options
-  `flow_offloading*` de `firewall` (liste blanche) ; `undo` restaure les sections et options
+  `flow_offloading*` + `bridge_flow_offloading*` de `firewall` (liste blanche) ; `undo` restaure les sections et options
   sauvegardees (listes via `uci add_list`), supprime les sections et options ajoutees depuis
   dans ces deux configs et restaure les options firewall, puis `uci commit` (le trigger procd
   recharge les services). Les sections anonymes (`@rule[N]`) sont ignorees et signalees
@@ -148,7 +148,8 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   divergent ou parametre noyau absent quand il vaut 1 (999-9940), `dscp_learn` /
   `dscp_restore` / `dscp_restore_nf` configures mais divergents ou parametre absent,
   `wnd_min_bytes` / `wnd_hold_ms` / `wake_slack_us` / `ecn_fail_count` / `l4s_ramp` /
-  `mq_bulk_ahead` configures mais divergents ou parametre absent (les parametres de module
+  `mq_bulk_ahead` configures mais divergents ou parametre absent, `bridge_flow_offloading_hw=1`
+  (HFO du bridge alors que SFO attendu) (les parametres de module
   booleens s'affichent `Y`/`N` dans sysfs : normalises en 0/1 avant comparaison et dans le
   JSON ; le JSON expose `config.sch_params`, `live.sch_params` normalises et
   `live.wnd_counters` en lecture seule). Les valeurs de config
@@ -287,7 +288,9 @@ sauter, sans coupure ni remise a zero des compteurs). Cote noyau, `nf_conntrack`
 avant `S26qos-mt6000` ; `sch_cake` est charge par `tc qdisc replace` quand `enabled=1` (si
 `enabled=0`, `dscp_restore` est ignore tant que le module n'est pas charge). Un
 formulaire « Flowtable gate (fw4) » edite les options du gate dans `/etc/config/firewall`
-(`flow_offloading`, `_hw`, `_bulk`, `_bulk_bytes`, `_bulk_avgpkt`, `_dscp0`, `_ctmark`) :
+(`flow_offloading`, `_hw`, `_bulk`, `_bulk_bytes`, `_bulk_avgpkt`, `_dscp0`, `_ctmark`, et
+`bridge_flow_offloading` / `bridge_flow_offloading_hw` — le bridge suit le WAN : SFO sur les
+deux, defauts 1/0 ; `stats` signale un probleme si `bridge_flow_offloading_hw=1`) :
 Save & Apply commit le fichier, le trigger procd de l'init `firewall` recharge fw4 ; l'ACL
 rpcd du paquet LuCI inclut `firewall` en lecture/ecriture pour cela. Pour chaque cas (sens et
 `dscp0`), fw4 emet deux regles : une pour UDP (`meta l4proto udp`) et une pour TCP qui exclut

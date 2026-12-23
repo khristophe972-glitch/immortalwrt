@@ -1193,6 +1193,7 @@ printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offl
 printf 'firewall.@defaults[0].flow_offloading_bulk=1\nfirewall.@defaults[0].flow_offloading_bulk_bytes=262144\n' >> "$T/uci.conf"
 printf 'firewall.@defaults[0].flow_offloading_bulk_avgpkt=700\nfirewall.@defaults[0].flow_offloading_dscp0=1\n' >> "$T/uci.conf"
 printf 'firewall.@defaults[0].flow_offloading_ctmark=128\n' >> "$T/uci.conf"
+printf 'firewall.@defaults[0].bridge_flow_offloading=1\nfirewall.@defaults[0].bridge_flow_offloading_hw=0\n' >> "$T/uci.conf"
 printf 'qos-mt6000.global.dscp_learn=1\nqos-mt6000.global.dscp_restore_nf=0\n' >> "$T/uci.conf"
 printf 'N' > "$T/dscp_learn"
 printf 'Y' > "$T/dscp_restore"
@@ -1203,6 +1204,7 @@ expect_rc 0 "dscp reussit"
 expect_out "table inet qosmark" "la table qosmark est affichee"
 expect_out "ct mark set ct mark | 0x00000080" "les regles de marquage sont affichees"
 expect_out "flow_offloading=1 hardware=0 bulk=1 bulk_bytes=262144 bulk_avgpkt=700 dscp0=1 ctmark=128" "le gate fw4 est affiche"
+expect_out "bridge_offloading=1 bridge_hardware=0 (SFO attendu : 1/0 comme le WAN)" "le reglage bridge (SFO) est affiche"
 expect_out "flow add @ft" "la regle flow add @ft live est affichee"
 expect_out "dscp_learn=N (nf_conntrack, UCI=1)" "le parametre dscp_learn et sa valeur UCI sont lus"
 expect_out "dscp_restore=Y (sch_cake, UCI=-)" "le parametre dscp_restore et UCI absent sont lus"
@@ -1222,6 +1224,7 @@ run dscp
 expect_rc 0 "dscp avec nft en echec et sysfs absents reussit (rc 0)"
 expect_out "(table absente)" "table qosmark absente : signalee"
 expect_out "flow_offloading=- hardware=- bulk=- bulk_bytes=- bulk_avgpkt=- dscp0=- ctmark=-" "options fw4 absentes : tirets"
+expect_out "bridge_offloading=- bridge_hardware=- (SFO attendu : 1/0 comme le WAN)" "options bridge absentes : tirets"
 expect_out "(aucune)" "aucune regle flow add : signale"
 expect_out "dscp_learn=absent (nf_conntrack, UCI=-)" "parametre dscp_learn absent : signale"
 expect_out "dscp_restore=absent (sch_cake, UCI=-)" "parametre dscp_restore absent : signale"
@@ -2296,6 +2299,20 @@ echo "qdisc cake_mq 8001: root" > "$T/state.eth1"
 run start
 expect_rc 1 "start refuse un root etranger"
 [ ! -e "$T/qos.owner" ] && ok "refus start : aucun OWNER cree" || ko "OWNER cree malgre le refus"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'firewall.@defaults[0].bridge_flow_offloading=1\nfirewall.@defaults[0].bridge_flow_offloading_hw=1\n' >> "$T/uci.conf"
+run stats
+expect_out "bridge_flow_offloading_hw: 1 (offload materiel bridge) alors que SFO attendu" "stats signale l offload materiel bridge"
+teardown
+
+setup
+echo "qdisc cake_mq 8001: root bandwidth 850Mbit diffserv4" > "$T/state.eth1"
+printf 'firewall.@defaults[0].bridge_flow_offloading=1\nfirewall.@defaults[0].bridge_flow_offloading_hw=0\n' >> "$T/uci.conf"
+run stats
+expect_out '"problems":[]' "stats : bridge SFO (1/0) aucun probleme"
 teardown
 
 echo "[usage]"

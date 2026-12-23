@@ -101,7 +101,7 @@ OWNER=${QOS_OWNER:-/var/run/qos-mt6000.started}
 # uniquement les cles sauvegardees (les autres restent telles quelles).
 BKDIR=${QOS_BACKUP_DIR:-/etc/qos-mt6000/backup}
 BK_CONFIGS="qos-mt6000 qosmark"
-BK_FW_KEYS="flow_offloading flow_offloading_hw flow_offloading_bulk flow_offloading_bulk_bytes flow_offloading_bulk_avgpkt flow_offloading_dscp0 flow_offloading_ctmark"
+BK_FW_KEYS="flow_offloading flow_offloading_hw flow_offloading_bulk flow_offloading_bulk_bytes flow_offloading_bulk_avgpkt flow_offloading_dscp0 flow_offloading_ctmark bridge_flow_offloading bridge_flow_offloading_hw"
 KNOBS="sync_time_ns active_window_ns active_release active_hold tin_share tin_hold tin_cap rebalance ewma_shift v1_headroom_shift v1_sat_shift v2_spare_pct flow_weight"
 
 log() {
@@ -2579,6 +2579,13 @@ do_stats() {
 			problem "$k: config $v, reel $actual"
 	done
 
+	# Le bridge suit le WAN (SFO sur les deux, 23/12) : demander l'offload
+	# materiel du bridge (flags offload sur fb) sort du regime SFO retenu
+	# (le drapeau fb est cosmetique cote noyau, cf. sante-du-fork.md).
+	case "$(fw_get firewall.@defaults[0].bridge_flow_offloading_hw)" in
+	1) problem "bridge_flow_offloading_hw: 1 (offload materiel bridge) alors que SFO attendu (0, comme le WAN)" ;;
+	esac
+
 	printf '"problems":[%s]}\n' "$PROBLEMS"
 	return 0
 }
@@ -2640,6 +2647,10 @@ do_dscp() {
 		"$(fw_get firewall.@defaults[0].flow_offloading_bulk_avgpkt)" \
 		"$(fw_get firewall.@defaults[0].flow_offloading_dscp0)" \
 		"$(fw_get firewall.@defaults[0].flow_offloading_ctmark)"
+	# Le bridge suit le WAN : SFO sur les deux (offload logiciel, pas de HFO).
+	printf 'bridge_offloading=%s bridge_hardware=%s (SFO attendu : 1/0 comme le WAN)\n' \
+		"$(fw_get firewall.@defaults[0].bridge_flow_offloading)" \
+		"$(fw_get firewall.@defaults[0].bridge_flow_offloading_hw)"
 
 	echo
 	echo "== Regles flow add @ft (live) =="
