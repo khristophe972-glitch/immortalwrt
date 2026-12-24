@@ -1,0 +1,78 @@
+Subject: net/sched: sch_cake: cake_mq: give orphaned sub-qdiscs their own config
+
+Replacing a cake_mq by another multi-queue qdisc destroys it before its
+sub-cakes: qdisc_graft() notifies and destroys the old root, then runs
+the new qdisc's attach (mq_attach) which grafts new children and puts the
+old ones. The old sub-cakes stay on the tx queues meanwhile and their
+qd->config still points into the freed cake_mq private data
+(priv->cake_config), a use-after-free latent on any access in that
+window.
+
+Give each sub-cake still pointing to priv->cake_config a copy of the
+configuration in its own initial_config, with is_shared cleared and the
+shared sync state reset, and point qd->config at that copy before the
+parent memory is freed. This mirrors pesa1234/openwrt 999-712's
+cake_mq_orphan_children(), without its mq_hosts/mq_txqs tables (this
+series has none); shared_last_checked/shared_active_queues and
+shared_tin_active are reset too since they are this tree's shared state.
+
+Observable (transient, during the replacement window between
+cake_mq_destroy and the new root's attach): each sub-cake still on a tx
+queue has qd->config == &qd->initial_config with is_shared == false, so
+the qdisc_reset() mq_attach() runs on it and no access reaches the freed
+parent's cake_config. After the replace no old sub-cake remains; witness
+by kprobe/ftrace on cake_mq_orphan_children or on the child's
+qdisc_reset.
+No upstream equivalent (cake_mq fork patch). Anchors regenerated on
+6.18.66 + the full generic series (after 999-743): 0 offset, 0 fuzz.
+
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -8449,9 +8449,47 @@
+ 	struct cake_sched_config cake_config;
+ };
+ 
++/* Replacing a cake_mq by another multi-queue qdisc destroys it before its
++ * sub-cakes, which stay on the tx queues until the new one's attach puts
++ * them. Each gets a copy of the config, as a plain CAKE with no shared
++ * state, so that nothing reaches the shared config once the parent is gone.
++ */
++static void cake_mq_orphan_children(struct Qdisc *sch)
++{
++	struct cake_mq_sched *priv = qdisc_priv(sch);
++	struct net_device *dev = qdisc_dev(sch);
++	unsigned int ntx;
++
++	for (ntx = 0; ntx < dev->num_tx_queues; ntx++) {
++		struct Qdisc *chld = rtnl_dereference(netdev_get_tx_queue(dev, ntx)->qdisc_sleeping);
++		struct cake_sched_data *qd;
++
++		if (!chld || chld->ops != &cake_qdisc_ops)
++			continue;
++		qd = qdisc_priv(chld);
++		if (qd->config != &priv->cake_config)
++			continue;
++
++		sch_tree_lock(chld);
++		qd->initial_config = priv->cake_config;
++		spin_lock_init(&qd->initial_config.sync_lock);
++		qd->initial_config.is_shared = false;
++		qd->initial_config.shared_last_checked = 0;
++		qd->initial_config.shared_active_queues = 1;
++		memset(qd->initial_config.shared_tin_active, 0,
++		       sizeof(qd->initial_config.shared_tin_active));
++		qd->config = &qd->initial_config;
++		qd->active_queues = 1;
++		qd->last_synced_tick = 0;
++		qd->rb_cap = 0;
++		sch_tree_unlock(chld);
++	}
++}
++
+ static void cake_mq_destroy(struct Qdisc *sch)
+ {
+ 	mq_destroy_common(sch);
++	cake_mq_orphan_children(sch);
+ }
+ 
+ static int cake_mq_init(struct Qdisc *sch, struct nlattr *opt,

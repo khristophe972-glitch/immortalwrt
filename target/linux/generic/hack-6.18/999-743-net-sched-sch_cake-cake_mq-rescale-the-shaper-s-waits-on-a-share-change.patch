@@ -1,0 +1,136 @@
+Subject: net/sched: sch_cake: cake_mq: rescale the shaper's waits on a share change
+
+A cake_mq sub-cake's shaper waits (time_next_packet,
+failsafe_next_packet and each tin's time_next_packet) are computed at the
+share it shaped at. When the share changes -- another active queue goes
+idle, a rebalance target moves, or a qdisc change resets it -- a wait
+computed at the old share keeps the packet held until the old deadline:
+a raised share only takes effect after it expires.
+
+Rescale the waits by old/new, capped at one second, whenever the applied
+share changes, and in cake_reconfigure() when the sub-cake goes back to
+the whole configured rate until the next sync. The old applied share is
+rb_cap (full rate before the first sync, set by cake_reconfigure()).
+With tin_share, each tin's rate differs from the instance share (active
+tin count and tin_cap), so each tin's wait follows its own old/new
+tin_rate_bps pair, captured before the rate change. mq_bulk_due mirrors
+the old time_next_packet (999-735) and is rescaled with it.
+
+Adapted from pesa1234/openwrt 999-712 (991c3b8a2c + baaa28ba1b,
+cake_mq_rescale_wait/rescale_waits and its cake_reconfigure hook) to this
+tree's cake_mq series (999-714..742): no mq_rate field here, per-tin
+rescale for tin_share, mq_bulk_due included, rb_cap kept as the applied
+share. No upstream equivalent (fork-only cake_mq rebalance series).
+Anchors regenerated on 6.18.66 + the full generic series: 0 offset,
+0 fuzz.
+
+Observable: after a sub-cake's share increases (another instance idle,
+or a rebalance target moves), the next packet is no longer held by the
+wait computed at the previous share; with tin_share each tin's wait
+follows its own new rate. Before this patch the wait stayed at the old
+deadline; the qdisc watchdog's 200us rearm only rechecked it.
+
+--- a/net/sched/sch_cake.c
++++ b/net/sched/sch_cake.c
+@@ -6695,6 +6695,49 @@
+ 			kfree_skb_reason(skb, SKB_DROP_REASON_QUEUE_PURGE);
+ }
+ 
++/* A new share also applies to what the shaper already waits for: a packet
++ * sent at a small share may have pushed the next send far ahead. A second
++ * at most, as pesa1234's 999-712 does for its own share change.
++ */
++static ktime_t cake_mq_rescale_wait(ktime_t next, ktime_t now, u64 old,
++				    u64 share)
++{
++	s64 left = ktime_to_ns(ktime_sub(next, now));
++
++	if (left <= 0 || !old || !share || old == share)
++		return next;
++	return ktime_add_ns(now, min_t(u64, mul_u64_u64_div_u64(left, old, share),
++				       NSEC_PER_SEC));
++}
++
++/* Rescale the instance's waits and each tin's waits from the rates they
++ * were computed at (old_share / old_tin_bps) to the new ones. per-tin rates
++ * differ from the instance share with tin_share: 999-740 splits them by
++ * their active count and tin_cap, so each tin's wait follows its own ratio.
++ */
++static void cake_mq_rescale_waits(struct cake_sched_data *q, ktime_t now,
++				  u64 old_share, u64 new_share,
++				  const u64 *old_tin_bps)
++{
++	u16 tin;
++
++	q->time_next_packet = cake_mq_rescale_wait(q->time_next_packet, now,
++						   old_share, new_share);
++	q->failsafe_next_packet = cake_mq_rescale_wait(q->failsafe_next_packet,
++						       now, old_share, new_share);
++	if (q->mq_bulk_due)
++		q->mq_bulk_due = cake_mq_rescale_wait(q->mq_bulk_due, now,
++						      old_share, new_share);
++	for (tin = 0; tin < q->tin_cnt; tin++) {
++		struct cake_tin_data *b = &q->tins[tin];
++		u64 old = old_tin_bps ? old_tin_bps[tin] : old_share;
++
++		b->time_next_packet = cake_mq_rescale_wait(b->time_next_packet,
++							   now, old,
++							   b->tin_rate_bps);
++	}
++}
++
+ static struct sk_buff *cake_dequeue(struct Qdisc *sch)
+ {
+ 	struct cake_sched_data *q = qdisc_priv(sch);
+@@ -6955,6 +6998,8 @@
+ 				u32 tin_vec[CAKE_MAX_TINS];
+ 				u64 new_rate = 0;
+ 				u64 rate_bps = READ_ONCE(cfg->rate_bps);
++				u64 old_share = READ_ONCE(q->rb_cap);
++				u64 old_tin_bps[CAKE_MAX_TINS] = { 0 };
+ 				u32 j;
+ 
+ 				tick = READ_ONCE(cfg->shared_last_checked);
+@@ -6976,6 +7021,9 @@
+ 						new_rate = act > 1 ?
+ 							div64_u64(rate_bps, act) : rate_bps;
+ 
++					for (j = 0; j < q->tin_cnt; j++)
++						old_tin_bps[j] = q->tins[j].tin_rate_bps;
++
+ 					if (tin_share && new_rate < rate_bps) {
+ 						u32 i, tin_cap = min_t(u32, READ_ONCE(g_mq_tin_cap), 100);
+ 						u64 cap = div64_u64(new_rate * (u64)tin_cap, 100);
+@@ -7023,6 +7071,9 @@
+ 						cake_configure_rates(sch, new_rate, true);
+ 					}
+ 
++					if (q->config->is_shared)
++						cake_mq_rescale_waits(q, now, old_share,
++								      new_rate, old_tin_bps);
+ 					WRITE_ONCE(q->rb_cap, new_rate);
+ 					q->active_queues = act;
+ 					q->last_synced_tick = tick;
+@@ -7718,9 +7769,22 @@
+ {
+ 	struct cake_sched_data *qd = qdisc_priv(sch);
+ 	struct cake_sched_config *q = qd->config;
++	u64 old_share = READ_ONCE(qd->rb_cap);
++	u64 old_tin_bps[CAKE_MAX_TINS] = { 0 };
++	u16 tin;
++
++	for (tin = 0; tin < qd->tin_cnt; tin++)
++		old_tin_bps[tin] = qd->tins[tin].tin_rate_bps;
+ 
+ 	cake_configure_rates(sch, qd->config->rate_bps, false);
+ 
++	if (q->is_shared) {
++		if (old_share)
++			cake_mq_rescale_waits(qd, ktime_get(), old_share,
++					      q->rate_bps, old_tin_bps);
++		WRITE_ONCE(qd->rb_cap, q->rate_bps);
++	}
++
+ 	if (q->buffer_config_limit) {
+ 		qd->buffer_limit = q->buffer_config_limit;
+ 	} else if (q->rate_bps) {
