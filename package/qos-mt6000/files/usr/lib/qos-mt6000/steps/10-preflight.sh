@@ -19,5 +19,7 @@ step_10_preflight() {
 		return 1
 	fi
 	check_tx_queues || return 1
+	# Ne demonter l'ancien script qu'apres validation complete du nouveau.
+	teardown_previous_script || return 1
 	return 0
 }

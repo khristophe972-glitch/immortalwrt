@@ -30,6 +30,23 @@ unset _sf
 QUEUE_SCRIPT_NAME=
 QUEUE_SCRIPT_PATH=
 
+# Script de queue actif (persiste entre start/reload/stop pour appeler son
+# qs_teardown lors d'un changement de script).
+active_script_file() {
+	printf '%s' "${QOS_ACTIVE_SCRIPT:-${STATE}.script}"
+}
+active_script_read() {
+	local f
+	f=$(active_script_file)
+	[ -f "$f" ] && cat "$f" 2> /dev/null
+}
+active_script_write() {
+	printf '%s\n' "$1" > "$(active_script_file)" 2> /dev/null || true
+}
+active_script_clear() {
+	rm -f "$(active_script_file)" 2> /dev/null || true
+}
+
 queue_setup_name() {
 	local n
 	n=$(cfg queue_setup_script)
@@ -163,6 +180,27 @@ cmd_verify() {
 	return 0
 }
 
+teardown_previous_script() {
+	local prev new path rc
+	prev=$(active_script_read)
+	new=$(queue_setup_name)
+	[ -n "$prev" ] || return 0
+	[ "$prev" = "$new" ] && return 0
+	path=$(queue_probe "$prev" 2> /dev/null) || {
+		log "ancien queue setup script '$prev' introuvable : teardown ignore"
+		active_script_clear
+		return 0
+	}
+	log "changement de queue setup script : $prev -> $new (teardown de l'ancien)"
+	( . "$path" 2>/dev/null
+	  if command -v qs_teardown > /dev/null 2>&1; then qs_teardown; else do_stop; fi )
+	rc=$?
+	if [ "$rc" = 0 ]; then
+		active_script_clear
+	fi
+	return $rc
+}
+
 start_orchestrated() {
 	local rc s
 	journal_begin start
@@ -187,16 +225,27 @@ start_orchestrated() {
 			return 1
 		fi
 	done
+	active_script_write "$QUEUE_SCRIPT_NAME"
 	log "actif sur $DEV : $(tc_kind "$QDISC") $ARGS"
 	journal_end start ok
 	return 0
 }
 
 stop_orchestrated() {
-	local rc
+	local rc prev path
 	journal_begin stop
-	journal_log "queue_setup=${QUEUE_SCRIPT_NAME:-none}"
-	if queue_select > /dev/null 2>&1 && command -v qs_teardown > /dev/null 2>&1; then
+	load_config
+	prev=$(active_script_read)
+	journal_log "queue_setup=${prev:-${QUEUE_SCRIPT_NAME:-none}}"
+	if [ -n "$prev" ] && path=$(queue_probe "$prev" 2> /dev/null); then
+		( . "$path" 2>/dev/null
+		  if command -v qs_teardown > /dev/null 2>&1; then qs_teardown; else do_stop; fi )
+		rc=$?
+	elif [ -n "$prev" ]; then
+		log "queue setup script actif '$prev' introuvable : stop historique"
+		do_stop
+		rc=$?
+	elif queue_select > /dev/null 2>&1 && command -v qs_teardown > /dev/null 2>&1; then
 		qs_teardown
 		rc=$?
 	else
@@ -204,6 +253,7 @@ stop_orchestrated() {
 		rc=$?
 	fi
 	if [ "$rc" = 0 ]; then
+		active_script_clear
 		journal_end stop ok
 	else
 		journal_end stop fail
