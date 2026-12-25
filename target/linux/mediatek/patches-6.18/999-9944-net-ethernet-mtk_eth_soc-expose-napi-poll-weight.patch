@@ -1,0 +1,157 @@
+Subject: net: ethernet: mtk_eth_soc: expose the NAPI poll weight as napi_weight
+
+The driver sets every TX and RX NAPI's poll weight to a compile-time
+MTK_NAPI_WEIGHT (256, vendor SDK, 999-2719). Changing it to test smaller
+bursts handed to the stack and to CAKE currently means patching and
+rebuilding the kernel.
+
+Replace the define with a napi_weight module parameter (0644, default
+256). At registration the NAPI calls take READ_ONCE(napi_weight); when
+written at runtime the setter validates 1-1024 and updates the existing
+tx_napi and the registered rx_napi[] weight fields, which __napi_poll()
+reads for the next poll. driver_for_each_device() reaches the mtk_eth
+instances under device_lock(); mtk_remove() clears the drvdata so a
+concurrent write cannot touch a removed instance. A write before the
+driver is registered only sets the value for future probes. No upstream
+equivalent.
+
+Observable fact: /sys/module/mtk_eth/parameters/napi_weight appears
+(0644) and reads 256; writing 128 changes the NAPI poll budget without
+recompiling or reloading, visible in the napi:napi_poll tracepoint as
+budget=128 for the napi/mtk_eth-* NAPI (budget is the weight passed to
+the poll). Out-of-range values return -EINVAL and keep the old weight;
+the default 256 leaves behaviour as before (999-2719).
+
+The patch must stay after 999-9910 and 999-9931, which touch the same
+netif_napi_add_weight() block. Anchors regenerated on 6.18.66 + the full
+generic and mediatek series: 0 offset, 0 fuzz.
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -30,6 +30,7 @@
+ #include <linux/bitfield.h>
+ #include <linux/debugfs.h>
+ #include <linux/string.h>
++#include <linux/kstrtox.h>
+ #include <linux/uaccess.h>
+ #include <linux/ethtool.h>
+ #include <linux/netlink.h>
+@@ -48,6 +49,13 @@
+ module_param_named(msg_level, mtk_msg_level, int, 0);
+ MODULE_PARM_DESC(msg_level, "Message level (-1=defaults,0=none,...,16=all)");
+ 
++/* How many packets one NAPI poll may take, on every TX and RX NAPI.
++ * 256 is what the vendor SDK chose (999-2719); kept runtime-tunable through
++ * /sys/module/mtk_eth/parameters/napi_weight so it can be lowered without
++ * recompiling and without waiting for a reload.
++ */
++static int mtk_napi_weight = 256;
++
+ #define MTK_ETHTOOL_STAT(x) { #x, \
+ 			      offsetof(struct mtk_hw_stats, x) / sizeof(u64) }
+ 
+@@ -7327,15 +7335,15 @@
+ 	eth->dummy_dev->threaded = 1;
+ 	strcpy(eth->dummy_dev->name, "mtk_eth");
+ 	netif_napi_add_weight(eth->dummy_dev, &eth->tx_napi, mtk_napi_tx,
+-			      MTK_NAPI_WEIGHT);
++			      READ_ONCE(mtk_napi_weight));
+ 	netif_napi_add_weight(eth->dummy_dev, &eth->rx_napi[0].napi, mtk_napi_rx,
+-			      MTK_NAPI_WEIGHT);
++			      READ_ONCE(mtk_napi_weight));
+ 
+ 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS)) {
+ 		for (i = 1; i < MTK_RX_RSS_NUM; i++)
+ 			netif_napi_add_weight(eth->dummy_dev,
+ 					      &eth->rx_napi[MTK_RSS_RING(i)].napi,
+-					      mtk_napi_rx, MTK_NAPI_WEIGHT);
++					      mtk_napi_rx, READ_ONCE(mtk_napi_weight));
+ 	}
+ 
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+@@ -7391,6 +7399,8 @@
+ 	struct mtk_mac *mac;
+ 	int i;
+ 
++	platform_set_drvdata(pdev, NULL);
++
+ 	/* stop all devices to make sure that dma is properly shut down */
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+ 		if (!eth->netdev[i])
+@@ -7725,6 +7735,66 @@
+ 	},
+ };
+ 
++/* New weight is read by __napi_poll() on the next poll; no lock is needed for
++ * the int, and a poll already running finishes with the weight it took.
++ * device_lock() excludes probe/remove; mtk_remove() clears the drvdata under
++ * that lock so the instance cannot go away while its NAPI weights are written.
++ */
++static int mtk_napi_weight_update(struct device *dev, void *data)
++{
++	struct mtk_eth *eth;
++	int weight = *(int *)data;
++	int i;
++
++	device_lock(dev);
++	eth = dev_get_drvdata(dev);
++	if (!eth || !eth->soc) {
++		device_unlock(dev);
++		return 0;
++	}
++
++	WRITE_ONCE(eth->tx_napi.weight, weight);
++	WRITE_ONCE(eth->rx_napi[0].napi.weight, weight);
++	if (MTK_HAS_CAPS(eth->soc->caps, MTK_RSS)) {
++		for (i = 1; i < MTK_RX_RSS_NUM; i++)
++			WRITE_ONCE(eth->rx_napi[MTK_RSS_RING(i)].napi.weight,
++				   weight);
++	}
++	device_unlock(dev);
++
++	return 0;
++}
++
++static int mtk_napi_weight_set(const char *val, const struct kernel_param *kp)
++{
++	int old = READ_ONCE(mtk_napi_weight);
++	int weight, ret;
++
++	ret = kstrtoint(val, 0, &weight);
++	if (ret)
++		return ret;
++	if (weight < 1 || weight > 1024)
++		return -EINVAL;
++
++	WRITE_ONCE(mtk_napi_weight, weight);
++	if (!mtk_driver.driver.p)
++		return 0;
++
++	ret = driver_for_each_device(&mtk_driver.driver, NULL, &weight,
++				     mtk_napi_weight_update);
++	if (ret)
++		WRITE_ONCE(mtk_napi_weight, old);
++	return ret;
++}
++
++static const struct kernel_param_ops mtk_napi_weight_ops = {
++	.set = mtk_napi_weight_set,
++	.get = param_get_int,
++};
++
++module_param_cb(napi_weight, &mtk_napi_weight_ops, &mtk_napi_weight, 0644);
++MODULE_PARM_DESC(napi_weight, "NAPI poll weight for the TX and RX NAPI (1-1024, default 256)");
++
+ module_platform_driver(mtk_driver);
+ 
+ MODULE_LICENSE("GPL");
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -45,7 +45,6 @@
+ #define MTK_DMA_SIZE(x)		(SZ_##x)
+ #define MTK_FQ_DMA_HEAD		32
+ #define MTK_FQ_DMA_LENGTH	2048
+-#define MTK_NAPI_WEIGHT		256
+ #define MTK_RX_ETH_HLEN		(ETH_HLEN + ETH_FCS_LEN)
+ #define MTK_RX_HLEN		(NET_SKB_PAD + MTK_RX_ETH_HLEN + NET_IP_ALIGN)
+ #define MTK_DMA_DUMMY_DESC	0xffffffff
