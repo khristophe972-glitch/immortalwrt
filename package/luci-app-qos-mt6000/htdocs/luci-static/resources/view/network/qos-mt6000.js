@@ -140,6 +140,17 @@ function validatePorts(section_id, value) {
 	return true;
 }
 
+function parseQueueSetups(text) {
+	var out = [];
+	(text || '').split(/\n/).forEach(function(line) {
+		var p = line.split('|');
+		if (!p[0] || !/^[A-Za-z0-9_-]+$/.test(p[0]))
+			return;
+		out.push({ name: p[0], desc: p[1] || '', path: p[2] || '' });
+	});
+	return out;
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
@@ -153,7 +164,8 @@ return view.extend({
 			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'snapshot-status' ]), ''),
 			fs.exec_direct(QOSMARK_SCRIPT, [ 'check' ]).catch(function(e) {
 				return _('qosmark check failed: ') + ((e && e.message) || String(e));
-			})
+			}),
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'queue-setups', 'list' ]), '')
 		]);
 	},
 
@@ -167,6 +179,8 @@ return view.extend({
 		var ownerText = (data && data[6]) || '';
 		var snapText = (data && data[7]) || '';
 		var qosmarkCheckText = (data && data[8]) || '';
+		var qsText = (data && data[9]) || '';
+		var qsList = parseQueueSetups(qsText);
 		var m, s, o;
 
 		m = new form.Map('qos-mt6000', _('GL-MT6000 QoS'),
@@ -210,6 +224,30 @@ return view.extend({
 		o.default = 'cake-wnd';
 		o.rmempty = false;
 
+		o = s.taboption('qdisc', form.ListValue, 'queue_setup_script', _('Queue setup script'),
+			_('Script de queue choisi par mt6000_QOS-script.sh (repertoires queue-setup et ' +
+			  '/etc/qos-mt6000/queue-setup.d). Le script reste l\'autorite : un nom inconnu ou ' +
+			  'invalide est refuse avant toute ecriture tc.'));
+		if (!qsList.length)
+			qsList = [ { name: 'cake_mq', desc: 'Root cake_mq/cake/cake-wnd (historique qos-mt6000)' } ];
+		try {
+			var sd = JSON.parse(statsText || '');
+			var curQs = sd && sd.config && sd.config.queue_setup_script;
+			if (curQs && /^[A-Za-z0-9_-]+$/.test(curQs) && !qsList.some(function(q) { return q.name === curQs; }))
+				qsList.push({ name: curQs, desc: _('configured (not found in queue-setup directories)') });
+		} catch (e) {}
+		qsList.forEach(function(q) {
+			o.value(q.name, q.desc ? (q.name + ' — ' + q.desc) : q.name);
+		});
+		o.default = 'cake_mq';
+		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			if (value == null || value === '')
+				return true;
+			return /^[A-Za-z0-9_-]+$/.test(value) ? true :
+				_('Use a queue setup script name (letters, digits, _ or -).');
+		};
+
 		o = s.taboption('qdisc', form.ListValue, 'qdma_tx_dim', _('QDMA TX moderation'),
 			_('Layout of QDMA\'s delay interrupt register: off keeps the in-tree one, on writes it as upstream. ' +
 			  'No effect on a kernel without the parameter (999-2731).'));
@@ -229,8 +267,8 @@ return view.extend({
 
 		o = s.taboption('qdisc', form.Value, 'bandwidth', _('Bandwidth'),
 			_('Shaper rate with its unit, for example 850Mbit, or "unlimited".'));
-		o.placeholder = '850Mbit';
-		o.default = '850Mbit';
+		o.placeholder = '550Mbit';
+		o.default = '550Mbit';
 		o.rmempty = false;
 		o.validate = validateRate;
 
@@ -297,8 +335,8 @@ return view.extend({
 			_('Round-trip time that the AQM assumes: a duration such as 30ms, or a keyword ' +
 			  '(metro 10ms, regional 30ms, internet 100ms). It should cover the RTT of the flows ' +
 			  'that must keep their full throughput.'));
-		o.placeholder = '10ms';
-		o.default = '10ms';
+		o.placeholder = '20ms';
+		o.default = '20ms';
 		o.rmempty = false;
 		o.validate = validateRtt;
 
@@ -1247,6 +1285,9 @@ return view.extend({
 					  '-' ],
 					[ _('Root qdisc'), c.qdisc || '-',
 					  l.root_kind ? l.root_kind : _('none') ],
+					[ _('Queue setup script'),
+					  c.queue_setup_script || 'cake_mq',
+					  d.queue_setup ? (d.queue_setup.valid === false ? _('invalid') : (d.queue_setup.active || '-')) : '-' ],
 					[ _('Device'), c.device || '-', '-' ],
 					[ _('Bandwidth'), c.bandwidth || _('default'),
 					  bw ? bw : '-' ],
@@ -1447,12 +1488,34 @@ return view.extend({
 			return runBk('owner-clear');
 		} }, _('Clear owner marker'));
 		var bkButtons = E('div', { 'class': 'cbi-page-actions' }, [ bkSnapBtn, ' ', bkUndoBtn, ' ', bkAdoptBtn, ' ', bkClearBtn ]);
+		var qsMsg = E('pre', { 'style': 'overflow:auto' }, '');
+		var qsPreviewBtn = E('button', { 'class': 'btn cbi-button', 'click': function() {
+			qsMsg.textContent = _('Running...');
+			return fs.exec_direct(SCRIPT, [ 'plan' ]).then(function(out) {
+				qsMsg.textContent = (out && out.trim()) || _('Done.');
+			}, function(e) {
+				qsMsg.textContent = (e && e.message) || String(e);
+			});
+		} }, _('Preview queue setup'));
+		var qsApplyBtn = E('button', { 'class': 'btn cbi-button cbi-button-apply', 'click': function() {
+			if (!window.confirm(_('Apply the saved queue setup script now (reload the root qdisc and tuning)?')))
+				return;
+			qsMsg.textContent = _('Running...');
+			return fs.exec_direct(SCRIPT, [ 'reload' ]).then(function(out) {
+				qsMsg.textContent = (out && out.trim()) || _('Done.');
+			}, function(e) {
+				qsMsg.textContent = (e && e.message) || String(e);
+			});
+		} }, _('Apply queue setup'));
+		var qsButtons = E('div', { 'class': 'cbi-page-actions' }, [ qsPreviewBtn, ' ', qsApplyBtn ]);
 
 		return Promise.all([ m.render(), m2.render(), m3.render(), L.resolveDefault(m4.render(), null) ]).then(function(nodes) {
 			var all = [ nodes[0], nodes[2] ];
 			if (nodes[3])
 				all.push(nodes[3]);
 			all.push(nodes[1], liveNode,
+				E('h3', {}, _('Queue setup script (mt6000_QOS-script)')),
+				qsButtons, qsMsg,
 				E('h3', {}, _('QoS-Ex actions (snapshot / undo / ownership)')),
 				bkButtons, bkMsg,
 				E('h3', {}, _('Status')),
