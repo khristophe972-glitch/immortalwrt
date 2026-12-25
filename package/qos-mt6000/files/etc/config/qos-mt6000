@@ -1,5 +1,5 @@
 # Qdisc racine du port WAN. Les valeurs par defaut reproduisent la
-# configuration live validee du GL-MT6000 (23/12/2026).
+# configuration live validee du GL-MT6000 (25/12/2026 : 550Mbit, rtt 20ms).
 config global 'global'
 	option enabled '1'
 	option device 'eth1'
@@ -29,7 +29,7 @@ config global 'global'
 	option ownership_protected_kinds 'cake cake_mq hfsc htb'
 	# Kinds par defaut du noyau toujours remplacables (liste d'exclusion).
 	option ownership_default_kinds 'none mq mqprio pfifo_fast fq_codel noqueue'
-	option bandwidth '850Mbit'
+	option bandwidth '550Mbit'
 	option diffserv 'diffserv4'
 	option flow_isolation 'dual-srchost'
 	option nat '1'
@@ -37,7 +37,7 @@ config global 'global'
 	option ack_filter 'ack-filter'
 	option split_gso '1'
 	option memlimit '32Mb'
-	option rtt '10ms'
+	option rtt '20ms'
 	option link_type 'noatm'
 	option overhead '18'
 	option mpu '64'
