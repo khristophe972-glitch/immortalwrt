@@ -57,6 +57,13 @@ define Package/qos-mt6000/install
 	$(INSTALL_BIN) ./files/etc/hotplug.d/iface/99-mtk-rss-hash $(1)/etc/hotplug.d/iface/99-mtk-rss-hash
 	$(INSTALL_DIR) $(1)/usr/lib/qos-mt6000
 	$(INSTALL_BIN) ./files/usr/lib/qos-mt6000/qos-mt6000.sh $(1)/usr/lib/qos-mt6000/qos-mt6000.sh
+	$(INSTALL_BIN) ./files/usr/lib/qos-mt6000/mt6000_QOS-script.sh $(1)/usr/lib/qos-mt6000/mt6000_QOS-script.sh
+	$(INSTALL_DIR) $(1)/usr/lib/qos-mt6000/lib
+	$(INSTALL_DATA) ./files/usr/lib/qos-mt6000/lib/*.sh $(1)/usr/lib/qos-mt6000/lib/
+	$(INSTALL_DIR) $(1)/usr/lib/qos-mt6000/steps
+	$(INSTALL_DATA) ./files/usr/lib/qos-mt6000/steps/*.sh $(1)/usr/lib/qos-mt6000/steps/
+	$(INSTALL_DIR) $(1)/usr/lib/qos-mt6000/queue-setup
+	$(INSTALL_DATA) ./files/usr/lib/qos-mt6000/queue-setup/*.qos $(1)/usr/lib/qos-mt6000/queue-setup/
 	$(INSTALL_DIR) $(1)/usr/lib/qosmark
 	$(INSTALL_BIN) ./files/usr/lib/qosmark/qosmark.sh $(1)/usr/lib/qosmark/qosmark.sh
 endef

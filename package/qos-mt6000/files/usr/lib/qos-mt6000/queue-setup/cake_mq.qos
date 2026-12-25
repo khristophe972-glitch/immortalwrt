@@ -1,0 +1,102 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# QS_DESCRIPTION: Root cake_mq/cake/cake-wnd (historique qos-mt6000)
+# Queue setup script par defaut : root cake_mq/cake/cake-wnd porte par
+# qos-mt6000 (meme commande tc qdisc replace et meme verification que
+# l'historique do_start). Contrat : qs_validate, qs_plan, qs_apply,
+# qs_teardown, qs_status ; les fonctions partagent les variables chargees
+# par qos-mt6000-core.sh (DEV, QDISC, ARGS, OWNER, STATE, etc.).
+
+qs_name() { printf 'cake_mq'; }
+qs_description() { printf 'Root cake_mq/cake/cake-wnd (historique qos-mt6000)'; }
+qs_options() { printf 'qdisc bandwidth diffserv flow_isolation nat wash ack_filter split_gso rtt link_type overhead mpu memlimit'; }
+
+qs_validate() {
+	validate || return 1
+	build_args
+}
+
+qs_plan() {
+	printf 'tc qdisc replace dev %s root %s %s\n' "$DEV" "$(tc_kind "$QDISC")" "$ARGS"
+}
+
+qs_apply() {
+	local out cur ifidx stamp old_owner old_state had_owner had_state
+
+	cur=$(current_qdisc)
+	# Controle de propriete AVANT tout tc : un root pose par un autre outil
+	# (cake, cake_mq, hfsc, htb, ou tout kind non par defaut) n'est jamais
+	# remplace ; seuls les defauts noyau (mq, fq_codel, ...) et notre propre
+	# root (OWNER ou empreinte STATE) sont remplacables.
+	if [ "$OWNERSHIP_GUARD" = 1 ] && foreign_root "$(root_kind_of "$cur")" "$cur"; then
+		log "$DEV porte deja un qdisc racine '$(root_kind_of "$cur")' non pose par $NAME (autre outil ?) : remplacement refuse (ownership_guard=1)"
+		return 1
+	fi
+	ifidx=$(cat "$SYSNET/$DEV/ifindex" 2> /dev/null)
+	stamp="$DEV $(tc_kind "$QDISC") $ARGS if=$ifidx"
+	# Meme qdisc demande et toujours en place (meme entree, meme ligne
+	# tc show) : ne pas appeler replace, qui remettrait a zero compteurs
+	# et flots. Les reglages (wnd, DIM, knobs, ECN, DSCP) restent
+	# reappliques plus bas dans tous les cas.
+	if [ -f "$STATE" ] && [ -n "$cur" ] &&
+		[ "$(sed -n 1p "$STATE" 2> /dev/null)" = "$stamp" ] &&
+		[ "$cur" = "$(sed -n 2p "$STATE" 2> /dev/null)" ]; then
+		write_owner "$(tc_kind "$QDISC")" "$cur"
+		log "qdisc inchange sur $DEV ($(tc_kind "$QDISC")), replace non refait"
+	else
+		# Marqueurs d'avant ce start : restaures si le replace echoue (un
+		# root precedent, a nous, est alors toujours en place).
+		had_owner=0
+		had_state=0
+		[ -f "$OWNER" ] && { had_owner=1; old_owner=$(cat "$OWNER" 2> /dev/null); }
+		[ -f "$STATE" ] && { had_state=1; old_state=$(cat "$STATE" 2> /dev/null); }
+		# Marqueur partiel avant le replace : un start tue a mi-chemin
+		# laisse la trace que ce root a ete pose par nous.
+		write_owner "$(tc_kind "$QDISC")"
+		# shellcheck disable=SC2086
+		if ! out=$("$TC" qdisc replace dev "$DEV" root "$(tc_kind "$QDISC")" $ARGS 2>&1); then
+			log "echec de tc qdisc replace : $out"
+			if [ "$had_owner" = 1 ]; then
+				printf '%s\n' "$old_owner" > "$OWNER" 2> /dev/null
+				chmod 600 "$OWNER" 2> /dev/null
+			else
+				rm -f "$OWNER" 2> /dev/null
+			fi
+			if [ "$had_state" = 1 ]; then
+				printf '%s\n' "$old_state" > "$STATE" 2> /dev/null
+			else
+				rm -f "$STATE" 2> /dev/null
+			fi
+			return 1
+		fi
+		cur=$(current_qdisc)
+		case "$cur" in
+		"qdisc $(tc_kind "$QDISC") "*) ;;
+		*)
+			log "verification echouee, qdisc racine de $DEV : '$cur'"
+			if "$TC" qdisc del dev "$DEV" root 2> /dev/null; then
+				log "qdisc retire : un start rate ne laisse rien en place"
+				rm -f "$STATE" "$OWNER" 2> /dev/null
+			else
+				log "echec de suppression du qdisc apres verification ratee"
+			fi
+			return 1
+			;;
+		esac
+		write_owner "$(tc_kind "$QDISC")" "$cur"
+		printf '%s\n%s\n' "$stamp" "$cur" > "$STATE" 2> /dev/null
+	fi
+	apply_wnd || {
+		log "qdisc pose mais reglages incomplets (wnd_clamp) : stop pour defaire"
+		return 1
+	}
+	return 0
+}
+
+qs_teardown() {
+	do_stop
+}
+
+qs_status() {
+	printf 'script=%s qdisc=%s line=%s\n' "${QUEUE_SCRIPT_NAME:-cake_mq}" "$(tc_kind "$QDISC")" "$(current_qdisc)"
+}

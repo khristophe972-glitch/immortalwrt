@@ -8,6 +8,9 @@ config global 'global'
 	# c'est cake_mq avec le parametre de module wnd_clamp=1 (clamp de la
 	# fenetre TCP des flux vus en file sur une instance ingress).
 	option qdisc 'cake-wnd'
+	# Queue setup script (onglet Root qdisc) : script de /usr/lib/qos-mt6000/queue-setup
+	# (ou /etc/qos-mt6000/queue-setup.d) charge par mt6000_QOS-script.sh ; defaut cake_mq.
+	option queue_setup_script 'cake_mq'
 	# qdma_tx_dim (0/1) : agencement du registre de moderation QDMA (patch
 	# 999-2731). 0 = celui des patchs RSS (defaut), 1 = comme l'amont.
 	# Global au module mtk_eth, pas propre a eth1. Sans le patch, 0 est neutre

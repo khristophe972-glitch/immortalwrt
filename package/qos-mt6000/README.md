@@ -142,7 +142,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
   n'est pas dans `sysupgrade.conf` (perdu au flash sauf ajout explicite). La page LuCI expose
   deux boutons « Sauvegarder la configuration » / « Restaurer la derniere sauvegarde »
   (confirmation pour `undo` ; ACL `exec` deja ouverte).
-* Un verrou (`/tmp/qos-mt6000.lock`) evite deux applications simultanees : `flock` sur un
+* Un verrou (`/var/run/qos-mt6000.lock`) evite deux applications simultanees : `flock` sur un
   fichier (le noyau le libere a la mort du processus, SIGKILL compris), avec repli `mkdir`
   si `flock` est absent. `stop` sur une interface disparue ne fait rien et le dit ; il ne
   remet `wnd_clamp=0` que si `cake-wnd` est configured ou qu'un root `cake_mq` etait pose.
@@ -443,7 +443,36 @@ rappel `taskset` differe de `rc.local`. Pour une migration propre (recommande) :
 ## Tests
 
     sh package/qos-mt6000/tests/test-qos-mt6000.sh
+    sh package/qos-mt6000/tests/test-mt6000-qos-script.sh
     busybox ash package/qos-mt6000/tests/test-qos-mt6000.sh "busybox ash"
     sh package/qos-mt6000/tests/test-qosmark.sh
     sh package/qos-mt6000/tests/test-qosmark.sh dash
     sh package/qos-mt6000/tests/test-qosmark.sh "busybox ash"
+
+## mt6000_QOS-script : chef d'orchestre et queue setup scripts
+
+Le paquet installe `/usr/lib/qos-mt6000/mt6000_QOS-script.sh`, chef d'orchestre
+original (principe de `sqm-scripts` : orchestrateur + scripts de queue
+interchangeables, sans copie de ses scripts). `qos-mt6000.sh` reste un shim
+compatible pour les hotplugs, l'ACL LuCI et les commandes historiques.
+
+- **Bibliotheque** : `lib/qos-mt6000-core.sh` (fonctions historiques),
+  `lib/journal.sh` (journal tmpfs des actions).
+- **Etapes** (`steps/`) : `10-preflight`, `20-root-qdisc`, `30-module-params`,
+  `40-cake-tuning`, `50-ecn`, `60-dscp`, `65-cake-params`, `70-wifi`,
+  `80-system`, `90-verify`. L'ordre de `start` est celui de l'ancien
+  `do_start` ; `stop` garde la logique de propriete/ECN existante.
+- **Queue setup scripts** : `queue-setup/cake_mq.qos` par defaut ; contrat
+  `qs_validate`, `qs_plan`, `qs_apply`, `qs_teardown`, `qs_status`.
+  Selection : `option queue_setup_script 'cake_mq'` dans
+  `/etc/config/qos-mt6000` (onglet Root qdisc de LuCI, champ « Queue setup
+  script »). Scripts utilisateur possibles dans
+  `/etc/qos-mt6000/queue-setup.d/` (nom `[A-Za-z0-9_-]+`, verification
+  `sh -n` avant chargement).
+- **Nouvelles commandes** : `reload`, `plan` (dry-run sans ecriture),
+  `verify`, `queue-setups list|show|validate`, `select <script>`,
+  `journal show`. `stats` expose en plus `queue_setup` ;
+  `queue_setups` valide le script avant tout `tc`.
+- **Services** : S26 `qos-mt6000` et S96 `qos-mt6000-system` appellent
+  `mt6000_QOS-script.sh` ; hotplugs Wi-Fi/RSS aussi ; `qosmark` reste un
+  service separe proprietaire de sa table nft.
