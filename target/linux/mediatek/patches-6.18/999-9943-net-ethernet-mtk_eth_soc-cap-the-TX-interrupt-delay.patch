@@ -1,0 +1,64 @@
+From: ARK Router Lab <dev@ark-router.local>
+Subject: [PATCH] net: ethernet: mtk_eth_soc: cap the TX interrupt delay
+
+Adaptive TX moderation (net_dim) can hold TX completion interrupts back
+for up to 256 us (260 us in 20 us hardware steps). Under 2.5G -> 1G DSA
+conduit traffic, delayed TX completions inflate BQL limits and delay
+qdisc wakeups.
+
+Add module parameter tx_dim_max_us (0644, default 0 = upstream net_dim
+choice) mirroring rx_dim_max_us so operators can bound TX completion
+coalescing at runtime without recompiling.
+
+Ported from ARK Router ark-router-kernel
+999-9920-net-ethernet-mtk_eth_soc-cap-the-TX-interrupt-delay.patch
+onto 6.18.66 + our mediatek series (999-9935 ethtool coalesce,
+999-9937 rx_dim_max_us, 999-9940 rx per-ring): parameter declared
+before mtk_dim_tx(), cap applied before the static-coalesce early exit;
+anchors regenerated on the full generic+mediatek series, 0 offset,
+0 fuzz. No upstream equivalent. The rationale text is ARK's (2.5G -> 1G
+DSA conduit); on this box the same net_dim TX completion delay feeds
+PDMA/QDMA delay_irq (the DSA conduit included) and is bounded here.
+
+Observable fact: /sys/module/mtk_eth/parameters/tx_dim_max_us appears
+(0644, 0 by default, so the patch is inert until armed in rc.local/UCI
+or modules.conf). With tx_dim_max_us=12, the software cap is 12 us; the
+hardware PTIME field is DIV_ROUND_UP(usec, 20) in 20 us steps, so the
+register gets PTIME=1 = 20 us (cap=25 -> 2 = 40 us; net_dim alone can
+go up to PTIME=13 = 260 us). Values > 260 us are a no-op. The cap only
+bounds TX completion moderation when qdma_tx_dim=Y (live state); with
+qdma_tx_dim=N, QDMA TX completions take the RX moderation instead,
+already bounded by rx_dim_max_us=40.
+
+Signed-off-by: ARK Router Lab <dev@ark-router.local>
+---
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -5164,16 +5164,27 @@
+ 	dim->state = DIM_START_MEASURE;
+ }
+ 
++/* Cap adaptive TX completion moderation (net_dim) delay in us.
++ * Holding TX completion interrupts back up to ~256 us inflates BQL limits
++ * and delays qdisc wakeups under DSA conduit bursts. 0: as net_dim picks.
++ */
++static unsigned int tx_dim_max_us;
++module_param(tx_dim_max_us, uint, 0644);
++MODULE_PARM_DESC(tx_dim_max_us, "Maximum TX interrupt moderation delay in us (0: as net_dim picks)");
++
+ static void mtk_dim_tx(struct work_struct *work)
+ {
+ 	struct dim *dim = container_of(work, struct dim, work);
+ 	struct mtk_eth *eth = container_of(dim, struct mtk_eth, tx_dim);
+ 	const struct mtk_reg_map *reg_map = eth->soc->reg_map;
+ 	struct dim_cq_moder cur_profile;
++	unsigned int cap = READ_ONCE(tx_dim_max_us);
+ 	u32 val, cur;
+ 
+ 	cur_profile = net_dim_get_tx_moderation(eth->tx_dim.mode,
+ 						dim->profile_ix);
++	if (cap && cur_profile.usec > cap)
++		cur_profile.usec = cap;
+ 	spin_lock_bh(&eth->dim_lock);
+ 
+ 	/* Pinned through ethtool coalesce: keep measuring, leave the
