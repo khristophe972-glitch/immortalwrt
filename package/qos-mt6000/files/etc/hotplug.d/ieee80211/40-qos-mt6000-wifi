@@ -17,5 +17,5 @@
 		sleep 1
 		i=$((i + 1))
 	done
-	/usr/lib/qos-mt6000/qos-mt6000.sh wifi
+	/usr/lib/qos-mt6000/mt6000_QOS-script.sh wifi
 ) > /dev/null 2>&1 &

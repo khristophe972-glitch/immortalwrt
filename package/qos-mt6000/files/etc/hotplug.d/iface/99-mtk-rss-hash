@@ -3,6 +3,6 @@
 # (debugfs non persistant au reboot). Delegue au script du paquet (meme
 # validation/ecriture que l'action `system`) ; source par hotplug-call : pas
 # de exit.
-if [ "$ACTION" = "ifup" ] && [ -x /usr/lib/qos-mt6000/qos-mt6000.sh ]; then
-	/usr/lib/qos-mt6000/qos-mt6000.sh rss-hash > /dev/null 2>&1
+if [ "$ACTION" = "ifup" ] && [ -x /usr/lib/qos-mt6000/mt6000_QOS-script.sh ]; then
+	/usr/lib/qos-mt6000/mt6000_QOS-script.sh rss-hash > /dev/null 2>&1
 fi

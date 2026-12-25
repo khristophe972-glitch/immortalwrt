@@ -7,14 +7,14 @@ EXTRA_COMMANDS="check"
 EXTRA_HELP="	check	Valide la configuration et affiche les commandes, sans rien appliquer
 	status	Affiche la configuration, le qdisc reel et les reglages debugfs"
 
-SCRIPT=/usr/lib/qos-mt6000/qos-mt6000.sh
+SCRIPT=/usr/lib/qos-mt6000/mt6000_QOS-script.sh
 
 start_service() {
 	"$SCRIPT" start
 }
 
 reload_service() {
-	"$SCRIPT" start
+	"$SCRIPT" reload
 }
 
 stop_service() {
