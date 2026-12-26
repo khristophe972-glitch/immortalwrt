@@ -11,6 +11,8 @@ config global 'global'
 	# Queue setup script (onglet Root qdisc) : script de /usr/lib/qos-mt6000/queue-setup
 	# (ou /etc/qos-mt6000/queue-setup.d) charge par mt6000_QOS-script.sh ; defaut cake_mq.
 	option queue_setup_script 'cake_mq'
+	# Bande ingress du script cake_ingress (IFB dedie ifb4wan) : 'unlimited' ou ex. 950Mbit.
+	option ingress_bandwidth 'unlimited'
 	# qdma_tx_dim (0/1) : agencement du registre de moderation QDMA (patch
 	# 999-2731). 0 = celui des patchs RSS (defaut), 1 = comme l'amont.
 	# Global au module mtk_eth, pas propre a eth1. Sans le patch, 0 est neutre

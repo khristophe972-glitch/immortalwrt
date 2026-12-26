@@ -1,0 +1,295 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# QS_DESCRIPTION: Cake egress + shaping ingress via IFB dedie (ifb4wan)
+# Queue setup script : root cake_mq/cake/cake-wnd sur le WAN comme
+# cake_mq.qos, PLUS un shaping ingress par IFB dedie ifb4wan :
+#   - eth1 clsact ingress pref 40 : matchall mirred egress redirect -> ifb4wan
+#     (priorite apres les filtres existants : ECN pref 1/2, bypass eBPF,
+#      mirred selectif ifb4eth1 pref 10-27) ;
+#   - ifb4wan root cake avec la bande ingress_bandwidth (defaut unlimited),
+#     memes options cake que l'egress.
+# Contrat qs_validate/qs_plan/qs_apply/qs_teardown/qs_status. Le script ne
+# touche qu'a ses propres objets (filtre pref 40, ifb4wan marque par
+# IFB_OWNER) ; un ifb4wan etranger est refuse.
+
+IFB_INGRESS=${QOS_INGRESS_IFB:-ifb4wan}
+IFB_OWNER=${QOS_INGRESS_OWNER:-${OWNER%/*}/qos-mt6000-ingress.started}
+IFB_STATE=${QOS_INGRESS_STATE:-${STATE}.ingress}
+MODPROBE=${QOS_MODPROBE:-modprobe}
+
+qs_name() { printf 'cake_ingress'; }
+qs_description() { printf 'Cake egress + ingress via IFB dedie ifb4wan'; }
+qs_options() { printf 'qdisc bandwidth ingress_bandwidth diffserv flow_isolation nat wash ack_filter split_gso rtt link_type overhead mpu memlimit'; }
+
+ingress_bw() {
+	local b
+	b=$(cfg ingress_bandwidth)
+	printf '%s' "${b:-unlimited}"
+}
+
+ingress_args() {
+	local ibw=$1 rest
+	# ARGS = "bandwidth <BW> <reste>" : retirer la valeur BW avec le mot.
+	rest=${ARGS#bandwidth }
+	rest=${rest#* }
+	# tc cake refuse "bandwidth unlimited" : emuler l'absence de plafond par
+	# un debit tres superieur au lien (100 Gbit/s).
+	[ "$ibw" = unlimited ] && ibw=100000Mbit
+	printf 'bandwidth %s %s ingress' "$ibw" "$rest"
+}
+
+qs_validate() {
+	validate || return 1
+	build_args
+	INGRESS_BW=$(ingress_bw)
+	is_rate "$INGRESS_BW" || { log "ingress_bandwidth invalide : '$INGRESS_BW' (ex. 850Mbit ou unlimited)"; return 1; }
+	is_ifname "$IFB_INGRESS" || { log "nom IFB ingress invalide : '$IFB_INGRESS'"; return 1; }
+	[ "$IFB_INGRESS" != "$DEV" ] || { log "IFB ingress ne peut pas etre l'interface WAN ($DEV)"; return 1; }
+	[ "$IFB_INGRESS" != "$IFB" ] || { log "IFB ingress ne peut pas etre l'IFB existant ($IFB)"; return 1; }
+	[ "$ECN_IG" != clear ] || { log "cake_ingress incompatible avec ecn_ingress=clear (les filtres ECN pref 1/2 terminent la classification avant pref 40)"; return 1; }
+	return 0
+}
+
+qs_plan() {
+	local ibw=${INGRESS_BW:-$(ingress_bw)}
+	printf 'tc qdisc replace dev %s root %s %s\n' "$DEV" "$(tc_kind "$QDISC")" "$ARGS"
+	printf 'ip link add name %s numtxqueues 1 type ifb (si absent) ; ip link set dev %s up\n' "$IFB_INGRESS" "$IFB_INGRESS"
+	printf 'tc qdisc add dev %s clsact\n' "$DEV"
+	printf 'tc qdisc replace dev %s root cake %s\n' "$IFB_INGRESS" "$(ingress_args "$ibw")"
+	printf 'tc filter add dev %s ingress prio 40 protocol all matchall action mirred egress redirect dev %s\n' "$DEV" "$IFB_INGRESS"
+}
+
+# Egress root : meme logique que cake_mq.qos (propriete, idempotence,
+# verification, clamp wnd).
+apply_egress_root() {
+	local out cur ifidx stamp old_owner old_state had_owner had_state
+
+	cur=$(current_qdisc)
+	if [ "$OWNERSHIP_GUARD" = 1 ] && foreign_root "$(root_kind_of "$cur")" "$cur"; then
+		log "$DEV porte deja un qdisc racine '$(root_kind_of "$cur")' non pose par $NAME (autre outil ?) : remplacement refuse (ownership_guard=1)"
+		return 1
+	fi
+	ifidx=$(cat "$SYSNET/$DEV/ifindex" 2> /dev/null)
+	stamp="$DEV $(tc_kind "$QDISC") $ARGS if=$ifidx"
+	if [ -f "$STATE" ] && [ -n "$cur" ] &&
+		[ "$(sed -n 1p "$STATE" 2> /dev/null)" = "$stamp" ] &&
+		[ "$cur" = "$(sed -n 2p "$STATE" 2> /dev/null)" ]; then
+		write_owner "$(tc_kind "$QDISC")" "$cur"
+		log "qdisc inchange sur $DEV ($(tc_kind "$QDISC")), replace non refait"
+	else
+		had_owner=0
+		had_state=0
+		[ -f "$OWNER" ] && { had_owner=1; old_owner=$(cat "$OWNER" 2> /dev/null); }
+		[ -f "$STATE" ] && { had_state=1; old_state=$(cat "$STATE" 2> /dev/null); }
+		write_owner "$(tc_kind "$QDISC")"
+		# shellcheck disable=SC2086
+		if ! out=$("$TC" qdisc replace dev "$DEV" root "$(tc_kind "$QDISC")" $ARGS 2>&1); then
+			log "echec de tc qdisc replace : $out"
+			if [ "$had_owner" = 1 ]; then
+				printf '%s\n' "$old_owner" > "$OWNER" 2> /dev/null
+				chmod 600 "$OWNER" 2> /dev/null
+			else
+				rm -f "$OWNER" 2> /dev/null
+			fi
+			if [ "$had_state" = 1 ]; then
+				printf '%s\n' "$old_state" > "$STATE" 2> /dev/null
+			else
+				rm -f "$STATE" 2> /dev/null
+			fi
+			return 1
+		fi
+		cur=$(current_qdisc)
+		case "$cur" in
+		"qdisc $(tc_kind "$QDISC") "*) ;;
+		*)
+			log "verification echouee, qdisc racine de $DEV : '$cur'"
+			if "$TC" qdisc del dev "$DEV" root 2> /dev/null; then
+				log "qdisc retire : un start rate ne laisse rien en place"
+				rm -f "$STATE" "$OWNER" 2> /dev/null
+			else
+				log "echec de suppression du qdisc apres verification ratee"
+			fi
+			return 1
+			;;
+		esac
+		write_owner "$(tc_kind "$QDISC")" "$cur"
+		printf '%s\n%s\n' "$stamp" "$cur" > "$STATE" 2> /dev/null
+	fi
+	apply_wnd || {
+		log "qdisc pose mais reglages incomplets (wnd_clamp) : stop pour defaire"
+		return 1
+	}
+	return 0
+}
+
+# Presence du filtre ingress pref 40 sur $DEV. tc n'affiche pas l'action d'un
+# matchall dans `filter show` ; l'appartenance se juge donc sur notre marqueur
+# IFB_OWNER (et non sur le contenu de la ligne action).
+filter_pref40_present() {
+	"$TC" filter show dev "$DEV" ingress 2> /dev/null | grep -q 'pref 40 '
+}
+
+ifb_is_ours() {
+	[ -f "$IFB_OWNER" ] && [ "$(cat "$IFB_OWNER" 2> /dev/null)" = "$IFB_INGRESS" ]
+}
+
+ingress_precheck() {
+	# Refus AVANT tout tc si un IFB du meme nom existe sans notre marqueur.
+	if "$IP" link show dev "$IFB_INGRESS" > /dev/null 2>&1; then
+		if ! ifb_is_ours; then
+			log "interface $IFB_INGRESS existe deja et n'appartient pas a $NAME (ingress) : refus"
+			return 1
+		fi
+	fi
+	# Un filtre pref 40 sans notre marqueur est etranger : refus avant tout tc.
+	if filter_pref40_present; then
+		if ! ifb_is_ours; then
+			log "filtre ingress pref 40 deja present sur $DEV sans marqueur $NAME : refus"
+			return 1
+		fi
+	fi
+	return 0
+}
+
+ingress_cleanup_on_fail() {
+	if filter_pref40_present && ifb_is_ours; then
+		"$TC" filter del dev "$DEV" ingress prio 40 2> /dev/null
+	fi
+	# Ne jamais supprimer l'IFB tant qu'un filtre pref 40 existe (sinon le
+	# trafic est redirige vers un device absent -> coupure ingress).
+	if ! filter_pref40_present && ifb_is_ours; then
+		if "$IP" link del dev "$IFB_INGRESS" 2> /dev/null; then
+			rm -f "$IFB_OWNER" "$IFB_STATE" 2> /dev/null
+		fi
+	fi
+}
+
+apply_ingress() {
+	local ing_args cur stamp out
+
+	INGRESS_BW=${INGRESS_BW:-$(ingress_bw)}
+	ing_args=$(ingress_args "$INGRESS_BW")
+	# IFB dedie : creation si absent (le cas etranger est refuse avant tc
+	# par ingress_precheck ; on re-verifie ici en cas de course).
+	if "$IP" link show dev "$IFB_INGRESS" > /dev/null 2>&1; then
+		if [ ! -f "$IFB_OWNER" ] || [ "$(cat "$IFB_OWNER" 2> /dev/null)" != "$IFB_INGRESS" ]; then
+			log "interface $IFB_INGRESS existe deja et n'appartient pas a $NAME (ingress) : refus"
+			return 1
+		fi
+	else
+		if command -v "$MODPROBE" > /dev/null 2>&1; then
+			"$MODPROBE" ifb 2> /dev/null || true
+		fi
+		printf '%s\n' "$IFB_INGRESS" > "$IFB_OWNER" 2> /dev/null
+		chmod 600 "$IFB_OWNER" 2> /dev/null
+		if ! out=$("$IP" link add name "$IFB_INGRESS" numtxqueues 1 type ifb 2>&1); then
+			out=$("$IP" link add "$IFB_INGRESS" type ifb 2>&1) || {
+				log "creation de $IFB_INGRESS impossible : $out"
+				rm -f "$IFB_OWNER" 2> /dev/null
+				return 1
+			}
+		fi
+	fi
+	if ! "$IP" link set dev "$IFB_INGRESS" up 2> /dev/null; then
+		log "mise up de $IFB_INGRESS echouee"
+		return 1
+	fi
+	# Root cake sur l'IFB, avec idempotence par empreinte (comme l'egress).
+	cur=$("$TC" qdisc show dev "$IFB_INGRESS" root 2> /dev/null | head -n 1)
+	stamp="$IFB_INGRESS cake $ing_args"
+	if [ -f "$IFB_STATE" ] && [ -n "$cur" ] &&
+		[ "$(sed -n 1p "$IFB_STATE" 2> /dev/null)" = "$stamp" ] &&
+		[ "$cur" = "$(sed -n 2p "$IFB_STATE" 2> /dev/null)" ]; then
+		log "qdisc ingress inchange sur $IFB_INGRESS (cake), replace non refait"
+	else
+		# shellcheck disable=SC2086
+		if ! out=$("$TC" qdisc replace dev "$IFB_INGRESS" root cake $ing_args 2>&1); then
+			log "echec de tc qdisc replace ingress ($IFB_INGRESS) : $out"
+			ingress_cleanup_on_fail
+			return 1
+		fi
+		cur=$("$TC" qdisc show dev "$IFB_INGRESS" root 2> /dev/null | head -n 1)
+		case "$cur" in
+		"qdisc cake "*) ;;
+		*)
+			log "verification ingress echouee sur $IFB_INGRESS : '$cur'"
+			"$TC" qdisc del dev "$IFB_INGRESS" root 2> /dev/null
+			ingress_cleanup_on_fail
+			return 1
+			;;
+		esac
+		printf '%s\n%s\n' "$stamp" "$cur" > "$IFB_STATE" 2> /dev/null
+	fi
+	# Redirection ingress eth1 -> ifb4wan, priorite 40 (apres les filtres
+	# existants pref 1/2, 5 et 10-27). Le filtre est a nous si notre marqueur
+	# IFB_OWNER existe (tc n'affiche pas l'action du matchall) ; ne jamais
+	# toucher un pref 40 etranger.
+	if filter_pref40_present; then
+		if ifb_is_ours; then
+			log "filtre ingress pref 40 deja en place vers $IFB_INGRESS, inchange"
+		else
+			log "filtre ingress pref 40 etranger sur $DEV : refus"
+			ingress_cleanup_on_fail
+			return 1
+		fi
+	else
+		"$TC" qdisc add dev "$DEV" clsact 2> /dev/null
+		if ! out=$("$TC" filter add dev "$DEV" ingress prio 40 protocol all matchall \
+				action mirred egress redirect dev "$IFB_INGRESS" 2>&1); then
+			log "filtre ingress pref 40 non pose : $out"
+			ingress_cleanup_on_fail
+			return 1
+		fi
+	fi
+	log "ingress actif : $DEV -> $IFB_INGRESS (cake bandwidth $INGRESS_BW)"
+	return 0
+}
+
+qs_apply() {
+	INGRESS_BW=${INGRESS_BW:-$(ingress_bw)}
+	ingress_precheck || return 1
+	apply_egress_root || return 1
+	apply_ingress || {
+		log "qdisc egress pose mais ingress incomplet : stop pour defaire"
+		return 1
+	}
+	return 0
+}
+
+qs_teardown() {
+	local rc ing_err=0
+	if filter_pref40_present; then
+		if ifb_is_ours; then
+			"$TC" filter del dev "$DEV" ingress prio 40 2> /dev/null
+			if filter_pref40_present; then
+				log "echec suppression du filtre ingress pref 40 : IFB conserve"
+				ing_err=1
+			fi
+		else
+			log "filtre ingress pref 40 etranger sur $DEV : conserve"
+			ing_err=1
+		fi
+	fi
+	# Ne supprimer l'IFB que si le filtre pref 40 a disparu : un filtre qui
+	# redirige vers un IFB supprime coupe tout l'ingress.
+	if [ "$ing_err" = 0 ] && ifb_is_ours; then
+		if ! "$IP" link show dev "$IFB_INGRESS" > /dev/null 2>&1; then
+			rm -f "$IFB_OWNER" "$IFB_STATE" 2> /dev/null
+		elif "$IP" link del dev "$IFB_INGRESS" 2> /dev/null; then
+			log "IFB ingress $IFB_INGRESS supprime"
+			rm -f "$IFB_OWNER" "$IFB_STATE" 2> /dev/null
+		else
+			log "echec de suppression de $IFB_INGRESS : marqueur conserve"
+			ing_err=1
+		fi
+	fi
+	do_stop
+	rc=$?
+	[ "$rc" = 0 ] && rc=$ing_err
+	return $rc
+}
+
+qs_status() {
+	printf 'script=%s qdisc=%s line=%s\n' "${QUEUE_SCRIPT_NAME:-cake_ingress}" "$(tc_kind "$QDISC")" "$(current_qdisc)"
+	printf 'ingress_ifb=%s line=%s\n' "$IFB_INGRESS" "$("$TC" qdisc show dev "$IFB_INGRESS" root 2> /dev/null | head -n 1)"
+}

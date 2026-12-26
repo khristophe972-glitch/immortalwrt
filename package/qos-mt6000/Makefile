@@ -14,7 +14,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/qos-mt6000
   SECTION:=net
   CATEGORY:=Network
-  DEPENDS:=+tc +kmod-sched-cake +nftables
+  DEPENDS:=+tc +kmod-sched-cake +kmod-ifb +nftables
   TITLE:=Root cake_mq qdisc manager for the GL-MT6000 WAN port
   PKGARCH:=all
 endef

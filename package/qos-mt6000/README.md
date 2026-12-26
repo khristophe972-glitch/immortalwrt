@@ -464,6 +464,14 @@ compatible pour les hotplugs, l'ACL LuCI et les commandes historiques.
   `do_start` ; `stop` garde la logique de propriete/ECN existante.
 - **Queue setup scripts** : `queue-setup/cake_mq.qos` par defaut ; contrat
   `qs_validate`, `qs_plan`, `qs_apply`, `qs_teardown`, `qs_status`.
+  Deux scripts fournis :
+  - `cake_mq.qos` (defaut) : root cake_mq/cake/cake-wnd seul ;
+  - `cake_ingress.qos` : root cake egress identique + shaping ingress via un
+    IFB dedie `ifb4wan` (bande `option ingress_bandwidth`, defaut `unlimited`, converti en `100000Mbit` pour tc cake qui refuse `unlimited`),
+    filtre `eth1 ingress prio 40 matchall mirred redirect ifb4wan` apres les
+    filtres existants (ECN pref 1/2, bypass eBPF, mirred selectif ifb4eth1
+    pref 10-27). Refuse un `ifb4wan` ou un pref 40 etranger avant tout tc ;
+    `stop`/changement de script appelle `qs_teardown` de l'ancien script.
   Selection : `option queue_setup_script 'cake_mq'` dans
   `/etc/config/qos-mt6000` (onglet Root qdisc de LuCI, champ « Queue setup
   script »). Scripts utilisateur possibles dans

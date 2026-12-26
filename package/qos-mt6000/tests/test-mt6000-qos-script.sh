@@ -35,10 +35,59 @@ X
 	cat > "$T/bin/tc" <<'X'
 #!/bin/sh
 echo "$*" >> "$QOS_T/tc.log"
+if [ "$1" = "filter" ]; then
+	case "$2" in
+	show)
+		dev=$4
+		[ -n "$dev" ] && [ -f "$QOS_T/filter.$dev" ] && cat "$QOS_T/filter.$dev"
+		exit 0 ;;
+	add)
+		dev=$4
+		case "$*" in
+		*"pref 40"*|*"prio 40"*)
+			# Comme le vrai tc : le matchall n'affiche pas son action.
+			echo "filter protocol all pref 40 matchall chain 0" > "$QOS_T/filter.$dev"
+			;;
+		esac
+		exit 0 ;;
+	del)
+		dev=$4
+		case "$*" in
+		*"prio 40"*) rm -f "$QOS_T/filter.$dev" ;;
+		esac
+		exit 0 ;;
+	esac
+	exit 0
+fi
+[ "$1" = "qdisc" ] || exit 0
+case "$2" in
+show)
+	dev=$4; root=$5
+	[ -n "$dev" ] && [ -f "$QOS_T/state.$dev" ] && { [ "$root" = root ] && head -n 1 "$QOS_T/state.$dev" || cat "$QOS_T/state.$dev"; }
+	exit 0 ;;
+replace)
+	dev=$4; type=$6; shift 6
+	echo "qdisc $type 8001: root $*" > "$QOS_T/state.$dev"
+	exit 0 ;;
+del)
+	dev=$4; rm -f "$QOS_T/state.$dev"; exit 0 ;;
+add) exit 0 ;;
+esac
 exit 0
 X
 	printf '#!/bin/sh\nexit 0\n' > "$T/bin/logger"
-	printf '#!/bin/sh\nexit 0\n' > "$T/bin/ip"
+	cat > "$T/bin/ip" <<'X'
+#!/bin/sh
+echo "$*" >> "$QOS_T/ip.log"
+case "$*" in
+"link show dev ifb4wan") [ -f "$QOS_T/ifb4wan" ] && exit 0 || exit 1 ;;
+"link add name ifb4wan"*) touch "$QOS_T/ifb4wan"; exit 0 ;;
+"link add ifb4wan"*) touch "$QOS_T/ifb4wan"; exit 0 ;;
+"link set dev ifb4wan up"*) exit 0 ;;
+"link del dev ifb4wan"*) rm -f "$QOS_T/ifb4wan"; exit 0 ;;
+esac
+exit 0
+X
 	printf '#!/bin/sh\nexit 0\n' > "$T/bin/nft"
 	printf '#!/bin/sh\nexit 0\n' > "$T/bin/taskset"
 	chmod +x "$T/bin/"*
@@ -134,6 +183,87 @@ run stats
 expect_rc 0 "stats avec script absent reussit"
 expect_out '"valid":false' "stats signale le script invalide"
 expect_out '"active":""' "stats n annonce pas un script actif invalide"
+teardown
+
+echo "[cake_ingress : egress + ingress ifb4wan]"
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_ingress\nqos-mt6000.global.ingress_bandwidth=950Mbit\n' > "$T/uci.conf"
+run queue-setups list
+expect_out "cake_ingress|" "liste contient cake_ingress"
+run queue-setups validate cake_ingress
+expect_rc 0 "validate cake_ingress"
+run plan
+expect_rc 0 "plan cake_ingress"
+expect_out "queue_setup=cake_ingress" "plan nomme cake_ingress"
+expect_out "tc qdisc replace dev ifb4wan root cake bandwidth 950Mbit diffserv" "plan montre le cake ingress"
+expect_out " ingress" "plan marque le cake ingress"
+expect_out "mirred egress redirect dev ifb4wan" "plan montre le filtre ingress"
+[ ! -s "$T/tc.log" ] && ok "plan cake_ingress n ecrit pas dans tc" || ko "plan cake_ingress a ecrit dans tc"
+# defaut ingress_bandwidth absent => unlimited => tc cake recoit 100000Mbit
+sed -i '/ingress_bandwidth/d' "$T/uci.conf"
+run plan
+expect_rc 0 "plan cake_ingress sans ingress_bandwidth (defaut unlimited)"
+expect_out "tc qdisc replace dev ifb4wan root cake bandwidth 100000Mbit diffserv" "unlimited converti en 100000Mbit pour tc"
+printf 'qos-mt6000.global.ingress_bandwidth=950Mbit\n' >> "$T/uci.conf"
+run start
+expect_rc 0 "start cake_ingress"
+expect_out "ingress actif : eth1 -> ifb4wan" "start journalise l ingress"
+grep -q "qdisc replace dev eth1 root cake_mq" "$T/tc.log" && ok "egress cake_mq pose" || ko "egress non pose"
+grep -q "qdisc replace dev ifb4wan root cake bandwidth 950Mbit diffserv.* ingress" "$T/tc.log" && ok "ingress cake pose sur ifb4wan" || ko "ingress cake non pose"
+! grep -q "bandwidth 950Mbit 950Mbit" "$T/tc.log" && ok "ingress args sans bande dupliquee" || ko "bande dupliquee dans ingress args"
+grep -q "filter add dev eth1 ingress prio 40 protocol all matchall action mirred egress redirect dev ifb4wan" "$T/tc.log" && ok "filtre redirection pref 40 pose" || ko "filtre pref 40 absent"
+[ -f "$T/ifb4wan" ] && ok "ifb4wan cree" || ko "ifb4wan absent"
+run start
+expect_rc 0 "deuxieme start cake_ingress idempotent"
+expect_out "qdisc ingress inchange sur ifb4wan" "ingress inchange au 2e start"
+expect_out "filtre ingress pref 40 deja en place" "filtre conserve au 2e start"
+run verify
+expect_rc 0 "verify cake_ingress"
+expect_out "ingress_ifb=ifb4wan" "verify affiche l IFB"
+run stop
+expect_rc 0 "stop cake_ingress"
+[ ! -f "$T/ifb4wan" ] && ok "ifb4wan supprime au stop" || ko "ifb4wan reste"
+[ ! -f "$T/qos-mt6000-ingress.started" ] && ok "marqueur IFB retire" || ko "marqueur IFB reste"
+[ ! -f "$T/filter.eth1" ] && ok "filtre pref 40 retire avant l IFB" || ko "filtre pref 40 non retire"
+grep -q "filter del dev eth1 ingress prio 40" "$T/tc.log" && ok "tc filter del pref 40 appele" || ko "tc filter del non appele"
+teardown
+
+echo "[cake_ingress refuse un ifb4wan etranger]"
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_ingress\n' > "$T/uci.conf"
+touch "$T/ifb4wan"
+run start
+expect_rc 1 "start refuse un ifb4wan non marque"
+expect_out "appartient pas" "message ifb etranger"
+[ ! -s "$T/tc.log" ] && ok "aucun tc appele avant le refus IFB etranger" || ko "tc appele avant le refus"
+teardown
+
+echo "[cake_ingress refuse un filtre pref 40 etranger]"
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_ingress\n' > "$T/uci.conf"
+printf 'filter protocol all pref 40 matchall chain 0\n' > "$T/filter.eth1"
+run start
+expect_rc 1 "start refuse un pref 40 etranger"
+expect_out "pref 40" "message filtre pref 40 etranger"
+! grep -q "qdisc replace" "$T/tc.log" && ok "aucun tc qdisc avant refus pref 40 etranger" || ko "tc qdisc appele avant refus pref 40"
+teardown
+
+echo "[changement de script : teardown ancien puis nouveau]"
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_mq\n' > "$T/uci.conf"
+run start
+expect_rc 0 "start cake_mq initial"
+[ ! -f "$T/ifb4wan" ] && ok "pas d ifb4wan avec cake_mq" || ko "ifb4wan inattendu"
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_ingress\n' > "$T/uci.conf"
+run start
+expect_rc 0 "start cake_ingress apres cake_mq"
+[ -f "$T/ifb4wan" ] && ok "ifb4wan cree apres changement" || ko "ifb4wan absent apres changement"
+[ -f "$T/filter.eth1" ] && ok "filtre ingress pose apres changement" || ko "filtre ingress absent"
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_mq\n' > "$T/uci.conf"
+run start
+expect_rc 0 "start cake_mq apres cake_ingress"
+[ ! -f "$T/ifb4wan" ] && ok "ifb4wan supprime au changement" || ko "ifb4wan orphelin"
+[ ! -f "$T/filter.eth1" ] && ok "filtre ingress supprime au changement" || ko "filtre orphelin"
 teardown
 
 echo "[stats queue_setup]"

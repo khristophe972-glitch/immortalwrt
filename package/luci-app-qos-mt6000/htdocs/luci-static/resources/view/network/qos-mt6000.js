@@ -248,6 +248,13 @@ return view.extend({
 				_('Use a queue setup script name (letters, digits, _ or -).');
 		};
 
+		o = s.taboption('qdisc', form.Value, 'ingress_bandwidth', _('Ingress bandwidth (cake_ingress)'),
+			_('Bande du cake ingress pose sur l\'IFB dedie ifb4wan par le script cake_ingress. ' +
+			  '"unlimited" ou une valeur avec unite, par exemple 950Mbit. Sans effet avec les autres scripts.'));
+		o.placeholder = 'unlimited';
+		o.default = 'unlimited';
+		o.validate = validateRate;
+
 		o = s.taboption('qdisc', form.ListValue, 'qdma_tx_dim', _('QDMA TX moderation'),
 			_('Layout of QDMA\'s delay interrupt register: off keeps the in-tree one, on writes it as upstream. ' +
 			  'No effect on a kernel without the parameter (999-2731).'));
