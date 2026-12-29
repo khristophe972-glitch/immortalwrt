@@ -145,6 +145,6 @@ Signed-off-by: Lorenzo Bianconi <lorenzo@kernel.org>
 +	nft_flow_set_dscp(pkt, flow, dir);
 +	nft_flow_set_dscp(pkt, flow, !dir);
 +
- 	flow_offload_route_init(flow, &route);
- 	if (tcph)
- 		flow_offload_ct_tcp(ct);
+ 	if (routing)
+ 		flow_offload_route_init(flow, &route);
+ 	else
