@@ -790,3 +790,8 @@ pas un critère de validation ; le code prime sur la config live (règle 24).
 - Plafond montant réel ~878 Mbit/s (speedtest 875/878, speedtest-go 830-849, Cloudflare direct 775-837) ; LibreQoS `cf-upload` limité ~500-532 Mbit/s (harnais/endpoint), pas la ligne ; cap routeur retenu 790 Mbit/s.
 - `qos-health` (monitoring routeur+PC, notifications critiques) créé puis retiré à la demande (aucun service/script restant).
 - IPv6 relay + bcp38 + DNS : détail dans `systeme-routeur.md` §28/12 ; résultats : test-ipv6 10/10, librespeed IPv6 895/456 Mbit/s, ping 4 ms.
+
+## 28/12/2026 — Waveform filaire (câble remplacé, PC MTU 1500, Chrome)
+- Rapport `bufferbloat-test-report-2026-12-28T21-52-16.json` (IPv6, Free SAS, Paris) : **grade global A**.
+- Baseline 4,34 ms ; **download A+ (bloat 0 ms**, p95 6,74 ms) ; **upload A (+16,38 ms**, p95 28,45 ms) ; **bidirectionnel A (+19,48 ms**, p95 27,02 ms) ; **0 % perte** ; débits 713,8 ↓ / 530,3 ↑ (QoO 848/690) ; QoO 100/100 sur web, streaming, appels, audio, backup, gaming.
+- Liens : `eth0`/`eth1` 1 Gb/s ; `enx` MTU 1500, Wi-Fi de secours du PC coupé.
