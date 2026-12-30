@@ -1,0 +1,27 @@
+From: Andrea Pesaresi <andreapesaresi82@gmail.com>
+Date: Sat, 19 Dec 2026 20:40:00 +0100
+Subject: [PATCH] wifi: mt76: mt7915: round the noise floor to the nearest dBm
+
+The noise of the survey is the average of the idle power histograms,
+and the division truncates it. With the power as a positive number that
+is always towards the louder side: a channel with 97% of the samples in
+the -92 dBm bin and 3% in the next one averages -91.91 and shows as
+-91 dBm.
+
+Round to the nearest dBm instead.
+
+Signed-off-by: Andrea Pesaresi <andreapesaresi82@gmail.com>
+---
+Porté depuis pesa1234/openwrt, patch 9999-50 (commit dcc67214e1a8,
+19/12/2026), rebasé sur notre pile (contexte identique).
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -1471,7 +1471,7 @@
+ 	if (!n)
+ 		return 0;
+ 
+-	return sum / n;
++	return DIV_ROUND_CLOSEST(sum, n);
+ }
+ 
+ static void mt7915_update_noise(struct mt7915_phy *phy)

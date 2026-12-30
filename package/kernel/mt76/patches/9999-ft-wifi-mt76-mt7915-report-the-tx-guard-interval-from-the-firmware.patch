@@ -1,0 +1,581 @@
+Subject: [PATCH] wifi: mt76: mt7915: report the tx guard interval from the
+ firmware
+
+The tx statuses give the rate without its guard interval, so the station
+poll read the GI from the G2-G16 bits of WTBL DW7. The driver writes those
+bits only for a fixed GI (RATE_PARAM_FIXED_GI); the rate adaptation of the
+firmware leaves them alone. Sniffed on an MT7986 with nothing fixed, the
+AP sent 91% of the VHT data frames to a station with short GI (43883 of
+48215) while iw showed "390.0 MBit/s VHT-MCS 9 80MHz" with no short GI,
+and on 2.4 GHz HT MCS 7 also went out with short GI, shown as 65.0
+MBit/s. mac80211 takes this rate for the AQL airtime estimate, about 11%
+too long for these stations.
+
+Ask the rate adaptation of the firmware for the GI once a second, for
+every station that sent since the last query, with
+MCU_EXT_QUERY(GET_TX_STAT) and category MCU_GET_TX_RATE, as MediaTek
+does: patch 0001 "wifi: mt76: fix incorrect HE TX GI report" (Evelyn
+Tsai, Benjamin Lin) of mtk-openwrt-feeds autobuild_5.4_mac80211_release,
+also part of the connac2 support of its 25.12 tree. The MT7986 firmware
+of this tree (WM 20260515) is the one of that 25.12 tree. This tree had
+the patch until the mt76 update of 2025-01-24.
+
+Changes from MediaTek's version:
+- clear the short GI flag when the firmware reports a long GI; MediaTek
+  only sets it;
+- update only a rate of the same mode as the answer;
+- send the query as a read, and stop asking after a lost or short answer:
+  here a lost answer starts a full reset (mt7915_mcu_parse_response),
+  which would come again every second;
+- take the lock only for a station not queued yet;
+- take the stations off the per-phy lists at a full reset, as the
+  restart adds them again and reinitializes their list entries.
+
+Patch 9999-ae (pesa 9999-37) keeps the short GI of a VHT station across
+the tx statuses until the next query; its comment now names the query.
+---
+Porté depuis pesa1234/openwrt, patch 9999-42 (commits e29873af0f43 et
+fe5f1cf45c49, 12/12/2026), rebasé sur la pile du fork : 9999-ae garde le
+short GI, la lecture WTBL DW7 de mt7915_mac_sta_poll() est retirée, et la
+liste par PHY tient compte de notre tx_free/sta_poll réécrit.
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -739,9 +739,10 @@
+ 
+ 		rate.flags = RATE_INFO_FLAGS_VHT_MCS;
+ 		/*
+-		 * The status has no guard interval: as for HT and HE, it stays
+-		 * what the station poll last read, or every status would turn
+-		 * a VHT station's rate to long GI until the next poll.
++		 * The status carries no guard interval: as for HT and HE, keep
++		 * what the firmware last reported for the station, or every
++		 * status turns a VHT station's rate to long GI until the next
++		 * query.
+ 		 */
+ 		if (wcid->rate.flags & RATE_INFO_FLAGS_SHORT_GI)
+ 			rate.flags |= RATE_INFO_FLAGS_SHORT_GI;
+--- a/mt76_connac_mcu.h
++++ b/mt76_connac_mcu.h
+@@ -1277,6 +1277,7 @@
+ 	MCU_EXT_CMD_EDCA_UPDATE = 0x27,
+ 	MCU_EXT_CMD_DEV_INFO_UPDATE = 0x2A,
+ 	MCU_EXT_CMD_THERMAL_CTRL = 0x2c,
++	MCU_EXT_CMD_GET_TX_STAT = 0x30,
+ 	MCU_EXT_CMD_WTBL_UPDATE = 0x32,
+ 	MCU_EXT_CMD_SET_DRR_CTRL = 0x36,
+ 	MCU_EXT_CMD_SET_FEATURE_CTRL = 0x38,
+--- a/mt7915/init.c
++++ b/mt7915/init.c
+@@ -775,6 +775,8 @@
+ 	struct mt76_phy *mphy = phy->mt76;
+ 	int ret;
+ 
++	INIT_LIST_HEAD(&phy->stats_list);
++	spin_lock_init(&phy->stats_lock);
+ 	INIT_DELAYED_WORK(&mphy->mac_work, mt7915_mac_work);
+ 
+ 	mt7915_eeprom_parse_hw_cap(dev, phy);
+@@ -1351,6 +1353,8 @@
+ 	dev->phy.dev = dev;
+ 	dev->phy.mt76 = &dev->mt76.phy;
+ 	dev->mt76.phy.priv = &dev->phy;
++	INIT_LIST_HEAD(&dev->phy.stats_list);
++	spin_lock_init(&dev->phy.stats_lock);
+ 	INIT_WORK(&dev->rc_work, mt7915_mac_sta_rc_work);
+ 	INIT_DELAYED_WORK(&dev->mphy.mac_work, mt7915_mac_work);
+ 	INIT_LIST_HEAD(&dev->sta_rc_list);
+--- a/mt7915/mac.c
++++ b/mt7915/mac.c
+@@ -97,7 +97,6 @@
+ 	};
+ 	struct ieee80211_sta *sta;
+ 	struct mt7915_sta *msta;
+-	struct rate_info *rate;
+ 	u32 tx_time[IEEE80211_NUM_ACS], rx_time[IEEE80211_NUM_ACS];
+ 	LIST_HEAD(sta_poll_list);
+ 	int i;
+@@ -113,7 +112,6 @@
+ 		u32 addr, val;
+ 		u16 idx;
+ 		s8 rssi[4];
+-		u8 bw;
+ 
+ 		spin_lock_bh(&dev->mt76.sta_poll_lock);
+ 		if (list_empty(&sta_poll_list)) {
+@@ -138,8 +136,8 @@
+ 			continue;
+ 
+ 		/* refresh peer's airtime reporting. This selects the WTBL
+-		 * group of the station's entry, which the GI and ack signal
+-		 * reads below use too: nothing in between selects another.
++		 * group of the station's entry, which the ack signal read
++		 * below uses too: nothing in between selects another.
+ 		 */
+ 		addr = mt7915_mac_wtbl_lmac_addr(dev, idx, 20);
+ 
+@@ -190,42 +188,6 @@
+ 						       rx_cur);
+ 		}
+ 
+-		/*
+-		 * We don't support reading GI info from txs packets.
+-		 * For accurate tx status reporting and AQL improvement,
+-		 * we need to make sure that flags match so polling GI
+-		 * from per-sta counters directly.
+-		 */
+-		rate = &msta->wcid.rate;
+-		val = mt76_rr(dev, MT_WTBL_LMAC_OFFS(idx, 7));
+-
+-		switch (rate->bw) {
+-		case RATE_INFO_BW_160:
+-			bw = IEEE80211_STA_RX_BW_160;
+-			break;
+-		case RATE_INFO_BW_80:
+-			bw = IEEE80211_STA_RX_BW_80;
+-			break;
+-		case RATE_INFO_BW_40:
+-			bw = IEEE80211_STA_RX_BW_40;
+-			break;
+-		default:
+-			bw = IEEE80211_STA_RX_BW_20;
+-			break;
+-		}
+-
+-		if (rate->flags & RATE_INFO_FLAGS_HE_MCS) {
+-			u8 offs = 24 + 2 * bw;
+-
+-			rate->he_gi = (val & (0x3 << offs)) >> offs;
+-		} else if (rate->flags &
+-			   (RATE_INFO_FLAGS_VHT_MCS | RATE_INFO_FLAGS_MCS)) {
+-			if (val & BIT(12 + bw))
+-				rate->flags |= RATE_INFO_FLAGS_SHORT_GI;
+-			else
+-				rate->flags &= ~RATE_INFO_FLAGS_SHORT_GI;
+-		}
+-
+ 		/* get signal strength of resp frames (CTS/BA/ACK) */
+ 		val = mt76_rr(dev, MT_WTBL_LMAC_OFFS(idx, 30));
+ 
+@@ -1045,6 +1007,21 @@
+ 		mt76_connac2_txwi_free(mdev, t, sta, free_list);
+ }
+ 
++/* queue a station that transmitted for the next tx rate query */
++static void mt7915_mac_sta_stats_add(struct mt7915_sta *msta)
++{
++	struct mt7915_phy *phy = msta->vif->phy;
++
++	/* called for every tx free and tx status: skip the lock once queued */
++	if (!list_empty_careful(&msta->stats_list))
++		return;
++
++	spin_lock_bh(&phy->stats_lock);
++	if (list_empty(&msta->stats_list))
++		list_add_tail(&msta->stats_list, &phy->stats_list);
++	spin_unlock_bh(&phy->stats_lock);
++}
++
+ static void
+ mt7915_mac_tx_free(struct mt7915_dev *dev, void *data, int len)
+ {
+@@ -1113,6 +1090,7 @@
+ 
+ 			msta = container_of(wcid, struct mt7915_sta, wcid);
+ 			mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
++			mt7915_mac_sta_stats_add(msta);
+ 			continue;
+ 		}
+ 
+@@ -1262,6 +1240,7 @@
+ 		goto out;
+ 
+ 	mt76_wcid_add_poll(&dev->mt76, &msta->wcid);
++	mt7915_mac_sta_stats_add(msta);
+ 
+ out:
+ 	rcu_read_unlock();
+@@ -1812,6 +1791,15 @@
+ }
+ 
+ static void
++mt7915_mac_stats_list_reset(struct mt7915_phy *phy)
++{
++	spin_lock_bh(&phy->stats_lock);
++	while (!list_empty(&phy->stats_list))
++		list_del_init(phy->stats_list.next);
++	spin_unlock_bh(&phy->stats_lock);
++}
++
++static void
+ mt7915_mac_full_reset(struct mt7915_dev *dev)
+ {
+ 	struct mt76_phy *ext_phy;
+@@ -1866,6 +1854,12 @@
+ 	mt76_reset_device(&dev->mt76);
+ 
+ 	mt7915_mac_sta_rc_reset(dev);
++	/* the restart adds the stations again, which reinitializes their
++	 * stats_list entries: take them off the lists first
++	 */
++	mt7915_mac_stats_list_reset(&dev->phy);
++	if (phy2)
++		mt7915_mac_stats_list_reset(phy2);
+ 	mt7915_mac_twt_reset(dev);
+ 
+ 	i = mt76_wcid_alloc(dev->mt76.wcid_mask, MT7915_WTBL_STA);
+@@ -2442,6 +2436,29 @@
+ 	dev->ple1_sts = ple_err;
+ }
+ 
++static void mt7915_mac_sta_stats_work(struct mt7915_phy *phy)
++{
++	struct mt7915_sta *msta;
++	LIST_HEAD(list);
++
++	spin_lock_bh(&phy->stats_lock);
++	list_splice_init(&phy->stats_list, &list);
++
++	while (!list_empty(&list)) {
++		msta = list_first_entry(&list, struct mt7915_sta, stats_list);
++		list_del_init(&msta->stats_list);
++		spin_unlock_bh(&phy->stats_lock);
++
++		/* dev->mutex keeps the station from going away */
++		if (!READ_ONCE(phy->dev->tx_rate_query_off))
++			mt7915_mcu_get_tx_rate(phy, msta->wcid.idx);
++
++		spin_lock_bh(&phy->stats_lock);
++	}
++
++	spin_unlock_bh(&phy->stats_lock);
++}
++
+ void mt7915_mac_sta_rc_work(struct work_struct *work)
+ {
+ 	struct mt7915_dev *dev = container_of(work, struct mt7915_dev, rc_work);
+@@ -2567,6 +2584,11 @@
+ 		mt7915_update_noise(phy);
+ 	}
+ 
++	if (++phy->stats_work_count == 10) {
++		phy->stats_work_count = 0;
++		mt7915_mac_sta_stats_work(phy);
++	}
++
+ 	mutex_unlock(&mphy->dev->mutex);
+ 
+ 	mt76_tx_status_check(mphy->dev, false);
+--- a/mt7915/main.c
++++ b/mt7915/main.c
+@@ -973,6 +973,7 @@
+ 
+ 	INIT_LIST_HEAD(&msta->rc_list);
+ 	INIT_LIST_HEAD(&msta->wcid.poll_list);
++	INIT_LIST_HEAD(&msta->stats_list);
+ 	msta->vif = mvif;
+ 	msta->rx_off_owner = NULL;
+ 	msta->wcid.sta_disabled = 1;
+@@ -1255,6 +1256,15 @@
+ 	if (!list_empty(&msta->rc_list))
+ 		list_del_init(&msta->rc_list);
+ 	spin_unlock_bh(&mdev->sta_poll_lock);
++
++	if (msta->vif) {
++		struct mt7915_phy *phy = msta->vif->phy;
++
++		spin_lock_bh(&phy->stats_lock);
++		if (!list_empty(&msta->stats_list))
++			list_del_init(&msta->stats_list);
++		spin_unlock_bh(&phy->stats_lock);
++	}
+ }
+ 
+ static void mt7915_tx(struct ieee80211_hw *hw,
+--- a/mt7915/mcu.c
++++ b/mt7915/mcu.c
+@@ -4722,6 +4722,176 @@
+ 	return mt7915_mcu_set_obss_spr_bitmap(phy, he_obss_pd);
+ }
+ 
++static void
++mt7915_mcu_parse_tx_gi(struct mt7915_dev *dev, u8 mode, u8 gi, u8 bw,
++		       struct rate_info *rate)
++{
++	/* the rate adaptation keeps 3 bits for the mode and remaps HE and
++	 * later modes to the upper bits
++	 */
++	if (u8_get_bits(mode, MCU_RA_MODE_LEGACY) == MCU_RA_MODE_HE_REMAP)
++		mode = u8_get_bits(mode, MCU_RA_MODE_EXT);
++
++	/* the answer may come between statuses of another mode: update
++	 * only a rate of the same mode
++	 */
++	switch (mode) {
++	case MT_PHY_TYPE_HT:
++	case MT_PHY_TYPE_HT_GF:
++	case MT_PHY_TYPE_VHT:
++		if (!(rate->flags & (RATE_INFO_FLAGS_MCS |
++				     RATE_INFO_FLAGS_VHT_MCS)))
++			break;
++
++		if (gi)
++			rate->flags |= RATE_INFO_FLAGS_SHORT_GI;
++		else
++			rate->flags &= ~RATE_INFO_FLAGS_SHORT_GI;
++		break;
++	case MT_PHY_TYPE_HE_SU:
++	case MT_PHY_TYPE_HE_EXT_SU:
++	case MT_PHY_TYPE_HE_TB:
++	case MT_PHY_TYPE_HE_MU:
++		if (!(rate->flags & RATE_INFO_FLAGS_HE_MCS))
++			break;
++
++		if (!is_mt7915(&dev->mt76)) {
++			switch (bw) {
++			case MCU_PHY_BW_20:
++				gi = u8_get_bits(gi, HE_GI_BW_20);
++				break;
++			case MCU_PHY_BW_40:
++				gi = u8_get_bits(gi, HE_GI_BW_40);
++				break;
++			case MCU_PHY_BW_80:
++				gi = u8_get_bits(gi, HE_GI_BW_80);
++				break;
++			case MCU_PHY_BW_160:
++				gi = u8_get_bits(gi, HE_GI_BW_160);
++				break;
++			default:
++				return;
++			}
++		}
++
++		if (gi <= NL80211_RATE_INFO_HE_GI_3_2)
++			rate->he_gi = gi;
++		break;
++	default:
++		break;
++	}
++}
++
++/*
++ * The tx statuses report the rate without its guard interval, and the GI
++ * bits of the WTBL hold only the GI the driver fixes: ask the rate
++ * adaptation of the firmware for the GI it uses. MediaTek reads it the
++ * same way.
++ */
++int mt7915_mcu_get_tx_rate(struct mt7915_phy *phy, u16 wcidx)
++{
++	struct mt7915_dev *dev = phy->dev;
++	struct mt76_wcid *wcid;
++	struct sk_buff *skb;
++	u8 mode, gi, bw;
++	int ret;
++
++	if (is_mt7915(&dev->mt76)) {
++		struct {
++			__le32 category;
++			u8 wcidx_lo;
++			u8 band;
++			u8 wcidx_hi;
++			u8 rsv[5];
++		} __packed req = {
++			.category = cpu_to_le32(MCU_GET_TX_RATE),
++			.wcidx_lo = to_wcid_lo(wcidx),
++			.band = phy->mt76->band_idx,
++			.wcidx_hi = to_wcid_hi(wcidx),
++		};
++		struct mt7915_mcu_ra_info_v1 *res;
++
++		ret = mt76_mcu_send_and_get_msg(&dev->mt76,
++						MCU_EXT_QUERY(GET_TX_STAT) |
++						MT76_MCU_CMD_READ,
++						&req, sizeof(req), true, &skb);
++		if (ret)
++			goto error;
++		if (skb->len < sizeof(*res)) {
++			ret = -EINVAL;
++			goto bad_answer;
++		}
++
++		res = (struct mt7915_mcu_ra_info_v1 *)skb->data;
++		if ((res->wcidx_hi << 8 | res->wcidx_lo) != wcidx) {
++			ret = -EINVAL;
++			goto out;
++		}
++		mode = res->mode;
++		gi = res->gi;
++		bw = res->bw;
++	} else {
++		struct {
++			u8 category;
++			u8 band;
++			__le16 wcidx;
++		} __packed req = {
++			.category = MCU_GET_TX_RATE,
++			.band = phy->mt76->band_idx,
++			.wcidx = cpu_to_le16(wcidx),
++		};
++		struct mt7915_mcu_ra_info_v2 *res;
++
++		ret = mt76_mcu_send_and_get_msg(&dev->mt76,
++						MCU_EXT_QUERY(GET_TX_STAT) |
++						MT76_MCU_CMD_READ,
++						&req, sizeof(req), true, &skb);
++		if (ret)
++			goto error;
++		if (skb->len < sizeof(*res)) {
++			ret = -EINVAL;
++			goto bad_answer;
++		}
++
++		res = (struct mt7915_mcu_ra_info_v2 *)skb->data;
++		if (le16_to_cpu(res->wcidx) != wcidx) {
++			ret = -EINVAL;
++			goto out;
++		}
++		mode = res->mode;
++		gi = res->gi;
++		bw = res->bw;
++	}
++
++	rcu_read_lock();
++	wcid = rcu_dereference(dev->mt76.wcid[wcidx]);
++	if (wcid)
++		mt7915_mcu_parse_tx_gi(dev, mode, gi, bw, &wcid->rate);
++	rcu_read_unlock();
++
++out:
++	dev_kfree_skb(skb);
++
++	return ret;
++
++bad_answer:
++	dev_kfree_skb(skb);
++error:
++	/*
++	 * A lost answer already queued a full reset; a short one means the
++	 * firmware does not know the query. Do not ask again either way.
++	 * An L1 SER or a hung bus refuses the query before sending it.
++	 */
++	if (ret == -ETIMEDOUT || ret == -EINVAL) {
++		WRITE_ONCE(dev->tx_rate_query_off, true);
++		dev_warn(dev->mt76.dev,
++			 "tx rate query failed (%d), tx GI not reported\n",
++			 ret);
++	}
++
++	return ret;
++}
++
+ int mt7915_mcu_get_rx_rate(struct mt7915_phy *phy, struct ieee80211_vif *vif,
+ 			   struct ieee80211_sta *sta, struct rate_info *rate)
+ {
+--- a/mt7915/mcu.h
++++ b/mt7915/mcu.h
+@@ -183,6 +183,67 @@
+ 	u8 data[16];
+ } __packed;
+ 
++/* GET_TX_STAT categories */
++enum {
++	MCU_GET_TX_RATE = 4,
++};
++
++enum {
++	MCU_PHY_BW_20 = 0,
++	MCU_PHY_BW_40,
++	MCU_PHY_BW_80,
++	MCU_PHY_BW_160,
++};
++
++/* the rate adaptation reports HE and later modes in the upper bits */
++#define MCU_RA_MODE_LEGACY	GENMASK(2, 0)
++#define MCU_RA_MODE_EXT		GENMASK(7, 3)
++#define MCU_RA_MODE_HE_REMAP	5
++
++/* HE GI per bandwidth, mt7916 and later */
++#define HE_GI_BW_20		GENMASK(1, 0)
++#define HE_GI_BW_40		GENMASK(3, 2)
++#define HE_GI_BW_80		GENMASK(5, 4)
++#define HE_GI_BW_160		GENMASK(7, 6)
++
++struct mt7915_mcu_ra_info_v1 {
++	u8 wcidx_lo;
++	u8 band;
++	u8 wcidx_hi;
++	u8 rsv1[46];
++
++	u8 mode;
++	u8 flags;
++	u8 stbc;
++	u8 gi;
++	u8 bw;
++	u8 ldpc;
++	u8 mcs;
++	u8 nss;
++	u8 ltf;
++
++	u8 rsv2[8];
++} __packed;
++
++struct mt7915_mcu_ra_info_v2 {
++	u8 category;
++	u8 rsv1;
++	__le16 num;
++	__le16 wcidx;
++
++	u8 mode;
++	u8 flags;
++	u8 stbc;
++	u8 gi;
++	u8 bw;
++	u8 ldpc;
++	u8 mcs;
++	u8 nss;
++	u8 ltf;
++
++	u8 rsv2;
++} __packed;
++
+ struct mt7915_mcu_phy_rx_info {
+ 	u8 category;
+ 	u8 rate;
+--- a/mt7915/mt7915.h
++++ b/mt7915/mt7915.h
+@@ -189,6 +189,7 @@
+ 	struct mt7915_vif *vif;
+ 
+ 	struct list_head rc_list;
++	struct list_head stats_list;
+ 	u32 airtime_ac[8];
+ 	/* mac80211's airtime weight, 0 until it sets one */
+ 	u16 airtime_weight;
+@@ -325,6 +326,11 @@
+ 	struct mt76_mib_stats mib;
+ 	struct mt76_channel_state state_ts;
+ 
++	/* stations to ask the firmware for their tx rate */
++	struct list_head stats_list;
++	spinlock_t stats_lock;
++	u8 stats_work_count;
++
+ 	bool counter_reset;
+ 	u8 muru_work_count;	/* mac_work's MIB rounds since the MU stats */
+ 	u8 muru_en;		/* low 4 bits: MURU_*_EN, high 4 bits: set mask */
+@@ -486,6 +492,8 @@
+ 	bool dbdc_support;
+ 	bool flash_mode;
+ 	bool muru_debug;
++	/* the firmware did not answer a tx rate query */
++	bool tx_rate_query_off;
+ 	bool ibf;
+ 	/* the WO counts what each station receives (WED) */
+ 	bool wed_rx_stats;
+@@ -774,6 +782,7 @@
+ int mt7915_mcu_get_temperature(struct mt7915_phy *phy);
+ int mt7915_mcu_set_thermal_throttling(struct mt7915_phy *phy, u8 state);
+ int mt7915_mcu_set_thermal_protect(struct mt7915_phy *phy);
++int mt7915_mcu_get_tx_rate(struct mt7915_phy *phy, u16 wcidx);
+ int mt7915_mcu_get_rx_rate(struct mt7915_phy *phy, struct ieee80211_vif *vif,
+ 			   struct ieee80211_sta *sta, struct rate_info *rate);
+ int mt7915_mcu_rdd_background_enable(struct mt7915_phy *phy,
