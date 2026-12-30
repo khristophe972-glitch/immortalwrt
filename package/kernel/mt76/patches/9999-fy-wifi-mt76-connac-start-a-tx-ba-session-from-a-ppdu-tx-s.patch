@@ -1,0 +1,102 @@
+From: Andrea Pesaresi <andreapesaresi82@gmail.com>
+Date: Thu, 17 Dec 2026 18:46:24 +0100
+Subject: [PATCH] wifi: mt76: connac: start a tx BA session from a PPDU tx status only with WED
+
+Frames that WED sends never reach the TX free path, so the BA session
+has to be started from their PPDU TX status. Without WED, the TX free
+path already starts it and the status has no EAPOL check; do it only
+with WED active.
+
+Backport of openwrt/mt76 commit 8ff5a5a13ace9dc7156bd53644243b30d9ef7df9
+(mt76_connac2_tx_ba_start() and its call from the PPDU TX status), with
+the WED-only guard of pesa1234/openwrt commit f2d639dd821c ("mt76:
+start BA sessions from the TX status only with WED", 17/12/2026).
+Adapted to this fork: the session start shares the retry timer of
+9999-42 and the vo_aggr switch of 9999-fs; the non-WED PPDU TXS
+enablement of pesa 0022 is left out (it needs the 9999-43 statistics
+rework, a separate lot). Pesa's 1012 fix is not applicable: our patch
+stack does not carry 1012. Under SFO the TX free path may already have
+started the session; the call is idempotent there, and active for WED
+frames the TX free path does not see.
+--- a/mt76_connac_mac.c
++++ b/mt76_connac_mac.c
+@@ -651,6 +651,8 @@
+ module_param(failed_txs_rate, bool, 0644);
+ MODULE_PARM_DESC(failed_txs_rate, "Take the station's tx rate from the status of a frame that wasn't acked too, as stock OpenWrt's mt76 does");
+ 
++static void mt76_connac2_tx_ba_start(struct ieee80211_sta *sta, u8 tid);
++
+ bool mt76_connac2_mac_fill_txs(struct mt76_dev *dev, struct mt76_wcid *wcid,
+ 			       __le32 *txs_data)
+ {
+@@ -683,6 +685,10 @@
+ 			tid = FIELD_GET(MT_TXS0_TID, txs);
+ 
+ 			ieee80211_refresh_tx_agg_session_timer(sta, tid);
++			/* without WED the TX free path starts the session */
++			if (mt76_is_mmio(dev) &&
++			    mtk_wed_device_active(&dev->mmio.wed))
++				mt76_connac2_tx_ba_start(sta, tid);
+ 		}
+ 	}
+ 
+@@ -1289,27 +1295,22 @@
+ module_param(vo_aggr, bool, 0644);
+ MODULE_PARM_DESC(vo_aggr, "Aggregate voice traffic (TIDs 6 and 7); off is stock OpenWrt's mt76");
+ 
+-void mt76_connac2_tx_check_aggr(struct ieee80211_sta *sta, __le32 *txwi)
++/* Start a TX BA session for a station/TID, as the TX free path did before
++ * a PPDU TX status could report a frame WED sent and the TX free path never
++ * saw. Same retry/vo_aggr policy as mt76_connac2_tx_check_aggr().
++ */
++static void mt76_connac2_tx_ba_start(struct ieee80211_sta *sta, u8 tid)
+ {
+ 	struct mt76_wcid *wcid;
+ 	struct mt76_txq *mtxq;
+-	u16 fc, tid;
+-	u32 val;
+ 
+-	if (!sta ||
++	if (!sta || !sta->txq[tid] ||
+ 	    !(sta->deflink.ht_cap.ht_supported || sta->deflink.he_cap.has_he))
+ 		return;
+ 
+-	tid = le32_get_bits(txwi[1], MT_TXD1_TID);
+ 	if (tid >= 6 && !READ_ONCE(vo_aggr)) /* skip VO queue */
+ 		return;
+ 
+-	val = le32_to_cpu(txwi[2]);
+-	fc = FIELD_GET(MT_TXD2_FRAME_TYPE, val) << 2 |
+-	     FIELD_GET(MT_TXD2_SUB_TYPE, val) << 4;
+-	if (unlikely(fc != (IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA)))
+-		return;
+-
+ 	wcid = (struct mt76_wcid *)sta->drv_priv;
+ 	mtxq = (struct mt76_txq *)sta->txq[tid]->drv_priv;
+ 	/* No state change for an established BA session. Preserve the
+@@ -1342,6 +1343,25 @@
+ 	if (ieee80211_start_tx_ba_session(sta, tid, 0))
+ 		clear_bit(tid, &wcid->ampdu_state);
+ }
++
++void mt76_connac2_tx_check_aggr(struct ieee80211_sta *sta, __le32 *txwi)
++{
++	u16 fc, tid;
++	u32 val;
++
++	if (!sta)
++		return;
++
++	tid = le32_get_bits(txwi[1], MT_TXD1_TID);
++
++	val = le32_to_cpu(txwi[2]);
++	fc = FIELD_GET(MT_TXD2_FRAME_TYPE, val) << 2 |
++	     FIELD_GET(MT_TXD2_SUB_TYPE, val) << 4;
++	if (unlikely(fc != (IEEE80211_FTYPE_DATA | IEEE80211_STYPE_QOS_DATA)))
++		return;
++
++	mt76_connac2_tx_ba_start(sta, tid);
++}
+ EXPORT_SYMBOL_GPL(mt76_connac2_tx_check_aggr);
+ 
+ void mt76_connac2_txwi_complete(struct mt76_dev *dev, struct mt76_txwi_cache *t,
