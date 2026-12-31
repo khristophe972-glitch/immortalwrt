@@ -10,6 +10,7 @@ Drivers opt in with IEEE80211_HW_SUPPORTS_XDP_XMIT; mt76 sets it.
 Provenance: inspired by JuliusBairaktaris' openwrt/openwrt PR #28166
 (generic mac80211 XDP handoff part); written for this fork's backports 7.2.
 No upstream equivalent in mac80211 (flag and ndo handler are local to the fork).
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
 --- a/include/net/mac80211.h
 +++ b/include/net/mac80211.h
 @@ -3086,6 +3086,11 @@
@@ -32,6 +33,7 @@ No upstream equivalent in mac80211 (flag and ndo handler are local to the fork).
  
  	/* keep last, obviously */
  	NUM_IEEE80211_HW_FLAGS
+diff --git a/net/mac80211/debugfs.c b/net/mac80211/debugfs.c
 --- a/net/mac80211/debugfs.c
 +++ b/net/mac80211/debugfs.c
 @@ -531,6 +531,7 @@
@@ -42,17 +44,21 @@ No upstream equivalent in mac80211 (flag and ndo handler are local to the fork).
  #undef FLAG
  };
  
+diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
 --- a/net/mac80211/iface.c
 +++ b/net/mac80211/iface.c
-@@ -15,6 +15,7 @@
+@@ -13,8 +13,10 @@
+ #include <linux/slab.h>
+ #include <linux/kernel.h>
  #include <linux/if_arp.h>
++#include <linux/if_packet.h>
  #include <linux/netdevice.h>
  #include <net/tx_segments.h>
 +#include <net/xdp.h>
  #include <linux/rtnetlink.h>
  #include <linux/kcov.h>
  #include <net/mac80211.h>
-@@ -964,6 +965,9 @@
+@@ -964,6 +966,9 @@
  	return drv_net_setup_tc(local, sdata, dev, type, type_data);
  }
  
@@ -62,7 +68,7 @@ No upstream equivalent in mac80211 (flag and ndo handler are local to the fork).
  static const struct net_device_ops ieee80211_dataif_ops = {
  	.ndo_open		= ieee80211_open,
  	.ndo_stop		= ieee80211_stop,
-@@ -972,6 +976,7 @@
+@@ -972,6 +977,7 @@
  	.ndo_set_rx_mode	= ieee80211_set_multicast_list,
  	.ndo_set_mac_address 	= ieee80211_change_mac,
  	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
@@ -70,7 +76,7 @@ No upstream equivalent in mac80211 (flag and ndo handler are local to the fork).
  };
  
  static u16 ieee80211_monitor_select_queue(struct net_device *dev,
-@@ -1086,8 +1091,56 @@
+@@ -1086,8 +1092,60 @@
  	.ndo_set_mac_address	= ieee80211_change_mac,
  	.ndo_fill_forward_path	= ieee80211_netdev_fill_forward_path,
  	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
@@ -113,6 +119,10 @@ No upstream equivalent in mac80211 (flag and ndo handler are local to the fork).
 +		skb_push(skb, ETH_HLEN);
 +		skb_reset_mac_header(skb);
 +		skb_set_network_header(skb, ETH_HLEN);
++		/* eth_type_trans() flagged these as OTHERHOST (dst is the
++		 * station, not the AP): this is a locally injected TX frame.
++		 */
++		skb->pkt_type = PACKET_HOST;
 +
 +		if (dev->netdev_ops == &ieee80211_dataif_8023_ops)
 +			ieee80211_subif_start_xmit_8023(skb, dev);
