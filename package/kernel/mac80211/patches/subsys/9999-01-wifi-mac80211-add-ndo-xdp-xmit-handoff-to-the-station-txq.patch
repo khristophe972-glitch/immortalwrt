@@ -1,0 +1,129 @@
+From: PoC <poc@localhost>
+Subject: [PATCH] wifi: mac80211: add ndo_xdp_xmit handoff to the station TXQ
+
+Allow a hardware switch/PPE driver to hand routed 802.3 frames to a
+mac80211 data interface as XDP frames, without the network stack. The
+frames are rebuilt as skbs and sent through the normal start_xmit path,
+so the station TXQ, AQL and FQ-CoDel schedule them.
+
+Drivers opt in with IEEE80211_HW_SUPPORTS_XDP_XMIT; mt76 sets it.
+Provenance: inspired by JuliusBairaktaris' openwrt/openwrt PR #28166
+(generic mac80211 XDP handoff part); written for this fork's backports 7.2.
+No upstream equivalent in mac80211 (flag and ndo handler are local to the fork).
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -3086,6 +3086,11 @@
+  *	power-saving stations instead of returning them to mac80211 for
+  *	buffering.
+  *
++ * @IEEE80211_HW_SUPPORTS_XDP_XMIT: The driver accepts 802.3 frames through
++ *	ndo_xdp_xmit on its data interfaces and queues them on the station TXQ,
++ *	so AQL and FQ-CoDel still schedule them. A hardware switch can hand
++ *	routed frames directly to the Wi-Fi interface without the network stack.
++ *
+  * @NUM_IEEE80211_HW_FLAGS: number of hardware flags, used for sizing arrays
+  */
+ enum ieee80211_hw_flags {
+@@ -3148,6 +3153,7 @@
+ 	IEEE80211_HW_STRICT,
+ 	IEEE80211_HW_SUPPORTS_NDP_BLOCKACK,
+ 	IEEE80211_HW_STORES_PS_FRAMES,
++	IEEE80211_HW_SUPPORTS_XDP_XMIT,
+ 
+ 	/* keep last, obviously */
+ 	NUM_IEEE80211_HW_FLAGS
+--- a/net/mac80211/debugfs.c
++++ b/net/mac80211/debugfs.c
+@@ -531,6 +531,7 @@
+ 	FLAG(STRICT),
+ 	FLAG(SUPPORTS_NDP_BLOCKACK),
+ 	FLAG(STORES_PS_FRAMES),
++	FLAG(SUPPORTS_XDP_XMIT),
+ #undef FLAG
+ };
+ 
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -15,6 +15,7 @@
+ #include <linux/if_arp.h>
+ #include <linux/netdevice.h>
+ #include <net/tx_segments.h>
++#include <net/xdp.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/kcov.h>
+ #include <net/mac80211.h>
+@@ -964,6 +965,9 @@
+ 	return drv_net_setup_tc(local, sdata, dev, type, type_data);
+ }
+ 
++static int ieee80211_xdp_xmit(struct net_device *dev, int num_frame,
++			      struct xdp_frame **frames, u32 flags);
++
+ static const struct net_device_ops ieee80211_dataif_ops = {
+ 	.ndo_open		= ieee80211_open,
+ 	.ndo_stop		= ieee80211_stop,
+@@ -972,6 +976,7 @@
+ 	.ndo_set_rx_mode	= ieee80211_set_multicast_list,
+ 	.ndo_set_mac_address 	= ieee80211_change_mac,
+ 	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
++	.ndo_xdp_xmit		= ieee80211_xdp_xmit,
+ };
+ 
+ static u16 ieee80211_monitor_select_queue(struct net_device *dev,
+@@ -1086,8 +1091,56 @@
+ 	.ndo_set_mac_address	= ieee80211_change_mac,
+ 	.ndo_fill_forward_path	= ieee80211_netdev_fill_forward_path,
+ 	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
++	.ndo_xdp_xmit		= ieee80211_xdp_xmit,
+ };
+ 
++/*
++ * XDP frames handed over by a hardware switch (PPE/flow offload) that has
++ * already routed and NATed them. mac80211 builds the 802.3 skb without
++ * going through the network stack and sends it through the normal start_xmit
++ * path, so the station's TXQ, AQL and FQ-CoDel stay in charge.
++ */
++static int
++ieee80211_xdp_xmit(struct net_device *dev, int num_frame,
++		   struct xdp_frame **frames, u32 flags)
++{
++	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
++	int i, sent = 0;
++
++	if (!ieee80211_hw_check(&sdata->local->hw, SUPPORTS_XDP_XMIT))
++		return -EOPNOTSUPP;
++
++	if (!ieee80211_sdata_running(sdata))
++		return -ENETDOWN;
++
++	for (i = 0; i < num_frame; i++) {
++		struct sk_buff *skb;
++
++		if (frames[i]->len < ETH_HLEN)
++			break;
++
++		/* xdp_build_skb_from_frame() calls eth_type_trans(), which
++		 * pulls the Ethernet header and sets skb->protocol; put the
++		 * header back and point network_header at the payload.
++		 */
++		skb = xdp_build_skb_from_frame(frames[i], dev);
++		if (!skb)
++			break;
++
++		skb_push(skb, ETH_HLEN);
++		skb_reset_mac_header(skb);
++		skb_set_network_header(skb, ETH_HLEN);
++
++		if (dev->netdev_ops == &ieee80211_dataif_8023_ops)
++			ieee80211_subif_start_xmit_8023(skb, dev);
++		else
++			ieee80211_subif_start_xmit(skb, dev);
++		sent++;
++	}
++
++	return sent;
++}
++
+ static bool ieee80211_iftype_supports_hdr_offload(enum nl80211_iftype iftype)
+ {
+ 	switch (iftype) {

@@ -1,0 +1,19 @@
+From: PoC <poc@localhost>
+Subject: [PATCH] wifi: mt76: opt in to the mac80211 XDP TX handoff
+
+Set IEEE80211_HW_SUPPORTS_XDP_XMIT so the data interfaces accept XDP
+frames from the PPE/mac80211 XDP path and queue them on the station TXQ
+(AQL/FQ-CoDel stay in charge). Part of the download-only PPE XDP PoC.
+No upstream equivalent: fork-local PoC (applies to every mt76 driver).
+---
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -494,6 +494,8 @@
+ 	ieee80211_hw_set(hw, SUPPORTS_AMSDU_IN_AMPDU);
+ 	ieee80211_hw_set(hw, SUPPORTS_REORDERING_BUFFER);
+ 	ieee80211_hw_set(hw, SPECTRUM_MGMT);
++	/* PoC: accept routed frames handed by the PPE as XDP on the AP netdev */
++	ieee80211_hw_set(hw, SUPPORTS_XDP_XMIT);
+ 
+ 	if (!(dev->drv->drv_flags & MT_DRV_AMSDU_OFFLOAD) &&
+ 	    hw->max_tx_fragments > 1) {
