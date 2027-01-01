@@ -1,0 +1,430 @@
+From: PoC <poc@localhost>
+Subject: [PATCH] wifi: mac80211: instrument XDP TX handoff counters (debug)
+
+Debug-only counters on the mac80211 data interface to locate where a
+frame handed over by ndo_xdp_xmit() is dropped before the station TXQ
+(observed: frames reach mac80211 but are not counted by the vif tstats,
+aqm, nor the firmware). Exposed as debugfs netdev file "xdp_tx" (0400),
+one counter per failure/success exit of:
+- ieee80211_xdp_xmit() (iface.c),
+- ieee80211_subif_start_xmit_8023() / __ieee80211_subif_start_xmit_8023(),
+- ieee80211_8023_xmit() / ieee80211_8023_submit() / ieee80211_tx_8023(),
+- the 802.3 slow path __ieee80211_subif_start_xmit().
+
+ieee80211_if_read_sdata() buffer raised from 200 to 2048 bytes so the
+38-line dump is not truncated. Counters are per sdata (atomic64_t) and
+updated on both the VLAN and the BSS AP sdata for the submit path.
+
+Fork-local debug instrumentation, not intended for upstream. Must be
+dropped once the PoC is fixed or abandoned.
+diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -1218,9 +1218,25 @@
+ #endif
+ };
+ 
++struct ieee80211_xdp_tx_stat {
++	atomic64_t xdp_in, xdp_no_flag, xdp_not_running, xdp_short,
++		   xdp_build_null, xdp_path_8023, xdp_path_plain, xdp_sent;
++	atomic64_t subif_enter, subif_not_running, subif_short, lookup_err,
++		   mcast_drop, skip_no_sta, skip_not_uploaded, skip_unauth,
++		   skip_ctrl_proto, skip_key_hw, skip_key_tkip, to_8023;
++	atomic64_t xmit_8023_enter, scanning_drop, share_null, tid_fallback,
++		   fixup_null, to_submit;
++	atomic64_t submit_enter, submit_no_chanctx, submit_counted,
++		   queue_skb_ok, tx_pending, drv_tx_direct;
++	atomic64_t slow_enter, slow_short, slow_lookup_err, slow_fast_tx,
++		   slow_fixup_null, slow_build_err, slow_counted;
++};
++
+ struct ieee80211_sub_if_data {
+ 	struct list_head list;
+ 
++	struct ieee80211_xdp_tx_stat xdp_tx_stat;
++
+ 	struct wireless_dev wdev;
+ 
+ 	/* keys */
+diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -1108,25 +1108,35 @@
+ 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+ 	int i, sent = 0;
+ 
+-	if (!ieee80211_hw_check(&sdata->local->hw, SUPPORTS_XDP_XMIT))
++	atomic64_inc(&sdata->xdp_tx_stat.xdp_in);
++
++	if (!ieee80211_hw_check(&sdata->local->hw, SUPPORTS_XDP_XMIT)) {
++		atomic64_inc(&sdata->xdp_tx_stat.xdp_no_flag);
+ 		return -EOPNOTSUPP;
++	}
+ 
+-	if (!ieee80211_sdata_running(sdata))
++	if (!ieee80211_sdata_running(sdata)) {
++		atomic64_inc(&sdata->xdp_tx_stat.xdp_not_running);
+ 		return -ENETDOWN;
++	}
+ 
+ 	for (i = 0; i < num_frame; i++) {
+ 		struct sk_buff *skb;
+ 
+-		if (frames[i]->len < ETH_HLEN)
++		if (frames[i]->len < ETH_HLEN) {
++			atomic64_inc(&sdata->xdp_tx_stat.xdp_short);
+ 			break;
++		}
+ 
+ 		/* xdp_build_skb_from_frame() calls eth_type_trans(), which
+ 		 * pulls the Ethernet header and sets skb->protocol; put the
+ 		 * header back and point network_header at the payload.
+ 		 */
+ 		skb = xdp_build_skb_from_frame(frames[i], dev);
+-		if (!skb)
++		if (!skb) {
++			atomic64_inc(&sdata->xdp_tx_stat.xdp_build_null);
+ 			break;
++		}
+ 
+ 		skb_push(skb, ETH_HLEN);
+ 		skb_reset_mac_header(skb);
+@@ -1136,10 +1146,14 @@
+ 		 */
+ 		skb->pkt_type = PACKET_HOST;
+ 
+-		if (dev->netdev_ops == &ieee80211_dataif_8023_ops)
++		if (dev->netdev_ops == &ieee80211_dataif_8023_ops) {
++			atomic64_inc(&sdata->xdp_tx_stat.xdp_path_8023);
+ 			ieee80211_subif_start_xmit_8023(skb, dev);
+-		else
++		} else {
++			atomic64_inc(&sdata->xdp_tx_stat.xdp_path_plain);
+ 			ieee80211_subif_start_xmit(skb, dev);
++		}
++		atomic64_inc(&sdata->xdp_tx_stat.xdp_sent);
+ 		sent++;
+ 	}
+ 
+diff --git a/net/mac80211/tx.c b/net/mac80211/tx.c
+--- a/net/mac80211/tx.c
++++ b/net/mac80211/tx.c
+@@ -4658,7 +4658,9 @@
+ 	struct sk_buff *next;
+ 	int len = skb->len;
+ 
++	atomic64_inc(&sdata->xdp_tx_stat.slow_enter);
+ 	if (unlikely(!ieee80211_sdata_running(sdata) || skb->len < ETH_HLEN)) {
++		atomic64_inc(&sdata->xdp_tx_stat.slow_short);
+ 		kfree_skb(skb);
+ 		return;
+ 	}
+@@ -4672,8 +4674,10 @@
+ 	    ieee80211_mesh_xmit_fast(sdata, skb, ctrl_flags))
+ 		goto out;
+ 
+-	if (ieee80211_lookup_ra_sta(sdata, skb, &sta))
++	if (ieee80211_lookup_ra_sta(sdata, skb, &sta)) {
++		atomic64_inc(&sdata->xdp_tx_stat.slow_lookup_err);
+ 		goto out_free;
++	}
+ 
+ 	if (IS_ERR(sta))
+ 		sta = NULL;
+@@ -4688,11 +4692,13 @@
+ 		fast_tx = rcu_dereference(sta->fast_tx);
+ 
+ 		/* The fast path sets its own link and control flags */
+-		if (fast_tx &&
+-		    ieee80211_xmit_fast(sdata, sta, fast_tx, skb,
+-					ctrl_flags &
+-					IEEE80211_TX_CTRL_STREAM_CLASSIFIED))
+-			goto out;
++		if (fast_tx) {
++			atomic64_inc(&sdata->xdp_tx_stat.slow_fast_tx);
++			if (ieee80211_xmit_fast(sdata, sta, fast_tx, skb,
++						ctrl_flags &
++						IEEE80211_TX_CTRL_STREAM_CLASSIFIED))
++				goto out;
++		}
+ 	}
+ 
+ 	/* the frame could be fragmented, software-encrypted, and other
+@@ -4701,6 +4707,7 @@
+ 	 */
+ 	skb = ieee80211_tx_skb_fixup(skb, 0);
+ 	if (!skb) {
++		atomic64_inc(&sdata->xdp_tx_stat.slow_fixup_null);
+ 		len = 0;
+ 		goto out;
+ 	}
+@@ -4714,10 +4721,12 @@
+ 		skb = ieee80211_build_hdr(sdata, skb, info_flags,
+ 					  sta, ctrl_flags, cookie);
+ 		if (IS_ERR(skb)) {
++			atomic64_inc(&sdata->xdp_tx_stat.slow_build_err);
+ 			kfree_skb_list(next);
+ 			goto out;
+ 		}
+ 
++		atomic64_inc(&sdata->xdp_tx_stat.slow_counted);
+ 		dev_sw_netstats_tx_add(dev, 1, skb->len);
+ 
+ 		ieee80211_xmit(sdata, sta, skb);
+@@ -4963,6 +4972,7 @@
+ 
+ 		spin_unlock_irqrestore(&local->queue_stop_reason_lock, flags);
+ 
++		atomic64_inc(&sdata->xdp_tx_stat.tx_pending);
+ 		return false;
+ 	}
+ 
+@@ -4973,6 +4983,7 @@
+ 
+ 	control.sta = pubsta;
+ 
++	atomic64_inc(&sdata->xdp_tx_stat.drv_tx_direct);
+ 	drv_tx(local, &control, skb);
+ 
+ 	return true;
+@@ -4986,8 +4997,10 @@
+ 	struct sk_buff *next;
+ 	bool ret = true;
+ 
+-	if (ieee80211_queue_skb(local, sdata, sta, skb))
++	if (ieee80211_queue_skb(local, sdata, sta, skb)) {
++		atomic64_inc(&sdata->xdp_tx_stat.queue_skb_ok);
+ 		return true;
++	}
+ 
+ 	skb_list_walk_safe(skb, skb, next) {
+ 		skb_mark_not_on_list(skb);
+@@ -5004,11 +5017,13 @@
+ 				  u16 queue, u32 ctrl_flags)
+ {
+ 	struct ieee80211_local *local = sdata->local;
++	struct ieee80211_sub_if_data *stats = sdata;
+ 	struct ieee80211_chanctx_conf *chanctx_conf;
+ 	struct ieee80211_tx_info *info;
+ 	unsigned int skbs = 0, len = 0;
+ 	struct sk_buff *seg, *next;
+ 
++	atomic64_inc(&stats->xdp_tx_stat.submit_enter);
+ 	info = IEEE80211_SKB_CB(skb);
+ 	memset(info, 0, sizeof(*info));
+ 
+@@ -5022,6 +5037,7 @@
+ 	if (!ieee80211_vif_is_mld(&sdata->vif)) {
+ 		chanctx_conf = rcu_dereference(sdata->vif.bss_conf.chanctx_conf);
+ 		if (unlikely(!chanctx_conf)) {
++			atomic64_inc(&stats->xdp_tx_stat.submit_no_chanctx);
+ 			kfree_skb_list(skb);
+ 			return;
+ 		}
+@@ -5057,6 +5073,7 @@
+ 		sta->deflink.tx_stats.packets[queue] += skbs;
+ 		sta->deflink.tx_stats.bytes[queue] += len;
+ 	}
++	atomic64_inc(&stats->xdp_tx_stat.submit_counted);
+ 
+ 	ieee80211_tpt_led_trig_tx(local, len);
+ 
+@@ -5074,16 +5091,21 @@
+ 	u16 queue;
+ 	u8 tid;
+ 
++	atomic64_inc(&sdata->xdp_tx_stat.xmit_8023_enter);
+ 	queue = ieee80211_select_queue(sdata, sta, skb, &ctrl_flags);
+ 	skb_set_queue_mapping(skb, queue);
+ 
+ 	if (unlikely(test_bit(SCAN_SW_SCANNING, &local->scanning)) &&
+-	    test_bit(SDATA_STATE_OFFCHANNEL, &sdata->state))
++	    test_bit(SDATA_STATE_OFFCHANNEL, &sdata->state)) {
++		atomic64_inc(&sdata->xdp_tx_stat.scanning_drop);
+ 		goto out_free;
++	}
+ 
+ 	skb = skb_share_check(skb, GFP_ATOMIC);
+-	if (unlikely(!skb))
++	if (unlikely(!skb)) {
++		atomic64_inc(&sdata->xdp_tx_stat.share_null);
+ 		return;
++	}
+ 
+ 	ieee80211_aggr_check(sdata, sta, skb);
+ 
+@@ -5097,6 +5119,7 @@
+ 			 * fall back to non-offload slow path, which classifies
+ 			 * the frame again
+ 			 */
++			atomic64_inc(&sdata->xdp_tx_stat.tid_fallback);
+ 			skb->priority = priority;
+ 			__ieee80211_subif_start_xmit(skb, dev, 0,
+ 						     IEEE80211_TX_CTRL_MLO_LINK_UNSPEC,
+@@ -5109,9 +5132,12 @@
+ 	}
+ 
+ 	skb = ieee80211_tx_skb_fixup(skb, ieee80211_sdata_netdev_features(sdata));
+-	if (!skb)
++	if (!skb) {
++		atomic64_inc(&sdata->xdp_tx_stat.fixup_null);
+ 		return;
++	}
+ 
++	atomic64_inc(&sdata->xdp_tx_stat.to_submit);
+ 	ieee80211_8023_submit(sdata, dev, sta, key, skb, queue, ctrl_flags);
+ 
+ 	return;
+@@ -5278,6 +5304,7 @@
+ 	rcu_read_lock();
+ 
+ 	if (ieee80211_lookup_ra_sta(sdata, skb, &sta)) {
++		atomic64_inc(&sdata->xdp_tx_stat.lookup_err);
+ 		kfree_skb(skb);
+ 		goto out;
+ 	}
+@@ -5292,6 +5319,7 @@
+ 		sta = NULL;
+ 		if (ieee80211_vif_get_num_mcast_if(sdata) <= 0) {
+ 			/* No associated STAs - no need to send multicast frames. */
++			atomic64_inc(&sdata->xdp_tx_stat.mcast_drop);
+ 			kfree_skb(skb);
+ 			goto out;
+ 		}
+@@ -5300,6 +5328,14 @@
+ 	} else if (unlikely(IS_ERR_OR_NULL(sta) || !sta->uploaded ||
+ 		   !test_sta_flag(sta, WLAN_STA_AUTHORIZED) ||
+ 	    sdata->control_port_protocol == ehdr->h_proto)) {
++		if (IS_ERR_OR_NULL(sta))
++			atomic64_inc(&sdata->xdp_tx_stat.skip_no_sta);
++		else if (!sta->uploaded)
++			atomic64_inc(&sdata->xdp_tx_stat.skip_not_uploaded);
++		else if (!test_sta_flag(sta, WLAN_STA_AUTHORIZED))
++			atomic64_inc(&sdata->xdp_tx_stat.skip_unauth);
++		else
++			atomic64_inc(&sdata->xdp_tx_stat.skip_ctrl_proto);
+ 		goto skip_offload;
+ 	} else {
+ 		key = rcu_dereference(sta->ptk[sta->ptk_idx]);
+@@ -5308,9 +5344,15 @@
+ 	}
+ 
+ 	if (key && (!(key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE) ||
+-		    key->conf.cipher == WLAN_CIPHER_SUITE_TKIP))
++		    key->conf.cipher == WLAN_CIPHER_SUITE_TKIP)) {
++		if (!(key->flags & KEY_FLAG_UPLOADED_TO_HARDWARE))
++			atomic64_inc(&sdata->xdp_tx_stat.skip_key_hw);
++		else
++			atomic64_inc(&sdata->xdp_tx_stat.skip_key_tkip);
+ 		goto skip_offload;
++	}
+ 
++	atomic64_inc(&sdata->xdp_tx_stat.to_8023);
+ 	sk_pacing_shift_update(skb->sk, sdata->local->hw.tx_sk_pacing_shift);
+ 	ieee80211_8023_xmit(sdata, dev, sta, key, skb);
+ 	goto out;
+@@ -5327,7 +5369,12 @@
+ 	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
+ 	struct ethhdr *ehdr = (struct ethhdr *)skb->data;
+ 
++	atomic64_inc(&sdata->xdp_tx_stat.subif_enter);
+ 	if (unlikely(!ieee80211_sdata_running(sdata) || skb->len < ETH_HLEN)) {
++		if (!ieee80211_sdata_running(sdata))
++			atomic64_inc(&sdata->xdp_tx_stat.subif_not_running);
++		else
++			atomic64_inc(&sdata->xdp_tx_stat.subif_short);
+ 		kfree_skb(skb);
+ 		return NETDEV_TX_OK;
+ 	}
+diff --git a/net/mac80211/debugfs_netdev.c b/net/mac80211/debugfs_netdev.c
+--- a/net/mac80211/debugfs_netdev.c
++++ b/net/mac80211/debugfs_netdev.c
+@@ -50,7 +50,7 @@
+ 		.format = format,
+ 		.sdata = sdata,
+ 	};
+-	char buf[200];
++	char buf[2048];
+ 
+ 	return wiphy_locked_debugfs_read(sdata->local->hw.wiphy,
+ 					 file, buf, sizeof(buf),
+@@ -649,6 +649,67 @@
+ }
+ IEEE80211_IF_FILE_R(aqm);
+ 
++static ssize_t ieee80211_if_fmt_xdp_tx(
++	const struct ieee80211_sub_if_data *sdata, char *buf, int buflen)
++{
++	return scnprintf(buf, buflen,
++		"xdp_in %lld\nxdp_no_flag %lld\nxdp_not_running %lld\n"
++		"xdp_short %lld\nxdp_build_null %lld\nxdp_path_8023 %lld\n"
++		"xdp_path_plain %lld\nxdp_sent %lld\n"
++		"subif_enter %lld\nsubif_not_running %lld\nsubif_short %lld\n"
++		"lookup_err %lld\nmcast_drop %lld\n"
++		"skip_no_sta %lld\nskip_not_uploaded %lld\nskip_unauth %lld\n"
++		"skip_ctrl_proto %lld\nskip_key_hw %lld\nskip_key_tkip %lld\n"
++		"to_8023 %lld\nxmit_8023_enter %lld\nscanning_drop %lld\n"
++		"share_null %lld\ntid_fallback %lld\nfixup_null %lld\n"
++		"to_submit %lld\nsubmit_enter %lld\nsubmit_no_chanctx %lld\n"
++		"submit_counted %lld\nqueue_skb_ok %lld\ntx_pending %lld\n"
++		"drv_tx_direct %lld\n"
++		"slow_enter %lld\nslow_short %lld\nslow_lookup_err %lld\n"
++		"slow_fast_tx %lld\nslow_fixup_null %lld\nslow_build_err %lld\n"
++		"slow_counted %lld\n",
++		atomic64_read(&sdata->xdp_tx_stat.xdp_in),
++		atomic64_read(&sdata->xdp_tx_stat.xdp_no_flag),
++		atomic64_read(&sdata->xdp_tx_stat.xdp_not_running),
++		atomic64_read(&sdata->xdp_tx_stat.xdp_short),
++		atomic64_read(&sdata->xdp_tx_stat.xdp_build_null),
++		atomic64_read(&sdata->xdp_tx_stat.xdp_path_8023),
++		atomic64_read(&sdata->xdp_tx_stat.xdp_path_plain),
++		atomic64_read(&sdata->xdp_tx_stat.xdp_sent),
++		atomic64_read(&sdata->xdp_tx_stat.subif_enter),
++		atomic64_read(&sdata->xdp_tx_stat.subif_not_running),
++		atomic64_read(&sdata->xdp_tx_stat.subif_short),
++		atomic64_read(&sdata->xdp_tx_stat.lookup_err),
++		atomic64_read(&sdata->xdp_tx_stat.mcast_drop),
++		atomic64_read(&sdata->xdp_tx_stat.skip_no_sta),
++		atomic64_read(&sdata->xdp_tx_stat.skip_not_uploaded),
++		atomic64_read(&sdata->xdp_tx_stat.skip_unauth),
++		atomic64_read(&sdata->xdp_tx_stat.skip_ctrl_proto),
++		atomic64_read(&sdata->xdp_tx_stat.skip_key_hw),
++		atomic64_read(&sdata->xdp_tx_stat.skip_key_tkip),
++		atomic64_read(&sdata->xdp_tx_stat.to_8023),
++		atomic64_read(&sdata->xdp_tx_stat.xmit_8023_enter),
++		atomic64_read(&sdata->xdp_tx_stat.scanning_drop),
++		atomic64_read(&sdata->xdp_tx_stat.share_null),
++		atomic64_read(&sdata->xdp_tx_stat.tid_fallback),
++		atomic64_read(&sdata->xdp_tx_stat.fixup_null),
++		atomic64_read(&sdata->xdp_tx_stat.to_submit),
++		atomic64_read(&sdata->xdp_tx_stat.submit_enter),
++		atomic64_read(&sdata->xdp_tx_stat.submit_no_chanctx),
++		atomic64_read(&sdata->xdp_tx_stat.submit_counted),
++		atomic64_read(&sdata->xdp_tx_stat.queue_skb_ok),
++		atomic64_read(&sdata->xdp_tx_stat.tx_pending),
++		atomic64_read(&sdata->xdp_tx_stat.drv_tx_direct),
++		atomic64_read(&sdata->xdp_tx_stat.slow_enter),
++		atomic64_read(&sdata->xdp_tx_stat.slow_short),
++		atomic64_read(&sdata->xdp_tx_stat.slow_lookup_err),
++		atomic64_read(&sdata->xdp_tx_stat.slow_fast_tx),
++		atomic64_read(&sdata->xdp_tx_stat.slow_fixup_null),
++		atomic64_read(&sdata->xdp_tx_stat.slow_build_err),
++		atomic64_read(&sdata->xdp_tx_stat.slow_counted));
++}
++IEEE80211_IF_FILE_R(xdp_tx);
++
+ IEEE80211_IF_FILE(multicast_to_unicast, u.ap.multicast_to_unicast, HEX);
+ 
+ /* IBSS attributes */
+@@ -831,8 +892,10 @@
+ 	DEBUGFS_ADD(hw_queues);
+ 
+ 	if (sdata->vif.type != NL80211_IFTYPE_P2P_DEVICE &&
+-	    sdata->vif.type != NL80211_IFTYPE_NAN)
++	    sdata->vif.type != NL80211_IFTYPE_NAN) {
+ 		DEBUGFS_ADD(aqm);
++	}
++	DEBUGFS_ADD(xdp_tx);
+ }
+ 
+ static void add_sta_files(struct ieee80211_sub_if_data *sdata)
