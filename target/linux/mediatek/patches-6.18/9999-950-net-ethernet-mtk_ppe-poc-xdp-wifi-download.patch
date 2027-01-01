@@ -67,7 +67,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  /* How many packets one NAPI poll may take, on every TX and RX NAPI.
   * 256 is what the vendor SDK chose (999-2719); kept runtime-tunable through
   * /sys/module/mtk_eth/parameters/napi_weight so it can be lowered without
-@@ -2547,6 +2551,77 @@
+@@ -2547,6 +2551,76 @@
  		skb_free_frag(data);
  }
  
@@ -88,7 +88,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +		.max_len = MTK_PP_MAX_BUF_SIZE,
 +	};
 +	int nr = MTK_HAS_CAPS(eth->soc->caps, MTK_RSS) ? MTK_RX_RSS_NUM : 1;
-+	int i;
++	int i, err = 0;
 +
 +	/* One pool per RX NAPI: page_pool alloc/put caches are not safe for
 +	 * concurrent access from different NAPI contexts.
@@ -98,7 +98,6 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +
 +	for (i = 0; i < nr; i++) {
 +		struct page_pool *pp;
-+		int err;
 +
 +		if (READ_ONCE(eth->handoff_pp[i]))
 +			continue;
@@ -145,7 +144,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  static int mtk_xdp_frame_map(struct mtk_eth *eth, struct net_device *dev,
  			     struct mtk_tx_dma_desc_info *txd_info,
  			     struct mtk_tx_dma *txd, struct mtk_tx_buf *tx_buf,
-@@ -2852,6 +2927,86 @@
+@@ -2852,6 +2926,86 @@
  	return h ^ (h >> 16);
  }
  
@@ -232,7 +231,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  static int mtk_poll_rx(struct napi_struct *napi, int budget,
  		       struct mtk_eth *eth)
  {
-@@ -2881,8 +3036,9 @@
+@@ -2881,8 +3035,9 @@
  		unsigned int pktlen, *rxdcsum;
  		struct net_device *netdev;
  		u32 hash, reason;
@@ -243,7 +242,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  		idx = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
  		rxd = ring->dma + RX_DESC_OFS(eth, idx);
  		prefetch(rxd);
-@@ -2891,7 +3047,10 @@
+@@ -2891,7 +3046,10 @@
  		if (!mtk_rx_get_desc(eth, &trxd, rxd, ring->in_sram))
  			break;
  
@@ -255,7 +254,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  		if (v3) {
  			u32 val = RX_DMA_GET_SPORT_V2(trxd.rxd5);
  
-@@ -2942,6 +3101,18 @@
+@@ -2942,6 +3100,18 @@
  				pktlen, page_pool_get_dma_dir(ring->page_pool));
  
  			prefetch(data + MTK_PP_HEADROOM);
@@ -274,7 +273,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  			if (static_branch_unlikely(&mtk_xdp_enabled)) {
  				struct bpf_prog *prog;
  				struct xdp_buff xdp;
-@@ -3010,6 +3181,17 @@
+@@ -3010,6 +3180,17 @@
  			dma_unmap_single(eth->dma_dev, ((u64)trxd.rxd1 | addr64),
  					 ring->buf_size, DMA_FROM_DEVICE);
  
@@ -292,7 +291,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  			net_prefetch(data + NET_SKB_PAD + NET_IP_ALIGN );
  			skb = napi_build_skb(data, ring->frag_size);
  			if (unlikely(!skb)) {
-@@ -4943,19 +5125,36 @@
+@@ -4943,19 +5124,36 @@
  	struct mtk_eth *eth = mac->hw;
  	struct bpf_prog *old_prog;
  	bool need_update;
@@ -332,7 +331,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  	if (netif_running(dev) && need_update)
  		mtk_stop(dev);
  
-@@ -4967,15 +5166,13 @@
+@@ -4967,15 +5165,13 @@
  	old_prog = rcu_replace_pointer(eth->prog, prog, lockdep_rtnl_is_held());
  
  	if (netif_running(dev) && need_update) {
@@ -349,7 +348,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  		}
  	}
  
-@@ -4984,7 +5181,9 @@
+@@ -4984,7 +5180,9 @@
  	if (old_prog)
  		bpf_prog_put(old_prog);
  
@@ -360,7 +359,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  }
  
  static int mtk_xdp(struct net_device *dev, struct netdev_bpf *xdp)
-@@ -7295,6 +7494,8 @@
+@@ -7295,6 +7493,8 @@
  			goto err_free_dev;
  	}
  
@@ -369,7 +368,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  	if (eth->soc->offload_version) {
  		u8 ppe_num = eth->soc->ppe_num;
  
-@@ -7413,6 +7614,14 @@
+@@ -7413,6 +7613,14 @@
  	mtk_wed_exit();
  	mtk_hw_deinit(eth);
  
