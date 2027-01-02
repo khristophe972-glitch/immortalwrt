@@ -165,7 +165,8 @@ return view.extend({
 			fs.exec_direct(QOSMARK_SCRIPT, [ 'check' ]).catch(function(e) {
 				return _('qosmark check failed: ') + ((e && e.message) || String(e));
 			}),
-			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'queue-setups', 'list' ]), '')
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'queue-setups', 'list' ]), ''),
+			L.resolveDefault(fs.exec_direct(SCRIPT, [ 'poc', 'status' ]), '')
 		]);
 	},
 
@@ -180,6 +181,7 @@ return view.extend({
 		var snapText = (data && data[7]) || '';
 		var qosmarkCheckText = (data && data[8]) || '';
 		var qsText = (data && data[9]) || '';
+		var pocText = (data && data[10]) || '';
 		var qsList = parseQueueSetups(qsText);
 		var m, s, o;
 
@@ -1516,11 +1518,64 @@ return view.extend({
 		} }, _('Apply queue setup'));
 		var qsButtons = E('div', { 'class': 'cbi-page-actions' }, [ qsPreviewBtn, ' ', qsApplyBtn ]);
 
+		var pocState = 'inactive';
+		var pocBusy = false;
+		var pocStatusNode = E('pre', { 'style': 'overflow:auto' }, '');
+		var pocMsg = E('pre', { 'style': 'overflow:auto' }, '');
+		function pocSetBusy(v) {
+			pocBusy = v;
+			pocEnableBtn.disabled = v || pocState === 'active';
+			pocDisableBtn.disabled = v || pocState === 'inactive';
+		}
+		function pocRun(want) {
+			var q = want === 'off'
+				? _('Disable the PPE Wi-Fi XDP PoC and return to SFO (ppe_wifi_xdp=0, flow_offloading_hw=0, fw4 reload)?')
+				: _('Enable the PPE Wi-Fi XDP PoC (HFO: flow_offloading_hw=1 + fw4 reload, then ppe_wifi_xdp=1)? This is experimental.');
+			if (!window.confirm(q))
+				return Promise.resolve();
+			pocSetBusy(true);
+			pocMsg.textContent = _('Running...');
+			return fs.exec_direct(SCRIPT, [ 'poc', want ]).then(function() {
+				// Recharge la page : l'UCI firewall a change cote script et le
+				// formulaire "Flowtable gate" doit relire flow_offloading_hw.
+				window.location.reload();
+			}, function(e) {
+				pocMsg.textContent = (e && e.message) || String(e);
+				return L.resolveDefault(fs.exec_direct(SCRIPT, [ 'poc', 'status' ]), null).then(function(txt) {
+					if (typeof txt === 'string' && txt.trim())
+						pocRender(txt);
+					pocSetBusy(false);
+				});
+			});
+		}
+		var pocEnableBtn = E('button', {
+			'class': 'btn cbi-button cbi-button-apply',
+			'click': function() { return pocRun('on'); }
+		}, _('Enable PoC (HFO + XDP handoff)'));
+		var pocDisableBtn = E('button', {
+			'class': 'btn cbi-button cbi-button-reset',
+			'click': function() { return pocRun('off'); }
+		}, _('Disable PoC (back to SFO)'));
+		function pocRender(text) {
+			pocText = text || '';
+			var m = /^state=([a-z]+)$/m.exec(pocText);
+			if (m)
+				pocState = m[1];
+			else
+				pocState = /^active=1$/m.test(pocText) ? 'active' : 'inactive';
+			pocStatusNode.textContent = (pocText && pocText.trim()) || _('No PoC status available.');
+			pocSetBusy(pocBusy);
+		}
+		pocRender(pocText);
+		var pocButtons = E('div', { 'class': 'cbi-page-actions' }, [ pocEnableBtn, ' ', pocDisableBtn ]);
+
 		return Promise.all([ m.render(), m2.render(), m3.render(), L.resolveDefault(m4.render(), null) ]).then(function(nodes) {
 			var all = [ nodes[0], nodes[2] ];
 			if (nodes[3])
 				all.push(nodes[3]);
 			all.push(nodes[1], liveNode,
+				E('h3', {}, _('PoC PPE Wi-Fi XDP (handoff)')),
+				pocButtons, pocMsg, pocStatusNode,
 				E('h3', {}, _('Queue setup script (mt6000_QOS-script)')),
 				qsButtons, qsMsg,
 				E('h3', {}, _('QoS-Ex actions (snapshot / undo / ownership)')),

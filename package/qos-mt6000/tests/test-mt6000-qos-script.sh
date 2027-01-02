@@ -88,13 +88,36 @@ case "$*" in
 esac
 exit 0
 X
-	printf '#!/bin/sh\nexit 0\n' > "$T/bin/nft"
+	cat > "$T/bin/nft" <<'X'
+#!/bin/sh
+if [ "$1" = "list" ] && [ "$2" = "flowtables" ]; then
+	[ -f "$QOS_T/flowtables" ] && cat "$QOS_T/flowtables"
+	exit 0
+fi
+exit 0
+X
+	cat > "$T/bin/fw4" <<'X'
+#!/bin/sh
+echo "$*" >> "$QOS_T/fw4.log"
+if [ -n "$FW4_FAIL" ]; then
+	echo "fw4: simulated failure" >&2
+	exit 1
+fi
+hw=$(awk -F= '$1 == "firewall.@defaults[0].flow_offloading_hw" { sub(/^[^=]*=/, ""); print; exit }' "$QOS_T/uci.conf")
+if [ "$hw" = 1 ]; then
+	printf 'table inet fw4 {\n\tflowtable ft {\n\t\tflags offload\n\t}\n}\n' > "$QOS_T/flowtables"
+else
+	printf 'table inet fw4 {\n\tflowtable ft {\n\t\thook ingress priority filter\n\t}\n}\n' > "$QOS_T/flowtables"
+fi
+exit 0
+X
 	printf '#!/bin/sh\nexit 0\n' > "$T/bin/taskset"
 	chmod +x "$T/bin/"*
 	export QOS_T="$T" QOS_TC="$T/bin/tc" QOS_IP="$T/bin/ip" QOS_UCI="$T/bin/uci" QOS_SYSNET="$T/sys" \
 		QOS_DEBUGFS="$T/dbg" QOS_WND_PARAM="$T/wnd" QOS_MTK_DIM_PARAM="$T/dim" \
 		QOS_RX_DIM_PARAM="$T/rx_dim" QOS_SC_PARAM_DIR="$T/sc" QOS_QDMA_PARAM="$T/qdma" \
 		QOS_PROC_MODULES="$T/modules" QOS_NFT="$T/bin/nft" \
+		QOS_PPE_XDP_PARAM="$T/ppe_wifi_xdp" QOS_FW4="$T/bin/fw4" \
 		QOS_DSCP_LEARN_PARAM="$T/dscp_learn" QOS_DSCP_RESTORE_PARAM="$T/dscp_restore" \
 		QOS_DSCP_RESTORE_NF_PARAM="$T/dscp_restore_nf" QOS_IEEE80211="$T/wifi" \
 		QOS_TX_COUNT_PARAM="$T/mod/data_tx_count" QOS_VO_AGGR_PARAM="$T/mod/vo_aggr" \
@@ -273,6 +296,157 @@ run stats
 expect_rc 0 "stats reussit"
 expect_out '"queue_setup":' "stats expose queue_setup"
 expect_out '"valid":true' "stats valide le script"
+teardown
+
+echo "[poc status/on/off]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=0\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+printf 'table inet fw4 {\n\tflowtable ft {\n\t\thook ingress priority filter\n\t}\n}\n' > "$T/flowtables"
+run poc status
+expect_rc 0 "poc status inactif reussit"
+expect_out "active=0" "poc status inactif : active=0"
+expect_out "state=inactive" "poc status inactif : state=inactive"
+expect_out "flowtable=software" "poc status lit le flowtable software"
+[ ! -e "$T/lock" ] && ok "poc status ne prend pas le verrou" || ko "poc status a pris le verrou"
+run poc on
+expect_rc 0 "poc on reussit"
+expect_out "active=1" "poc on affiche active=1"
+expect_out "state=active" "poc on affiche state=active"
+[ "$(cat "$T/ppe_wifi_xdp")" = 1 ] && ok "ppe_wifi_xdp ecrit a 1" || ko "ppe_wifi_xdp non ecrit"
+grep -qxF 'firewall.@defaults[0].flow_offloading_hw=1' "$T/uci.conf" && ok "flow_offloading_hw=1 en UCI" || ko "flow_offloading_hw non mis a 1"
+grep -q '^reload$' "$T/fw4.log" && ok "fw4 reload appele" || ko "fw4 reload absent"
+grep -q 'flags offload' "$T/flowtables" && ok "flowtable porte flags offload" || ko "flowtable sans flags offload"
+: > "$T/fw4.log"
+run poc on
+expect_rc 0 "poc on idempotent"
+expect_out "deja actif" "poc on signale deja actif"
+[ ! -s "$T/fw4.log" ] && ok "poc on deja actif ne recharge pas fw4" || ko "fw4 recharge inutilement"
+run poc off
+expect_rc 0 "poc off reussit"
+expect_out "active=0" "poc off affiche active=0"
+[ "$(cat "$T/ppe_wifi_xdp")" = 0 ] && ok "ppe_wifi_xdp ecrit a 0" || ko "ppe_wifi_xdp non remis a 0"
+grep -qxF 'firewall.@defaults[0].flow_offloading_hw=0' "$T/uci.conf" && ok "flow_offloading_hw=0 en UCI" || ko "flow_offloading_hw non remis a 0"
+grep -q '^reload$' "$T/fw4.log" && ok "fw4 reload appele au off" || ko "fw4 reload absent au off"
+grep -q 'flags offload' "$T/flowtables" && ko "flowtable porte encore flags offload" || ok "flowtable revenu sans flags offload"
+run poc status
+expect_out "state=inactive" "poc off revient a state=inactive"
+teardown
+
+echo "[poc refus]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=0\nfirewall.@defaults[0].flow_offloading_hw=0\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+run poc on
+expect_rc 1 "poc on refuse flow_offloading=0"
+expect_out "refuse" "message refus flow_offloading"
+[ "$(cat "$T/ppe_wifi_xdp")" = N ] && ok "parametre intact apres refus" || ko "parametre modifie malgre refus"
+[ ! -s "$T/fw4.log" ] && ok "aucun fw4 reload apres refus" || ko "fw4 appele malgre refus"
+teardown
+
+echo "[poc parametre absent]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=0\n' > "$T/uci.conf"
+rm -f "$T/ppe_wifi_xdp"
+run poc on
+expect_rc 1 "poc on refuse sans parametre module"
+expect_out "absent" "message parametre absent"
+grep -qxF 'firewall.@defaults[0].flow_offloading_hw=0' "$T/uci.conf" && ok "UCI non modifie" || ko "UCI modifie"
+[ ! -s "$T/fw4.log" ] && ok "aucun fw4 reload sans parametre" || ko "fw4 appele sans parametre"
+teardown
+
+echo "[poc rollback si fw4 reload echoue]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=0\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+export FW4_FAIL=1
+run poc on
+unset FW4_FAIL
+expect_rc 1 "poc on echoue si fw4 reload echoue"
+expect_out "fw4 reload en echec" "message echec fw4"
+grep -qxF 'firewall.@defaults[0].flow_offloading_hw=0' "$T/uci.conf" && ok "UCI restaure a 0 apres echec" || ko "UCI non restaure"
+[ "$(cat "$T/ppe_wifi_xdp")" = N ] && ok "parametre non active apres echec" || ko "parametre active malgre echec"
+teardown
+
+echo "[poc off depuis etat incoherent (param Y, SFO)]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=0\n' > "$T/uci.conf"
+printf 'Y\n' > "$T/ppe_wifi_xdp"
+printf 'table inet fw4 {\n\tflowtable ft {\n\t\thook ingress priority filter\n\t}\n}\n' > "$T/flowtables"
+run poc status
+expect_out "state=inconsistent" "status signale l etat incoherent"
+run poc off
+expect_rc 0 "poc off nettoie l etat incoherent"
+[ "$(cat "$T/ppe_wifi_xdp")" = 0 ] && ok "parametre remis a 0" || ko "parametre non remis a 0"
+run poc status
+expect_out "state=inactive" "retour a inactif"
+teardown
+
+echo "[poc on depuis incoherent (param N, HFO deja pose)]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=1\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+printf 'table inet fw4 {\n\tflowtable ft {\n\t\tflags offload\n\t}\n}\n' > "$T/flowtables"
+run poc status
+expect_out "state=inconsistent" "status signale param N + HFO"
+run poc on
+expect_rc 0 "poc on complete l etat HFO sans recharger"
+expect_out "state=active" "poc on aboutit a active"
+[ "$(cat "$T/ppe_wifi_xdp")" = 1 ] && ok "parametre ecrit a 1" || ko "parametre non ecrit"
+[ ! -s "$T/fw4.log" ] && ok "aucun fw4 reload inutile" || ko "fw4 recharge sans changement UCI"
+teardown
+
+echo "[poc rollback si ecriture du parametre echoue]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=0\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+printf 'table inet fw4 {\n\tflowtable ft {\n\t\thook ingress priority filter\n\t}\n}\n' > "$T/flowtables"
+mkdir -p "$T/ppe_dir"
+export QOS_PPE_XDP_PARAM="$T/ppe_dir"
+run poc on
+export QOS_PPE_XDP_PARAM="$T/ppe_wifi_xdp"
+expect_rc 1 "poc on echoue si le parametre n est pas inscriptible"
+expect_out "en echec" "message echec parametre"
+grep -qxF 'firewall.@defaults[0].flow_offloading_hw=0' "$T/uci.conf" && ok "UCI restaure a 0 apres echec parametre" || ko "UCI non restaure"
+[ "$(grep -c '^reload$' "$T/fw4.log")" = 2 ] && ok "deux fw4 reload (pose puis rollback)" || ko "reloads inattendus"
+grep -q 'flags offload' "$T/flowtables" && ko "flowtable reste en offload" || ok "flowtable revenu en logiciel"
+teardown
+
+echo "[poc off deja SFO sans option UCI]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+printf 'table inet fw4 {\n\tflowtable ft {\n\t\thook ingress priority filter\n\t}\n}\n' > "$T/flowtables"
+run poc off
+expect_rc 0 "poc off deja SFO reussit"
+expect_out "state=inactive" "reste inactif"
+[ ! -s "$T/fw4.log" ] && ok "aucun fw4 reload ni flush inutile" || ko "fw4 recharge inutilement"
+grep -q 'flow_offloading_hw' "$T/uci.conf" && ko "option hw ecrite sans necessite" || ok "option hw non ajoutee"
+teardown
+
+echo "[poc status parametre absent / usage]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=0\n' > "$T/uci.conf"
+rm -f "$T/ppe_wifi_xdp"
+run poc status
+expect_rc 0 "poc status sans parametre reussit"
+expect_out "ppe_wifi_xdp=absent" "status signale le parametre absent"
+expect_out "state=inactive" "status reste inactif"
+run poc
+expect_rc 1 "poc sans sous-commande refuse"
+run poc foo
+expect_rc 1 "poc sous-commande inconnue refusee"
+run poc status
+teardown
+
+echo "[stats signale l etat PoC incoherent]"
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nfirewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=1\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+printf 'table inet fw4 {\n\tflowtable ft {\n\t\tflags offload\n\t}\n}\n' > "$T/flowtables"
+run stats
+expect_rc 0 "stats reussit avec PoC incoherent"
+expect_out "PoC PPE Wi-Fi XDP: etat incoherent" "stats ajoute un problem PoC"
 teardown
 
 echo

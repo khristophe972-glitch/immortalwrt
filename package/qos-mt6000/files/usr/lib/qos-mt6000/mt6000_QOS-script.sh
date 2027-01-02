@@ -272,7 +272,7 @@ system_orchestrated() {
 }
 
 usage() {
-	echo "usage : $0 start | stop | reload | check | plan | verify | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash | queue-setups list|show|validate | select <script> | journal show" >&2
+	echo "usage : $0 start | stop | reload | check | plan | verify | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash | poc status|on|off | queue-setups list|show|validate | select <script> | journal show" >&2
 }
 
 case "$1" in
@@ -377,6 +377,33 @@ rss-hash)
 	validate_sys_rss || exit 1
 	apply_sys_rss_hash
 	exit $?
+	;;
+poc)
+	shift
+	case "$1" in
+	status)
+		do_poc status
+		exit $?
+		;;
+	esac
+	lock || exit 1
+	case "$1" in
+	on | off)
+		journal_begin "poc-$1"
+		;;
+	esac
+	do_poc "$@"
+	rc=$?
+	case "$1" in
+	on | off)
+		if [ "$rc" = 0 ]; then
+			journal_end "poc-$1" ok
+		else
+			journal_end "poc-$1" fail
+		fi
+		;;
+	esac
+	exit "$rc"
 	;;
 queue-setups)
 	shift

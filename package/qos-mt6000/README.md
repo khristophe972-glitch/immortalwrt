@@ -7,7 +7,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 
 | Fichier | Role |
 |---|---|
-| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp, wifi, snapshot, undo, snapshot-status, owner-status, owner-adopt, owner-clear, system, system-check, system-status, rss-hash |
+| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp, wifi, snapshot, undo, snapshot-status, owner-status, owner-adopt, owner-clear, system, system-check, system-status, rss-hash, poc status\|on\|off |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000` et sur `ifup` de l'interface declenchante |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000-system` | service procd (START=96, apres rc.local) : applique les reglages systeme `sys_*` au boot et sur commit UCI |
 | `package/qos-mt6000/files/etc/hotplug.d/iface/99-mtk-rss-hash` | hotplug `ifup` : rappelle `qos-mt6000.sh rss-hash` (hash RSS MTK depuis `sys_rss_hash`) |
@@ -257,6 +257,29 @@ verifie), journalise chacun et renvoie 1 en cas d'echec partiel ; `system-check`
 dry-run (aucune ecriture). `system` ne regarde pas `enabled` (reglages systeme independants
 du service ; `system-check` / `system` n'appellent jamais `tc qdisc replace|del`).
 
+### PoC PPE Wi-Fi XDP (handoff FOE -> ADMA -> mac80211)
+
+Boutons ON/OFF dans la page LuCI (bloc « PoC PPE Wi-Fi XDP (handoff) »), adosses a
+`qos-mt6000.sh poc status|on|off` (verrou qos-mt6000 pour on/off, lecture seule pour
+status) :
+
+* `on` : exige `firewall.@defaults[0].flow_offloading=1` et le parametre module
+  `mtk_eth/parameters/ppe_wifi_xdp` present ; pose `flow_offloading_hw=1` + commit +
+  `fw4 reload`, verifie `flags offload` sur le flowtable, puis ecrit `ppe_wifi_xdp=1`
+  (relu). Toute erreur restaure `flow_offloading_hw` et recharge fw4 ;
+* `off` : ecrit d'abord `ppe_wifi_xdp=0`, puis `flow_offloading_hw=0` + commit +
+  `fw4 reload`, verifie le retour SFO (flowtable sans `flags offload`) et l'etat relu ;
+* `status` : etat live (`active=`, `state=active|inactive|inconsistent`, parametre module,
+  UCI `flow_offloading*`, flowtable live).
+
+`ppe_wifi_xdp` est runtime (retour a N au reboot) ; seul `flow_offloading_hw` est persiste
+en UCI. Un reboot avec le PoC actif laisse donc `flow_offloading_hw=1` avec
+`ppe_wifi_xdp=N` : etat `inconsistent` (HFO sans handoff, SFO non retabli) ; `stats` ajoute
+alors un `problem` et la page LuCI active les deux boutons pour revenir en SFO (Disable)
+ou reactiver le handoff (Enable). Apres une action reussie, la page est rechargee pour que
+le formulaire « Flowtable gate » relise `flow_offloading_hw` (evite qu'un Save & Apply
+reecrive l'ancienne valeur).
+
 ## Commandes
 
     /etc/init.d/qos-mt6000 check     # valide et affiche les commandes, sans rien appliquer
@@ -266,6 +289,9 @@ du service ; `system-check` / `system` n'appellent jamais `tc qdisc replace|del`
     /usr/lib/qos-mt6000/qos-mt6000.sh system-check  # dry-run des reglages systeme
     /usr/lib/qos-mt6000/qos-mt6000.sh system-status # etat live des reglages systeme (lecture seule)
     /usr/lib/qos-mt6000/qos-mt6000.sh rss-hash      # reapplique sys_rss_hash (hotplug ifup)
+    /usr/lib/qos-mt6000/qos-mt6000.sh poc status    # etat du PoC PPE Wi-Fi XDP (lecture seule)
+    /usr/lib/qos-mt6000/qos-mt6000.sh poc on        # HFO + ppe_wifi_xdp=1 (bouton LuCI)
+    /usr/lib/qos-mt6000/qos-mt6000.sh poc off       # ppe_wifi_xdp=0 + retour SFO (bouton LuCI)
     /usr/lib/qos-mt6000/qos-mt6000.sh wifi    # applique les seules options Wi-Fi
     /usr/lib/qos-mt6000/qos-mt6000.sh stats   # meme etat, en JSON (page LuCI)
     /usr/lib/qos-mt6000/qos-mt6000.sh chain   # vue de la chaine du descendant (lecture seule)

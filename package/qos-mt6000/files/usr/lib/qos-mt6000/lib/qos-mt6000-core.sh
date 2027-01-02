@@ -4,7 +4,7 @@
 # qos-mt6000.sh : gere le qdisc racine cake_mq du port WAN a partir de
 # /etc/config/qos-mt6000.
 #
-# usage : qos-mt6000.sh start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash
+# usage : qos-mt6000.sh start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash | poc status|on|off
 #   start  : valide la configuration, refuse un root pose par un autre outil,
 #            remplace le qdisc racine (tc qdisc replace, jamais change),
 #            applique les reglages debugfs de cake_mq, pose les filtres
@@ -36,6 +36,11 @@ WND_PARAM=${QOS_WND_PARAM:-/sys/module/sch_cake/parameters/wnd_clamp}
 MTK_DIM_PARAM=${QOS_MTK_DIM_PARAM:-/sys/module/mtk_eth/parameters/qdma_tx_dim}
 # mtk_eth: adaptive RX moderation per RX ring (999-9940). Global, not per qdisc.
 RX_DIM_PARAM=${QOS_RX_DIM_PARAM:-/sys/module/mtk_eth/parameters/rx_dim_per_ring}
+# PoC handoff PPE -> ADMA -> XDP -> mac80211 (9999-950 / 9999-01 / 9999-fz) :
+# parametre module mtk_eth runtime (non persistant), actif seulement avec HFO
+# (firewall.flow_offloading_hw=1). `poc on|off|status` le bascule avec fw4.
+PPE_XDP_PARAM=${QOS_PPE_XDP_PARAM:-/sys/module/mtk_eth/parameters/ppe_wifi_xdp}
+FW4=${QOS_FW4:-fw4}
 # Wi-Fi : mac80211 debugfs (phy*/aql_txq_limit, aql_threshold, aqm, airtime_flags),
 # mt76_connac_lib (data_tx_count 9999-b8, vo_aggr 9999-fs) et mt7915e (lecture).
 IEEE80211=${QOS_IEEE80211:-/sys/kernel/debug/ieee80211}
@@ -2657,6 +2662,13 @@ do_stats() {
 			problem "$k: config $v, reel $actual"
 	done
 
+	# PoC PPE Wi-Fi XDP : etat incoherent (ex. reboot avec flow_offloading_hw=1
+	# persistant alors que ppe_wifi_xdp runtime est revenu a N).
+	case "$(poc_state_name)" in
+	inconsistent)
+		problem "PoC PPE Wi-Fi XDP: etat incoherent (HFO/parametre module/handoff desaccordes ; voir poc status)" ;;
+	esac
+
 	# Le bridge suit le WAN (SFO sur les deux, 23/12) : demander l'offload
 	# materiel du bridge (flags offload sur fb) sort du regime SFO retenu
 	# (le drapeau fb est cosmetique cote noyau, cf. sante-du-fork.md).
@@ -2762,7 +2774,213 @@ do_dscp() {
 	printf 'dscp_restore_nf=%s (nf_conntrack, UCI=%s)\n' "${restore_nf:-absent}" "$(dscp_cfg dscp_restore_nf)"
 }
 
+# --- PoC PPE Wi-Fi XDP (handoff FOE -> ADMA -> mac80211) --------------------
+# `poc status` est en lecture seule ; `poc on` pose HFO (UCI + fw4 reload)
+# puis ppe_wifi_xdp=1 ; `poc off` coupe d'abord ppe_wifi_xdp=0 puis remet
+# SFO (flow_offloading_hw=0 + fw4 reload). Le parametre module n'est pas
+# persistant (retour a N au reboot) ; l'option UCI l'est.
+poc_param_raw() {
+	[ -r "$PPE_XDP_PARAM" ] || return 1
+	tr -d ' \t\r\n' < "$PPE_XDP_PARAM" 2> /dev/null
+}
+
+# Etat live du flowtable fw4 : offload (HFO), software (SFO) ou absent.
+poc_ft_live() {
+	local out
+	out=$("$NFT" list flowtables 2> /dev/null) || { printf absent; return; }
+	[ -n "$out" ] || { printf absent; return; }
+	if printf '%s\n' "$out" | grep -Eq 'flags[[:space:]]+offload'; then
+		printf offload
+	else
+		printf software
+	fi
+}
+
+poc_hw_raw() {
+	"$UCI" -q get firewall.@defaults[0].flow_offloading_hw 2> /dev/null
+}
+
+# Etat synthetique : active (param=1, UCI hw=1, flowtable offload), inactive
+# (aucun des trois), inconsistent (melange, ex. reboot avec HFO persistant).
+poc_state_name() {
+	local pv pvn hw fl
+	if pv=$(poc_param_raw); then
+		pvn=$(norm_bool "$pv")
+	else
+		pvn=absent
+	fi
+	hw=$(fw_get firewall.@defaults[0].flow_offloading_hw)
+	fl=$(poc_ft_live)
+	if [ "$pvn" = 1 ] && [ "$hw" = 1 ] && [ "$fl" = offload ]; then
+		printf active
+	elif [ "$pvn" != 1 ] && [ "$hw" != 1 ] && [ "$fl" != offload ]; then
+		printf inactive
+	else
+		printf inconsistent
+	fi
+}
+
+poc_do_status() {
+	local pv pvn ow hw fl active state
+	if pv=$(poc_param_raw); then
+		pvn=$(norm_bool "$pv")
+	else
+		pv=absent
+		pvn=absent
+	fi
+	ow=$(fw_get firewall.@defaults[0].flow_offloading)
+	hw=$(fw_get firewall.@defaults[0].flow_offloading_hw)
+	[ "$hw" = - ] && hw=absent
+	fl=$(poc_ft_live)
+	state=$(poc_state_name)
+	[ "$state" = active ] && active=1 || active=0
+	echo "== PoC PPE Wi-Fi XDP (handoff FOE -> ADMA -> mac80211) =="
+	printf 'active=%s\n' "$active"
+	printf 'state=%s\n' "$state"
+	printf 'ppe_wifi_xdp=%s (mtk_eth, runtime non persistant)\n' "$pv"
+	printf 'flow_offloading=%s (UCI fw4)\n' "$ow"
+	printf 'flow_offloading_hw=%s (UCI fw4 ; 1 avec PoC, 0 en SFO)\n' "$hw"
+	printf 'flowtable=%s (live nft list flowtables)\n' "$fl"
+}
+
+# Restaure la valeur UCI precedente de flow_offloading_hw puis recharge fw4.
+poc_hw_restore() { # $1 = valeur UCI precedente (vide = option absente)
+	local prev=$1
+	if [ -n "$prev" ]; then
+		"$UCI" -q set "firewall.@defaults[0].flow_offloading_hw=$prev" || return 1
+	else
+		"$UCI" -q delete firewall.@defaults[0].flow_offloading_hw 2> /dev/null || true
+	fi
+	"$UCI" commit firewall > /dev/null 2>&1 || return 1
+	"$FW4" reload > /dev/null 2>&1 || return 1
+	return 0
+}
+
+poc_write_param() { # $1 = 0|1 ; relit pour verifier
+	local want=$1 got
+	[ -e "$PPE_XDP_PARAM" ] || return 1
+	printf '%s\n' "$want" > "$PPE_XDP_PARAM" 2> /dev/null || return 1
+	got=$(poc_param_raw) || return 1
+	[ "$(norm_bool "$got")" = "$want" ]
+}
+
+do_poc() {
+	local sub=$1 ow hw prev fl pv err=0 out need_reload=0 changed=0
+	case "$sub" in
+	status)
+		poc_do_status
+		return 0
+		;;
+	on)
+		if [ ! -e "$PPE_XDP_PARAM" ]; then
+			log "poc on refuse : $PPE_XDP_PARAM absent (noyau sans PoC handoff)"
+			return 1
+		fi
+		ow=$(fw_get firewall.@defaults[0].flow_offloading)
+		if [ "$ow" != 1 ]; then
+			log "poc on refuse : flow_offloading=$ow (activer l'offload fw4 d'abord)"
+			return 1
+		fi
+		hw=$(poc_hw_raw)
+		fl=$(poc_ft_live)
+		pv=$(poc_param_raw) || pv=
+		if [ "$(norm_bool "$pv")" = 1 ] && [ "$hw" = 1 ] && [ "$fl" = offload ]; then
+			echo "poc: deja actif"
+			poc_do_status
+			return 0
+		fi
+		prev=$hw
+		if [ "$hw" != 1 ] || [ "$fl" != offload ]; then
+			if ! "$UCI" -q set firewall.@defaults[0].flow_offloading_hw=1 ||
+				! "$UCI" commit firewall > /dev/null 2>&1; then
+				log "poc on : ecriture UCI flow_offloading_hw=1 en echec"
+				poc_hw_restore "$prev" || true
+				return 1
+			fi
+			changed=1
+			if ! out=$("$FW4" reload 2>&1); then
+				log "poc on : fw4 reload en echec : $out"
+				poc_hw_restore "$prev" || log "poc on : retour UCI/fw4 en echec (verifier firewall)"
+				return 1
+			fi
+			if [ "$(poc_ft_live)" != offload ]; then
+				log "poc on : flowtable sans flags offload apres fw4 reload"
+				poc_hw_restore "$prev" || log "poc on : retour UCI/fw4 en echec (verifier firewall)"
+				return 1
+			fi
+		fi
+		if ! poc_write_param 1; then
+			log "poc on : ecriture $PPE_XDP_PARAM=1 en echec"
+			poc_write_param 0 || true
+			if [ "$changed" = 1 ]; then
+				poc_hw_restore "$prev" || log "poc on : retour UCI/fw4 en echec (verifier firewall)"
+			fi
+			return 1
+		fi
+		log "poc active (HFO + ppe_wifi_xdp=Y)"
+		echo "poc: active"
+		poc_do_status
+		return 0
+		;;
+	off)
+		# 1) couper le handoff (parametre runtime) avant de retirer les flux.
+		pv=$(poc_param_raw) || pv=
+		if [ -e "$PPE_XDP_PARAM" ] && [ "$(norm_bool "$pv")" != 0 ]; then
+			poc_write_param 0 || { log "poc off : ecriture $PPE_XDP_PARAM=0 en echec"; err=1; }
+		fi
+		# 2) revenir en SFO (flow_offloading_hw=0 + fw4 reload).
+		# Option absente = SFO par defaut : ne pas l'ecrire ni recharger si
+		# le flowtable est deja logiciel (evite un flush de flux inutile).
+		hw=$(poc_hw_raw)
+		fl=$(poc_ft_live)
+		if [ "$hw" = 1 ] || { [ -n "$hw" ] && [ "$hw" != 0 ]; }; then
+			if "$UCI" -q set firewall.@defaults[0].flow_offloading_hw=0 &&
+				"$UCI" commit firewall > /dev/null 2>&1; then
+				need_reload=1
+			else
+				log "poc off : ecriture UCI flow_offloading_hw=0 en echec"
+				err=1
+			fi
+		elif [ "$fl" = offload ]; then
+			need_reload=1
+		fi
+		if [ "$need_reload" = 1 ]; then
+			if ! out=$("$FW4" reload 2>&1); then
+				log "poc off : fw4 reload en echec : $out"
+				err=1
+			fi
+		fi
+		# 3) verifier l'etat final.
+		if [ "$(poc_ft_live)" = offload ]; then
+			log "poc off : flowtable porte encore flags offload"
+			err=1
+		fi
+		if [ -e "$PPE_XDP_PARAM" ]; then
+			pv=$(poc_param_raw) || pv=
+			[ "$(norm_bool "$pv")" = 0 ] || { log "poc off : $PPE_XDP_PARAM relu '$pv' (attendu 0)"; err=1; }
+		fi
+		hw=$(poc_hw_raw)
+		case "$hw" in
+		0 | '') ;;
+		*) log "poc off : flow_offloading_hw relu '$hw' (attendu 0 ou absent)"; err=1 ;;
+		esac
+		if [ "$err" = 0 ]; then
+			log "poc desactive (SFO)"
+			echo "poc: desactive"
+		else
+			echo "poc: echec partiel (voir journal)" >&2
+		fi
+		poc_do_status
+		return "$err"
+		;;
+	*)
+		log "usage : $0 poc status | on | off"
+		return 1
+		;;
+	esac
+}
+
 usage() {
-	echo "usage : $0 start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash" >&2
+	echo "usage : $0 start | stop | check | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash | poc status|on|off" >&2
 }
 
