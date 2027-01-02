@@ -169,6 +169,9 @@ case "$*" in
 "list chain inet fw4 forward")
 	[ -f "$QOS_T/nft.forward" ] && { cat "$QOS_T/nft.forward"; exit 0; }
 	exit 1 ;;
+"list flowtables")
+	[ -f "$QOS_T/flowtables" ] && { cat "$QOS_T/flowtables"; exit 0; }
+	exit 1 ;;
 esac
 exit 1
 X
@@ -256,6 +259,7 @@ X
 		QOS_OWNER="$T/qos.owner" QOS_BACKUP_DIR="$T/backup" \
 		QOS_RPS_NET="$T/sys" QOS_PROC_IRQ="$T/irq" QOS_PROC_DIR="$T/proc" \
 		QOS_MTK_RSS_HASH="$T/hash" QOS_TASKSET="$T/bin/taskset" \
+		QOS_PPE_XDP_PARAM="$T/ppe_wifi_xdp" \
 		QOS_LOCK_TRIES=2 PATH="$T/bin:$BASE_PATH"
 	unset TC_FAIL TC_BAD_VERIFY QOS_FLOCK
 }
@@ -836,6 +840,17 @@ expect_rc 0 "chain reussit"
 expect_out "chaine complete" "chaine nominale complete"
 expect_out "ifb4eth1 xps" "le controle xps est affiche"
 case "$OUT" in *"KO"*) ko "un etage signale KO sur la chaine nominale" ;; *) ok "aucun KO sur la chaine nominale" ;; esac
+case "$OUT" in *"note PoC actif"*) ko "note PoC affichee alors que le PoC est inactif" ;; *) ok "pas de note PoC quand le PoC est inactif" ;; esac
+teardown
+
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=1\n' >> "$T/uci.conf"
+printf 'Y\n' > "$T/ppe_wifi_xdp"
+printf 'table inet fw4 {\n\tflowtable ft {\n\t\tflags offload\n\t}\n}\n' > "$T/flowtables"
+run chain
+expect_rc 0 "chain avec PoC actif reussit"
+expect_out "note PoC actif" "chain affiche la note PoC actif"
+expect_out "contourne ifb4eth1/cake_mq ingress" "la note explique le contournement"
 teardown
 
 setup

@@ -272,7 +272,7 @@ system_orchestrated() {
 }
 
 usage() {
-	echo "usage : $0 start | stop | reload | check | plan | verify | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash | poc status|on|off | queue-setups list|show|validate | select <script> | journal show" >&2
+	echo "usage : $0 start | stop | reload | check | plan | verify | status | stats | chain | dscp | wifi | snapshot | undo | snapshot-status | owner-status | owner-adopt | owner-clear | system | system-check | system-status | rss-hash | poc status|on|off | poc-boot | queue-setups list|show|validate | select <script> | journal show" >&2
 }
 
 case "$1" in
@@ -376,6 +376,11 @@ rss-hash)
 	load_config
 	validate_sys_rss || exit 1
 	apply_sys_rss_hash
+	exit $?
+	;;
+poc-boot)
+	# Alignement precoce du parametre module sur l'UCI HFO (service S18).
+	lock && apply_poc_param
 	exit $?
 	;;
 poc)

@@ -33,6 +33,9 @@ service_triggers() {
 	local iface
 
 	procd_add_reload_trigger qos-mt6000
+	# Un changement de /etc/config/firewall (formulaire Flowtable gate LuCI,
+	# uci commit) doit realigner ppe_wifi_xdp sur flow_offloading_hw.
+	procd_add_reload_trigger firewall
 	config_load qos-mt6000
 	config_get iface global trigger_iface wan
 	[ -z "$iface" ] || procd_add_interface_trigger "interface.*" "$iface" /etc/init.d/qos-mt6000 reload

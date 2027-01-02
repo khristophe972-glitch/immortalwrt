@@ -182,6 +182,7 @@ return view.extend({
 		var qosmarkCheckText = (data && data[8]) || '';
 		var qsText = (data && data[9]) || '';
 		var pocText = (data && data[10]) || '';
+		var pocActiveForForm = /^active=1$/m.test(pocText);
 		var qsList = parseQueueSetups(qsText);
 		var m, s, o;
 
@@ -907,12 +908,15 @@ return view.extend({
 		var m3 = new form.Map('firewall', _('Flowtable gate (fw4)'),
 			_('Options of /etc/config/firewall used by fw4 to decide which flows enter the ' +
 			  'flowtable (ft). Saved with Save & Apply: the firewall service reloads and ' +
-			  'regenerates the flow add @ft rules. With software offloading (SFO, the chosen ' +
-			  'regime) both the flowtable fast path and the slow path traverse cake_mq; the gate ' +
-			  'selects the slow netfilter path (where qosmark runs; 999-736 DSCP restore runs there ' +
-			  'and also on the software flowtable fast path) rather than removing traffic from ' +
-			  'cake_mq. Flows kept out by ct mark (qosmark ' +
-			  'protect=1) therefore cost the full netfilter path, even for bulk CS0.'));
+			  'regenerates the flow add @ft rules. Baseline chosen regime is software offloading ' +
+			  '(SFO, Hardware offloading 0): both the flowtable fast path and the slow path traverse ' +
+			  'cake_mq; the gate selects the slow netfilter path (where qosmark runs; 999-736 DSCP ' +
+			  'restore runs there and also on the software flowtable fast path) rather than removing ' +
+			  'traffic from cake_mq, so flows kept out by ct mark (qosmark protect=1) cost the full ' +
+			  'netfilter path, even for bulk CS0. When the PPE Wi-Fi XDP PoC is enabled, the WAN ' +
+			  'regime is HFO (Hardware offloading must stay on) with the XDP handoff; the gate still ' +
+			  'decides which flows enter the PPE flowtable. Turning Hardware offloading off while ' +
+			  'the PoC is active is refused here: use the PoC Disable button first.'));
 		var s3 = m3.section(form.TypedSection, 'defaults', _('Defaults'),
 			_('Flow offloading options of the anonymous defaults section of /etc/config/firewall.'));
 		s3.anonymous = true;
@@ -920,15 +924,22 @@ return view.extend({
 
 		o = s3.option(form.Flag, 'flow_offloading', _('Flow offloading'),
 			_('Master switch: add eligible flows to the flowtable. Saved as 1 or 0 so that an ' +
-			  'uncheck never deletes the option.'));
+			  'uncheck never deletes the option. Required on for the PPE Wi-Fi XDP PoC.'));
 		o.default = '0';
 		o.rmempty = false;
 
 		o = s3.option(form.Flag, 'flow_offloading_hw', _('Hardware offloading'),
-			_('Off (0) is the chosen SFO regime: software flowtable only. On hands flows to the ' +
-			  'PPE, which bypasses cake_mq.'));
+			_('Off (0) is the baseline SFO regime: software flowtable only. On hands flows to the ' +
+			  'PPE (which bypasses cake_mq); with the PPE Wi-Fi XDP PoC enabled, flows are delivered ' +
+			  'to Wi-Fi through the XDP handoff, so Hardware offloading must stay on (1) while the ' +
+			  'PoC is active. To return to SFO use the PoC Disable button.'));
 		o.default = '0';
 		o.rmempty = false;
+		o.validate = function(section_id, value) {
+			if (pocActiveForForm && (value === '0' || value === 0 || value === false))
+				return _('The PPE Wi-Fi XDP PoC is active: keep Hardware offloading on (1), or use the PoC Disable button to return to SFO.');
+			return true;
+		};
 
 		o = s3.option(form.Flag, 'bridge_flow_offloading', _('Bridge flow offloading'),
 			_('Software flowtable for bridged LAN traffic (bridge fw4 flowtable). Must follow ' +

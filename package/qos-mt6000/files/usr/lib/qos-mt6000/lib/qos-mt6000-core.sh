@@ -2003,6 +2003,14 @@ do_check() {
 	[ -e "$WND_PARAM" ] && echo "printf '$([ "$QDISC" = cake-wnd ] && echo 1 || echo 0)' > $WND_PARAM"
 	[ -e "$MTK_DIM_PARAM" ] && echo "printf '$QDMA_DIM' > $MTK_DIM_PARAM"
 	[ -e "$RX_DIM_PARAM" ] && echo "printf '$RX_DIM' > $RX_DIM_PARAM"
+	if [ -e "$PPE_XDP_PARAM" ]; then
+		if [ "$(norm_bool "$(fw_get firewall.@defaults[0].flow_offloading)")" = 1 ] &&
+			[ "$(norm_bool "$(fw_get firewall.@defaults[0].flow_offloading_hw)")" = 1 ]; then
+			echo "printf '1' > $PPE_XDP_PARAM"
+		else
+			echo "printf '0' > $PPE_XDP_PARAM"
+		fi
+	fi
 	if [ "$(tc_kind "$QDISC")" = cake_mq ]; then
 		for k in $KNOBS; do
 			v=$(cfg "$k")
@@ -2126,6 +2134,9 @@ chain_check() {
 	f=$(printf '%s\n' "$q" | grep -c cake)
 	[ "$f" -ge 1 ] && chain_line ok "eth0 cake" "$f file(s)" ||
 		chain_line ko "eth0 cake" "aucune (qdma-autorate)"
+	if [ "$(poc_state_name)" = active ]; then
+		echo "  note PoC actif : le handoff Wi-Fi descendant (PPE -> ADMA -> XDP -> mac80211) contourne ifb4eth1/cake_mq ingress ; cette chaine ne voit que les flux restant sur le host."
+	fi
 	[ "$CHAIN_KO" -eq 0 ] && echo "  -> chaine complete" ||
 		echo "  -> $CHAIN_KO etage(s) en defaut"
 	return 0
@@ -2153,6 +2164,11 @@ do_status() {
 		echo "wnd_clamp=$(cat "$WND_PARAM")"
 	else
 		echo "wnd_clamp absent (module sans clamp)"
+	fi
+	if [ -r "$PPE_XDP_PARAM" ]; then
+		echo "ppe_wifi_xdp=$(cat "$PPE_XDP_PARAM" 2> /dev/null)"
+	else
+		echo "ppe_wifi_xdp absent (noyau sans 9999-950)"
 	fi
 	echo "== parametres sch_cake =="
 	for k in $SC_PARAMS; do
@@ -2777,11 +2793,12 @@ do_dscp() {
 # --- PoC PPE Wi-Fi XDP (handoff FOE -> ADMA -> mac80211) --------------------
 # `poc status` est en lecture seule ; `poc on` pose HFO (UCI + fw4 reload)
 # puis ppe_wifi_xdp=1 ; `poc off` coupe d'abord ppe_wifi_xdp=0 puis remet
-# SFO (flow_offloading_hw=0 + fw4 reload). Le parametre module n'est pas
-# persistant (retour a N au reboot) ; l'option UCI l'est.
+# SFO (flow_offloading_hw=0 + fw4 reload). Le parametre module est runtime,
+# mais l'etat persiste en UCI (flow_offloading_hw) et `apply_poc_param` le
+# re-aligne au boot/reload du service qos-mt6000.
 poc_param_raw() {
 	[ -r "$PPE_XDP_PARAM" ] || return 1
-	tr -d ' \t\r\n' < "$PPE_XDP_PARAM" 2> /dev/null
+	{ tr -d ' \t\r\n' < "$PPE_XDP_PARAM"; } 2> /dev/null
 }
 
 # Etat live du flowtable fw4 : offload (HFO), software (SFO) ou absent.
@@ -2837,7 +2854,7 @@ poc_do_status() {
 	echo "== PoC PPE Wi-Fi XDP (handoff FOE -> ADMA -> mac80211) =="
 	printf 'active=%s\n' "$active"
 	printf 'state=%s\n' "$state"
-	printf 'ppe_wifi_xdp=%s (mtk_eth, runtime non persistant)\n' "$pv"
+	printf 'ppe_wifi_xdp=%s (mtk_eth, runtime re-aligne par qos-mt6000 au boot)\n' "$pv"
 	printf 'flow_offloading=%s (UCI fw4)\n' "$ow"
 	printf 'flow_offloading_hw=%s (UCI fw4 ; 1 avec PoC, 0 en SFO)\n' "$hw"
 	printf 'flowtable=%s (live nft list flowtables)\n' "$fl"
@@ -2859,9 +2876,33 @@ poc_hw_restore() { # $1 = valeur UCI precedente (vide = option absente)
 poc_write_param() { # $1 = 0|1 ; relit pour verifier
 	local want=$1 got
 	[ -e "$PPE_XDP_PARAM" ] || return 1
-	printf '%s\n' "$want" > "$PPE_XDP_PARAM" 2> /dev/null || return 1
+	{ printf '%s\n' "$want" > "$PPE_XDP_PARAM"; } 2> /dev/null || return 1
 	got=$(poc_param_raw) || return 1
 	[ "$(norm_bool "$got")" = "$want" ]
+}
+
+# Aligne ppe_wifi_xdp sur l'etat HFO persiste (UCI fw4) au start/reload :
+# ON (flow_offloading=1 + flow_offloading_hw=1) => 1, sinon 0. Best-effort :
+# parametre absent (noyau sans 9999-950) ignore ; echec journalise sans
+# bloquer le qdisc. L'etat persistant reste l'UCI flow_offloading_hw.
+apply_poc_param() {
+	local ow hw want got
+	[ -e "$PPE_XDP_PARAM" ] || return 0
+	ow=$(fw_get firewall.@defaults[0].flow_offloading)
+	hw=$(fw_get firewall.@defaults[0].flow_offloading_hw)
+	if [ "$(norm_bool "$ow")" = 1 ] && [ "$(norm_bool "$hw")" = 1 ]; then
+		want=1
+	else
+		want=0
+	fi
+	got=$(poc_param_raw) || got=
+	[ "$(norm_bool "$got")" = "$want" ] && return 0
+	if poc_write_param "$want"; then
+		log "PoC PPE Wi-Fi XDP : ppe_wifi_xdp=$want applique (UCI flow_offloading_hw=$hw)"
+		return 0
+	fi
+	log "PoC PPE Wi-Fi XDP : ecriture ppe_wifi_xdp=$want en echec ($PPE_XDP_PARAM)"
+	return 1
 }
 
 do_poc() {

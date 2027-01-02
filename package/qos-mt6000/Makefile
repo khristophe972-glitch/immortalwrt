@@ -47,6 +47,7 @@ define Package/qos-mt6000/install
 	$(INSTALL_CONF) ./files/etc/config/qosmark $(1)/etc/config/qosmark
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/etc/init.d/qos-mt6000 $(1)/etc/init.d/qos-mt6000
+	$(INSTALL_BIN) ./files/etc/init.d/qos-mt6000-poc $(1)/etc/init.d/qos-mt6000-poc
 	$(INSTALL_BIN) ./files/etc/init.d/qos-mt6000-system $(1)/etc/init.d/qos-mt6000-system
 	$(INSTALL_BIN) ./files/etc/init.d/qosmark $(1)/etc/init.d/qosmark
 	$(INSTALL_DIR) $(1)/etc/uci-defaults

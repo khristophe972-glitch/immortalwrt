@@ -7,8 +7,9 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 
 | Fichier | Role |
 |---|---|
-| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp, wifi, snapshot, undo, snapshot-status, owner-status, owner-adopt, owner-clear, system, system-check, system-status, rss-hash, poc status\|on\|off |
-| `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000` et sur `ifup` de l'interface declenchante |
+| `package/qos-mt6000/files/usr/lib/qos-mt6000/qos-mt6000.sh` | programme : start, stop, check (dry-run), status, stats (JSON pour LuCI), chain, dscp, wifi, snapshot, undo, snapshot-status, owner-status, owner-adopt, owner-clear, system, system-check, system-status, rss-hash, poc status\|on\|off, poc-boot |
+| `package/qos-mt6000/files/etc/init.d/qos-mt6000` | script de demarrage procd (START=26), recharge sur changement de `/etc/config/qos-mt6000`, de `/etc/config/firewall` (realignement `ppe_wifi_xdp`) et sur `ifup` de l'interface declenchante |
+| `package/qos-mt6000/files/etc/init.d/qos-mt6000-poc` | service precoce (START=18, avant firewall S19) : aligne `ppe_wifi_xdp` sur l'UCI HFO au boot (`poc-boot`) |
 | `package/qos-mt6000/files/etc/init.d/qos-mt6000-system` | service procd (START=96, apres rc.local) : applique les reglages systeme `sys_*` au boot et sur commit UCI |
 | `package/qos-mt6000/files/etc/hotplug.d/iface/99-mtk-rss-hash` | hotplug `ifup` : rappelle `qos-mt6000.sh rss-hash` (hash RSS MTK depuis `sys_rss_hash`) |
 | `package/qos-mt6000/files/etc/hotplug.d/ieee80211/40-qos-mt6000-wifi` | hotplug `add` : attend le debugfs du phy puis rappelle `qos-mt6000.sh wifi` |
@@ -16,7 +17,7 @@ Gestion du qdisc racine `cake_mq` du port WAN du GL-MT6000 : un paquet backend
 | `package/qos-mt6000/files/usr/lib/qosmark/qosmark.sh` | programme du marquage DSCP : start, stop, check (dry-run), status |
 | `package/qos-mt6000/files/etc/init.d/qosmark` | script de demarrage procd (START=27), recharge sur changement de `/etc/config/qosmark` |
 | `package/qos-mt6000/files/etc/config/qosmark` | configuration UCI des priorites DSCP (regles `rule`, global `enabled`) |
-| `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active les services qosmark et qos-mt6000-system a l'installation |
+| `package/qos-mt6000/files/etc/uci-defaults/99-enable-qosmark` | active les services qosmark, qos-mt6000-poc et qos-mt6000-system a l'installation |
 | `package/qos-mt6000/tests/test-qos-mt6000.sh` | 709 tests avec faux tc/uci/nft/logger (`sh tests/test-qos-mt6000.sh`, ou `busybox ash`) |
 | `package/qos-mt6000/tests/test-qosmark.sh` | 188 tests du generateur nft qosmark avec faux uci/nft (`sh tests/test-qosmark.sh`, `dash`, `busybox ash`) |
 | `package/luci-app-qos-mt6000/` | page LuCI : menu, ACL rpcd, vue JavaScript |
@@ -272,13 +273,24 @@ status) :
 * `status` : etat live (`active=`, `state=active|inactive|inconsistent`, parametre module,
   UCI `flow_offloading*`, flowtable live).
 
-`ppe_wifi_xdp` est runtime (retour a N au reboot) ; seul `flow_offloading_hw` est persiste
-en UCI. Un reboot avec le PoC actif laisse donc `flow_offloading_hw=1` avec
-`ppe_wifi_xdp=N` : etat `inconsistent` (HFO sans handoff, SFO non retabli) ; `stats` ajoute
-alors un `problem` et la page LuCI active les deux boutons pour revenir en SFO (Disable)
-ou reactiver le handoff (Enable). Apres une action reussie, la page est rechargee pour que
-le formulaire « Flowtable gate » relise `flow_offloading_hw` (evite qu'un Save & Apply
-reecrive l'ancienne valeur).
+`ppe_wifi_xdp` est runtime, mais son etat est **persiste par l'UCI `flow_offloading_hw`** :
+`apply_poc_param` ecrit `ppe_wifi_xdp=1` si `flow_offloading=1` et `flow_offloading_hw=1`,
+sinon `0` (no-op si deja aligne ; parametre absent = noyau sans PoC, ignore ; echec
+journalise sans bloquer le qdisc). Il est appele :
+- au boot par le service precoce `qos-mt6000-poc` (START=18, avant firewall S19, commande
+  `poc-boot`) pour que le flowtable HFO ne tourne jamais sans le handoff, et par l'etape 10
+  de `qos-mt6000` (START=26) sur start/reload/ifup ;
+- sur changement de `/etc/config/firewall` (`procd_add_reload_trigger firewall` dans
+  `qos-mt6000`), ce qui realigne le parametre apres un Save & Apply du formulaire
+  « Flowtable gate » ou un `uci commit firewall`.
+
+Un PoC active reste donc actif apres reboot, et desactive reste en SFO ; `check` (dry-run)
+montre l'ecriture `printf '<0|1>' > .../ppe_wifi_xdp` et `status` affiche la valeur live.
+`stats` signale encore un `problem` si l'etat refuse d'etre coherent (ex. ecriture sysfs
+impossible, parametre absent avec HFO en UCI). La page LuCI active les deux boutons en
+etat `inconsistent` pour revenir en SFO (Disable) ou reactiver le handoff (Enable). Apres
+une action reussie, la page est rechargee pour que le formulaire « Flowtable gate » relise
+`flow_offloading_hw` (evite qu'un Save & Apply reecrive l'ancienne valeur).
 
 ## Commandes
 

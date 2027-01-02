@@ -439,6 +439,96 @@ expect_rc 1 "poc sous-commande inconnue refusee"
 run poc status
 teardown
 
+echo "[poc permanent : start/reload realigne le parametre sur l UCI HFO]"
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_mq\nfirewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=1\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+printf 'table inet fw4 {\n\tflowtable ft {\n\t\tflags offload\n\t}\n}\n' > "$T/flowtables"
+run start
+expect_rc 0 "start avec HFO UCI reussit"
+[ "$(cat "$T/ppe_wifi_xdp")" = 1 ] && ok "start arme ppe_wifi_xdp=1 apres reboot (HFO persiste)" || ko "ppe_wifi_xdp non rearme au start"
+run poc status
+expect_out "state=active" "poc status actif apres start HFO"
+run start
+expect_out "qdisc inchange" "deuxieme start idempotent"
+[ "$(cat "$T/ppe_wifi_xdp")" = 1 ] && ok "parametre reste a 1" || ko "parametre modifie"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+run reload
+expect_rc 0 "reload avec HFO UCI reussit"
+[ "$(cat "$T/ppe_wifi_xdp")" = 1 ] && ok "reload arme ppe_wifi_xdp=1" || ko "ppe_wifi_xdp non rearme au reload"
+teardown
+
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_mq\nfirewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=0\n' > "$T/uci.conf"
+printf 'Y\n' > "$T/ppe_wifi_xdp"
+run start
+expect_rc 0 "start en SFO reussit"
+[ "$(cat "$T/ppe_wifi_xdp")" = 0 ] && ok "start remet ppe_wifi_xdp=0 quand HFO est desactive" || ko "ppe_wifi_xdp non remis a 0"
+teardown
+
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_mq\nfirewall.@defaults[0].flow_offloading=1\n' > "$T/uci.conf"
+printf 'Y\n' > "$T/ppe_wifi_xdp"
+run start
+expect_rc 0 "start avec flow_offloading_hw absent reussit"
+[ "$(cat "$T/ppe_wifi_xdp")" = 0 ] && ok "hw absent (SFO) remet le parametre a 0" || ko "parametre non remis a 0"
+teardown
+
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_mq\nfirewall.@defaults[0].flow_offloading=0\nfirewall.@defaults[0].flow_offloading_hw=1\n' > "$T/uci.conf"
+printf 'Y\n' > "$T/ppe_wifi_xdp"
+run start
+expect_rc 0 "start avec flow_offloading=0 reussit"
+[ "$(cat "$T/ppe_wifi_xdp")" = 0 ] && ok "flow_offloading=0 remet le parametre a 0" || ko "parametre non remis a 0"
+teardown
+
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=0\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_mq\nfirewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=1\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+run start
+expect_rc 0 "start enabled=0 reussit"
+[ "$(cat "$T/ppe_wifi_xdp")" = 1 ] && ok "enabled=0 aligne quand meme le parametre" || ko "parametre non aligne avec enabled=0"
+teardown
+
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_mq\nfirewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=1\n' > "$T/uci.conf"
+mkdir -p "$T/ppe_dir"
+export QOS_PPE_XDP_PARAM="$T/ppe_dir"
+run start
+export QOS_PPE_XDP_PARAM="$T/ppe_wifi_xdp"
+expect_rc 0 "start reussit meme si le parametre n est pas inscriptible"
+expect_out "en echec" "echec d ecriture du parametre journalise"
+grep -q "qdisc replace dev eth1" "$T/tc.log" && ok "qdisc pose malgre l echec parametre" || ko "qdisc non pose"
+teardown
+
+setup
+printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nqos-mt6000.global.queue_setup_script=cake_mq\nfirewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=1\n' > "$T/uci.conf"
+run start
+expect_rc 0 "start sans parametre module reussit"
+[ ! -e "$T/ppe_wifi_xdp" ] && ok "parametre absent ignore (noyau sans PoC)" || ko "parametre cree"
+teardown
+
+echo "[poc-boot : service precoce S18]"
+setup
+printf 'firewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=1\n' > "$T/uci.conf"
+printf 'N\n' > "$T/ppe_wifi_xdp"
+run poc-boot
+expect_rc 0 "poc-boot HFO reussit"
+[ "$(cat "$T/ppe_wifi_xdp")" = 1 ] && ok "poc-boot arme le parametre" || ko "poc-boot n a pas arme"
+printf 'Y\n' > "$T/ppe_wifi_xdp"
+run poc-boot
+expect_rc 0 "poc-boot deja aligne reussit"
+[ -z "$OUT" ] && ok "poc-boot deja aligne silencieux (aucune ecriture)" || ko "poc-boot a ecrit/logue"
+printf 'firewall.@defaults[0].flow_offloading_hw=0\n' > "$T/uci.conf"
+run poc-boot
+expect_rc 0 "poc-boot SFO reussit"
+[ "$(cat "$T/ppe_wifi_xdp")" = 0 ] && ok "poc-boot desarme en SFO" || ko "poc-boot n a pas desarme"
+rm -f "$T/ppe_wifi_xdp"
+run poc-boot
+expect_rc 0 "poc-boot sans parametre module reussit"
+[ ! -e "$T/ppe_wifi_xdp" ] && ok "poc-boot ignore un noyau sans PoC" || ko "parametre cree"
+teardown
+
 echo "[stats signale l etat PoC incoherent]"
 setup
 printf 'qos-mt6000.global.device=eth1\nqos-mt6000.global.enabled=1\nqos-mt6000.global.qdisc=cake_mq\nfirewall.@defaults[0].flow_offloading=1\nfirewall.@defaults[0].flow_offloading_hw=1\n' > "$T/uci.conf"

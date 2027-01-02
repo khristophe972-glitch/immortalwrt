@@ -5,6 +5,9 @@
 
 step_10_preflight() {
 	load_config
+	# PoC PPE Wi-Fi XDP : re-aligne le parametre module runtime sur l'etat
+	# HFO persiste (UCI) au boot/reload (best-effort, ne bloque pas le qdisc).
+	apply_poc_param || true
 	is_bool "$ENABLED" || { log "enabled invalide : '$ENABLED' (0 ou 1)"; return 1; }
 	if [ "$ENABLED" = 0 ]; then
 		validate_dscp || return 1

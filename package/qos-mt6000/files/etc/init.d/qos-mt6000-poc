@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# PoC PPE Wi-Fi XDP : aligne tres tot (avant firewall S19) le parametre module
+# mtk_eth ppe_wifi_xdp sur l'etat HFO persiste en UCI (flow_offloading=1 et
+# flow_offloading_hw=1 => 1, sinon 0). Evite que le flowtable HFO tourne sans
+# le handoff pendant le boot. Idempotent, best-effort (parametre absent ou
+# non inscriptible ignore sans erreur bloquante).
+
+START=18
+USE_PROCD=0
+
+SCRIPT=/usr/lib/qos-mt6000/mt6000_QOS-script.sh
+
+start() {
+	[ -x "$SCRIPT" ] || return 0
+	"$SCRIPT" poc-boot > /dev/null 2>&1 || true
+}
