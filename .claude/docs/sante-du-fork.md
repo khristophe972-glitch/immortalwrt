@@ -26,7 +26,7 @@ se lisent avec §10.
 | `ecn_egress=keep` | — | egress `eth1` : aucun filtre de nettoyage | fonctionnalité | `ecn_egress='keep'` (10/12) |
 | `ecn_ingress=keep` | logiciel | ingress `eth1` (WAN→LAN) | fonctionnalité | `keep` depuis 15/12 (variante B mirred sélectif, `rc.local` ; `clear` abandonné) |
 | `dscp_restore` / `dscp_learn` | logiciel | paquets **washés** vus par cake — seul `ifb4eth1` (`wash`) ; root `cake_mq` = `nowash` | fonctionnalité (flux ciblés) | armés `Y`/`Y` ; depuis le mirred sélectif (15/12) `ifb4eth1` voit les UDP/jeux et les DSCP restaurés 20-27, donc `999-733` y agit sur ces flux (inerte sur root `nowash`, et le bulk CS0 ne l'atteint plus depuis le retrait du catch-all 19/12). `999-736` (`dscp_restore_nf`) est indépendant du `wash` : il restaure le DSCP des replies côté netfilter **et** dans le fast-path flowtable logicielle |
-| `wnd_clamp` | logiciel | cake ingress au-dessus du débit | fonctionnalité | armé (`cake-wnd`) mais ne voit que les flux ciblés mirredés dans `ifb4eth1` (bulk CS0 hors site depuis 19/12) |
+| `wnd_clamp` | logiciel | cake ingress au-dessus du débit | fonctionnalité | **désarmé** (`wnd_clamp=N`, UCI `qdisc='cake_mq'` — choix final 02/01/2027 après protocole A/B) ; le clamp ne se déclenche que sur drop COBALT/ECN dans `ifb4eth1` (flux ciblés mirredés, bulk CS0 hors site depuis 19/12) |
 | Full Cone (`fc_map`) / clamp MSS | logiciel | chemin lent (`NF_STOLEN` exclu) | fonctionnalité | flux offloadés non réécrits ; ⛔ TTL 65 **absent** live (retiré volontairement, relevé 09/12) |
 | mt76/mac80211 7.2 + lots | logiciel | WiFi | correctifs + fonctionnalités | TWT, EDCA, `apk list -u` 0 |
 

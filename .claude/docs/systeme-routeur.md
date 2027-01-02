@@ -3323,3 +3323,73 @@ Test Waveform Wi-Fi rapports 04-22-37 (spare 100) vs 05-00-44 (spare 50) ; captu
 - Dépôt `package/qos-mt6000/files/etc/config/qosmark` : ajout de `base_lan` (déjà en live) + **24 règles IPv6** (`*_v6`) en miroir de l'IPv4 (base CS0 + `protect=1` saddr/daddr, voix EF UDP 3478-3481, jeu CS4 3074 + 27015-27030 TCP/UDP, vidéo AF41 UDP 5004-5005) pour : PC `.230` Wi-Fi `2a01:e0a:ee2:7e00:fd5c:72f4:319d:a9c`, PC `.230` filaire `2a01:e0a:ee2:7e00:aff4:9f82:c442:a822`, `.231` `2a01:e0a:ee2:7e00:89c5:c32e:d2b5:e508`. Tests `test-qosmark.sh` étendus : **214 réussis / 0 échec** (`sh`, `dash`, `busybox ash`).
 - Appliqué live : config copiée sur `/etc/config/qosmark`, `/etc/init.d/qosmark check` rc 0 (42 règles), reload rc 0 → table `inet qosmark` **42 règles dont 25 `ip6 dscp set`** (ip6 saddr/daddr + ports + ct mark) ; IPv4/IPv6 ping OK. Backups `~/retrait-qosmark-ipv6-20261229/config-qosmark.avant` + routeur `/etc/config/qosmark.bak-20261229-ipv6`.
 - ⚠️ Adresses SLAAC stable-privacy : si l'une change, mettre à jour `device` dans ses sections `*_v6` (config repo + live) puis `qosmark.sh check` + reload. Le repo local n'est pas encore commité pour ce changement.
+
+### vendor_vht radio 2,4 GHz (30/12, r43369-05befc2000)
+- Activation demandée par Christophe : `uci set wireless.radio0.vendor_vht='1'` (radio0 = `band='2g'`, canal 6, HE40) + `uci commit wireless` + `wifi reload` (~quelques secondes de coupure Wi-Fi/SSH, autorisée). Option nécessaire pour que hostapd annonce VHT/256-QAM en 2,4 GHz (patch `9999-fu`, `hostapd.uc`/schéma `vendor_vht`).
+- Vérifié après reload : `/var/run/hostapd-phy0.conf` contient `hw_mode=g`, `ieee80211ac=1`, `vendor_vht=1`, `vht_capab=[RXLDPC][SHORT-GI-80]...` ; phy1 (5 GHz, canal 116 HE160) inchangé ; `phy0-ap0`/`phy1-ap0` AP-ENABLED ; station 2,4 GHz reconnectée. `uci get wireless.radio0.vendor_vht` = `1` ; `wireless.radio1.vendor_vht` absent.
+- Backup avant : `~/retrait-vendor-vht-20261230/wireless.avant` (copie du `/etc/config/wireless` avant modification ; `.bak` routeur supprimé après archivage). `/etc/config/wireless` est dans `/etc/sysupgrade.conf` (l.58) ⇒ conservé au flash. Rollback : `uci set wireless.radio0.vendor_vht='0'` (ou `uci delete wireless.radio0.vendor_vht`) + `uci commit wireless` + `wifi reload`, ou restaurer `wireless.avant`.
+- État : actif (live + UCI), non commité dans le dépôt (config).
+
+### avahi legacy unicast LAN+WAN (30/12/2026)
+- Constat : messages `No slot available for legacy unicast reflection` = 118 lignes entre 08:40:13 et 08:51:13, aucun depuis (capture 120 s vide). La règle `mdns-wan-ratelimit` est bien en tête d’`input_wan` (compteur 2 633→2 717) et plafonne `eth1` à 20/s burst 20 (≤ 60 requêtes/2 s, sous les 100 slots avahi tenus 2 s) : les rafales legacy unicast (`source port != 5353`) viennent donc d’un flux non couvert, côté `br-lan`.
+- Correctif : ajout dans `/etc/firewall.user` (relu par `fw4 reload`) d’une règle en tête de la chaîne `input` :
+  `iifname { "br-lan", "eth1" } udp dport 5353 udp sport != 5353 counter limit rate over 20/second burst 20 packets drop comment mdns-legacy-ratelimit`.
+  Table `inet` + `udp` ⇒ couvre **IPv4 et IPv6** ; le mDNS normal (sport 5353) et la règle WAN sont inchangés. Syntaxe validée par `nft -c` ; `fw4 reload` rc 0 ; règle visible en tête d’`input`, compteur initial 0.
+- Backup : `~/retrait-avahi-legacy-20261230/firewall.user.avant` ; `/etc/firewall.user` est dans `sysupgrade -l` (conservé au flash) ; `.bak` routeur supprimé après archivage. Rollback : retirer la ligne + `fw4 reload`.
+- Témoin : `nft list chain inet fw4 input | head -5` (compteur `mdns-legacy-ratelimit` et `mdns-wan-ratelimit`), absence de nouvelles lignes `No slot available` en cas de rafale.
+
+### Tuya / Smart Life — radio0 sae-compat (31/12/2026)
+- Incident : deux ampoules **A60 Smart Bulb RGBCW Wifi** (Tuya/Smart Life) dont une seule visible sur le routeur ; l’autre était en réalité sur le Wi-Fi de la Freebox. Les états inversés dans Smart Life venaient du mélange des deux LAN/cloud, pas d’un problème `vendor_vht` (le client Tuya déjà connecté restait en MCS7 HT).
+- Tentatives d’appairage de la 2e ampoule : échec `AP-STA-POSSIBLE-PSK-MISMATCH` (`10:d5:61:b7:*`) et `did not acknowledge authentication response` (`…f8:e3`) ; tests temporaires `psk2`/`ieee80211w=0` puis `HT20` + `psk2+ccmp` + `vendor_vht=0` → **échec, rollback** (backups `~/retrait-radio0-psk2-20261231/wireless.avant`, `~/retrait-radio0-ht20-20261231/wireless.avant`).
+- Solution retenue par Christophe : **`wireless.default_radio0.encryption='sae-compat'`** (mode compatibilité WPA2-PSK/WPA3-SAE ; hostapd génère `rsn_override_key_mgmt=SAE`, `rsn_override_mfp=2`, `ieee80211w=0`, `wpa_key_mgmt=WPA-PSK`), avec `radio0` conservé en `HE40`, `vendor_vht='1'`, `wmm='0'`.
+- Vérifié live avant flash (31/12) : **3 clients Tuya autorisés** sur `phy0-ap0` : `10:d5:61:b7:f0:db`, `10:d5:61:b7:a6:23`, `80:64:7c:3f:43:81` ; les deux ampoules `10:d5:61:b7:*` associées et autorisées en MCS7 65 Mbit/s. Post-flash `r43370-a36f52d338` (31/12 05:01) : les 3 Tuya sont réassociés, baux DHCP `10:d5:61:b7:f0:db`=`192.168.8.235`, `10:d5:61:b7:a6:23`=`192.168.8.236`, `80:64:7c:3f:43:81`=`192.168.8.237` ; règles avahi `mdns-legacy-ratelimit` (253 pkts) et `mdns-wan-ratelimit` (130 pkts) actives. `/etc/config/wireless` dans `sysupgrade.conf` ; changement config non commité dans le dépôt.
+
+### DSCP 46 (EF) résolution DNS (31/12/2026)
+- Demande Christophe « les deux » : (1) DNS **sortant du routeur** (SmartDNS → DoT `joindns4.eu:853` v4/v6 + bootstrap DNS 53 WAN) et (2) **requêtes des clients LAN vers le routeur:53**.
+- Pose dans `/etc/firewall.user` (relu par `fw4 reload`, préservé au flash — `sysupgrade.conf` l.3), 8 règles `nft insert rule` en tête des chaînes `inet fw4 output` et `input` :
+  - `output oifname "eth1"` `udp/tcp dport { 53, 853 }` → `ip dscp set ef` (v4) / `ip6 dscp set ef` (v6), commentaires `dns-ef-out{4,6}-{udp,tcp}` ;
+  - `input iifname "br-lan"` `udp/tcp dport 53` → `ip/ip6 dscp set ef`, commentaires `dns-ef-in{4,6}-{udp,tcp}`.
+  Syntaxe validée par `nft -c -f` (les lignes `nft insert rule` ne passent qu'en CLI) ; `fw4 reload` rc 0 ; règles visibles en tête des deux chaînes avec compteurs.
+- Témoin : `nslookup example.com 127.0.0.1` → compteurs `dns-ef-out4-tcp`/`out6-tcp` +20 chacun ; requête PC → `dns-ef-in4-udp` +1 ; capture `eth1` `tcp port 853` : **tos 0xba** = DSCP 46 (0xb8) + ECT(0), v4 et v6. `cake_mq` (`nowash`, diffserv4) : compteurs Voice non nuls (461+ pkt) ⇒ tin Voice.
+- Backup : `~/retrait-dscp-dns-20261231/firewall.user.avant` (md5 `bb72cf8033e50c55307bfdf98e241daf`, 13 l.) ; `.bak` routeur supprimé après archivage ; `/etc/firewall.user` live md5 `ea22dd076cdf640d41a8c860cf48b7ff`. Rollback : recopier `firewall.user.avant` puis `fw4 reload`. Modification live non commitée dans le dépôt (config).
+
+### wake_slack_us = 0 essai live (31/12/2026)
+- Demande Christophe : « essaye 0 pour que je teste ». Avant : UCI `qos-mt6000.global.wake_slack_us='300'` et sysfs `/sys/module/sch_cake/parameters/wake_slack_us` = 300.
+- Changé : `uci set qos-mt6000.global.wake_slack_us='0'` + commit ; écriture directe live `printf 0 > /sys/module/sch_cake/parameters/wake_slack_us` (pas de reload qos-mt6000, pas de réinstallation du qdisc → aucune coupure ; root `cake_mq 8001:` inchangé, ping OK). Après : UCI 0, sysfs 0.
+- Backup : `~/retrait-wakeslack-20261231/qos-mt6000.avant` (copie PC) ; `.bak` routeur supprimé après archivage. Rollback : `uci set qos-mt6000.global.wake_slack_us='300' && uci commit qos-mt6000` + `printf 300 > /sys/module/sch_cake/parameters/wake_slack_us` (ou reload qos-mt6000). `/etc/config/qos-mt6000` conservé au flash.
+- **Conservé à 0 (choix de Christophe, 31/12)** après un tir Waveform grade A partout : DL +6,0 ms / UL +11,6 ms / bidir +13,6 ms, 720/400 Mbit/s — pas de régression vs 300.
+
+### 01/01/2027 — alignement `wnd_clamp=N` / `qdisc='cake_mq'` (choix de Christophe)
+- Décision : « cake_mq fonctionne mieux que cake-wnd donc aligne sur wnd_clamp=N ». Live déjà conforme : UCI `qos-mt6000.global.qdisc='cake_mq'` ⇒ `apply_wnd()` laisse `wnd_clamp=N` ; `qos-mt6000.sh stats` = `problems:[]`.
+- Alignés : `CLAUDE.md` (§ÉTAT QoS), `sante-du-fork.md` (`wnd_clamp` désarmé), `patches-fork.md` (note datée sur l'A/B du 19/12) ; la décision historique du 16/12 « garder `cake-wnd` » et l'A/B du 19/12 restent datés.
+- Aucune modification routeur (le live était déjà `cake_mq` / `wnd_clamp=N`). Le défaut du paquet (`package/qos-mt6000/files/etc/config/qos-mt6000`) et le défaut LuCI restent `cake-wnd` pour l'instant (à changer dans un futur commit si on veut livrer ce choix par défaut).
+- Note audit : `ifb4wan` `memory used ≈ 8,51 Mo / 8 Mb` à surveiller sous charge ; Test A `sys_egress_qm=12` ⇒ une seule des 16 classes `cake_mq` active ; `ifb4eth1` idle normal.
+
+### 01/01/2027 — test sans Test A (`sys_egress_qm=0`)
+- Retrait live du filtre `eth1 egress pref 100 matchall skbedit queue_mapping 12` (`tc filter del dev eth1 egress pref 100`, rc 0 ; root `cake_mq 8001:` intact) + `uci set qos-mt6000.global.sys_egress_qm='0'` + commit (l'option était absente ⇒ défaut script 12) ; backup `~/retrait-sans-testA-20270101/qos-mt6000.avant` + routeur `/tmp/qos-mt6000.avant-testA` (volatil). **Rollback** : `uci set qos-mt6000.global.sys_egress_qm='12'` (ou `uci delete …sys_egress_qm`) + commit + `tc filter add dev eth1 egress pref 100 matchall action skbedit queue_mapping 12 pipe` (ou `qos-mt6000-system`).
+- 2 tirs `libreqos-test` sans Test A (`~/retrait-sans-testA-20270101/notesta-run{1,2}.{json,err}`) : run1 ↓865,8 / ↑521,5 Mbit/s, DL +13,8 ms / UL +6,4 / bidir +16,9, A/A/A ; run2 ↓880,9 / ↑506,0, DL +15,9 / UL +7,3 / bidir +17,8, A/A/A. Trafic réparti sur plusieurs classes `cake_mq` (a,b,c,d,e,f,9) au lieu d'une seule.
+- À comparer aux tirs avec Test A (CLI 31/12 : DL +13,6/+18,7, UL +7,0/+7,5, bidir +13,5/+14,1) : débits élevés, upload légèrement meilleur, bidir ~+3 ms plus haut ; pas de coupure. **Conservé sans Test A** (choix de Christophe, 01/01/2027) : UCI `sys_egress_qm='0'`, filtre pref 100 absent, `qos-mt6000-system` ne le repose pas au boot.
+
+### 01/01/2027 (soir) — retour à `cake-wnd` / `wnd_clamp=1`
+- Christophe a remis `qdisc='cake-wnd'` (⇒ `apply_wnd()` arme `wnd_clamp=1`) ; annule l'alignement `cake_mq`/`wnd_clamp=N` de la même journée. À vérifier en SSH (`uci get qos-mt6000.global.qdisc`, `/sys/module/sch_cake/parameters/wnd_clamp`) — action déclarée par Christophe, pas encore relevée par moi.
+- Rollback : `uci set qos-mt6000.global.qdisc='cake_mq'` + commit + `/etc/init.d/qos-mt6000 reload` (remet `wnd_clamp=0`).
+
+### 02/01/2027 — protocole A/B `cake_mq` vs `cake-wnd` : conclusion mécaniste
+- Lecture du patch `999-723` : `cake-wnd` = deux étages. (1) le cake **ingress** (uniquement `ifb4eth1`, flag `CAKE_FLAG_INGRESS`) **flague** un flux TCP lorsqu'un paquet subit un **drop COBALT** ou un **marquage ECN** ; (2) le cake **egress** (`cake_mq` root eth1) **clamp la fenêtre TCP dans les ACK** des flux flaggés.
+- Compteurs live (cake-wnd) : `wnd_clamped=754`, `wnd_cuts=4`, `wnd_flagged=4`, `wnd_raises=11` depuis le boot (très rare).
+- Test ciblé : règle nft qosmark temporaire (`ip saddr .230 tcp dport 443 ip dscp set cs4 ct mark set ct mark | 0x80000001`, handle 45) + filtre tc temporaire `eth1 ingress pref 16 tcp sport 443 → ctinfo continue` → un download TCP 10 Mo Cloudflare passe bien par `ifb4eth1` (6 965 pkt / 10,49 Mo) **mais `wnd_clamped`/`wnd_flagged` inchangés** : à 2500 Mbit ingress sans congestion, aucun drop/ECN ⇒ le clamp n'est pas déclenché.
+- Conclusion : pour le bulk/trafic usuel, **`cake_mq` et `cake-wnd` sont équivalents** (le bulk CS0 ne traverse pas `ifb4eth1`, et le clamp ne se déclenche que sur drop/ECN de flux ciblés) ; la variabilité des mesures est la variance habituelle. `cake_mq` = choix simple ; `cake-wnd` inoffensif tant qu'il n'y a pas congestion ciblée.
+- Nettoyage : règle qosmark handle 44/45 supprimées (`dscp set` = 42), filtre tc pref 16 supprimé ; qdisc `cake-wnd` / `wnd_clamp=Y` inchangé ; root `cake_mq 8001` intact ; ping OK.
+
+### 02/01/2027 — retour final à `cake_mq` / `wnd_clamp=N`
+- Demande Christophe « remets cake_mq » après le protocole A/B (équivalents hors congestion ciblée). `uci set qos-mt6000.global.qdisc='cake_mq'` + commit + `/etc/init.d/qos-mt6000 reload` rc 0 → `qdisc=cake_mq`, `wnd_clamp=N`, root `cake_mq 8001:` inchangé, `ifb4wan`/`ifb4eth1` intacts, `problems:[]`, ping OK.
+- Backup : `~/retrait-cake-wnd-vers-mq-20270102/qos-mt6000.avant` ; `.bak` routeur supprimé. Rollback : `uci set qos-mt6000.global.qdisc='cake-wnd'` + commit + reload (remet `wnd_clamp=1`).
+
+### 02/01/2027 — Test A réactivé (`sys_egress_qm=12`)
+- Demande Christophe (comparaison latence upload Waveform : +15,8/+19,6 ms sans Test A vs +7,6/+11,6 ms avec Test A les jours précédents). `uci set qos-mt6000.global.sys_egress_qm='12'` + commit + `/usr/lib/qos-mt6000/qos-mt6000.sh system` rc 0 → filtre `eth1 egress pref 100 matchall skbedit queue_mapping 12` en place, root `cake_mq 8001:` inchangé (classe `8001:d`), `wnd_clamp=N` (`cake_mq`).
+- Backup : `~/retrait-testA-restore-20270102/qos-mt6000.avant`. Rollback : `uci set qos-mt6000.global.sys_egress_qm='0'` + commit + `qos-mt6000.sh system`.
+- Instrumentation `9999-02` toujours présente (r43375) : candidate à la hausse de latence upload (atomic64 par trame TX mac80211) ; à retirer après les tests PoC.
+
+### 02/01/2027 — Test A re-testé puis re-désactivé
+- Tir Waveform 04:42 avec Test A (`sys_egress_qm=12`) : DL +4,43 (A+), **UL +28,7 ms** (pire que +15,8/+19,6 sans Test A), bidir +16,1, 502/310 Mbit/s, baseline 4,90. ⇒ Test A **n'est pas** la cause de la hausse upload ; il l'aggrave. Rollback fait : `sys_egress_qm='0'` + commit + `qos-mt6000.sh system` rc 0 → filtre egress absent, root inchangé, ping OK.
+- Suspect restant côté code : instrumentation debug `9999-02` (flashée dans `r43375` le 02/01 01:07 ; `atomic64_inc` sur le chemin TX mac80211 de chaque trame/ACK) — ajoutée après les bons rapports de 31/12. Conditions Wi-Fi/ligne aussi en baisse (upload soutenu 132–325 Mbit/s vs ~500).
