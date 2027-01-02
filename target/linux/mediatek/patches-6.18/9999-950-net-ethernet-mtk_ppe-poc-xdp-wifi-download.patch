@@ -5,21 +5,26 @@ Add an opt-in PoC (ppe_wifi_xdp module parameter, default off) that turns
 the existing HFO download offload for a routed flow whose egress is a
 Wi-Fi interface into a CPU handoff:
 
+- mtk_flow_get_wdma_info() also returns the mac80211 netdev from the
+  forward path (the last DEV_PATH_MTK_WDMA entry, e.g. phy1-ap0); the
+  FLOW_ACTION_REDIRECT device is br-lan for a routed flow and has no
+  ndo_xdp_xmit.
 - mtk_flow_set_output_device() programs the PPE flow to the ADMA/PDMA CPU
-  port instead of WDMA/WED (queue 0 + PSE_QOS), and
-  mtk_flow_offload_replace() records the destination MAC -> Wi-Fi netdev
-  + PPE index mapping.
-- mtk_poll_rx() recognises a translated frame from such a flow by the
-  destination MAC (the station MAC written by the PPE) paired with the
-  ingress PPE index, copies it into a page from a per-NAPI handoff
-  page_pool and calls the Wi-Fi netdev's ndo_xdp_xmit(), which mac80211
-  queues on the station TXQ (AQL/FQ-CoDel stay in charge). The RX ring
-  buffer is recycled through its normal path. Anything else (raw pre-bind
-  frames, other flows) falls through to the normal stack path unchanged.
-
-The detection must NOT use the RX descriptor source port: on MT7986 the
-SRC_PORT field carries the FOE ingress port (GDM2 = 2 for WAN), never the
-PSE destination port (see BIND_SRC_PORT_V2 in mtk_ppe.c).
+  port instead of WDMA/WED (queue 0 + PSE_QOS, encoding ib2=00f08100 as
+  observed on hardware), and mtk_flow_offload_replace() records the
+  destination MAC -> mac80211 netdev + PPE index mapping (only on netsys
+  v2 when the forward-path netdev has ndo_xdp_xmit; otherwise fallback
+  to WDMA).
+- mtk_poll_rx() recognises a frame coming from the CPU port on v2: a FOE
+  entry bound to PSE_ADMA_PORT delivers frames with an invalid SRC_PORT
+  (0, or 4..7), instead of the ingress GDM port (1..3). Those frames were
+  silently dropped at release_desc (mac = sport - 1 < 0). When xdp flows
+  exist, they are matched on their destination MAC in xdp_flows, copied
+  into a page from a per-NAPI handoff page_pool and sent through the
+  mac80211 netdev's ndo_xdp_xmit() (station TXQ, AQL/FQ-CoDel stay in
+  charge); the RX ring buffer is recycled normally. Non-matching or
+  inactive cases keep the vanilla behaviour (no rx_dropped change); sport
+  1..3 and other versions follow the normal ingress stack path.
 
 No XDP program is required: one handoff page_pool per RX NAPI (the
 page_pool alloc/put caches are not safe for concurrent NAPI access) is
@@ -28,13 +33,28 @@ and the MAC/link never have to be restarted. Attaching an XDP program to
 obtain ring->page_pool used to call mtk_stop/mtk_open, taking eth1 down
 and dropping the default route for ~8-10 s (and with eth0 up, dma_refcnt
 prevented the rings from being reallocated anyway, leaving
-ring->page_pool NULL). The handoff now runs in both ring modes with the
+ring->page_pool NULL). The handoff runs in both ring modes with the
 right headroom.
 
+Debug counters (0400) exposed at /sys/kernel/debug/mtk_handoff/stats:
+rx_sport[0..7], invalid_sport_idle, flow_install_adma,
+flow_fallback_wdma, cand, cand_match, cand_nomatch, cand_handoff_ok,
+cand_drop, cand_nopp, cand_badlen, first_{done,sport,rxd4,rxd5,pktlen,
+reason,hash,match,dest}, first_cand_{done,word,len,dest,saddr}
+(the first candidate is captured before the lookup, so a miss is
+diagnosable without a rebuild). The candidate lookup happens only after
+the RX buffer is synced for the CPU (page_pool) or DMA-unmapped
+(classic ring).
+
 Safety gates:
+- sport-invalid frames are only treated as CPU candidates on v2 with
+  active xdp flows; unmatched candidates are dropped at release_desc as
+  before; matched candidates are always consumed (handoff or counted
+  cand_drop), never passed to the ingress stack path;
 - the RX handoff is gated on the xdp_flows list, not on the module param,
   so `echo 0 > ppe_wifi_xdp` does not blackhole already-bound flows;
-- flow install falls back to WDMA unless the handoff pools are ready;
+- flow install falls back to WDMA unless the handoff pools and a
+  mac80211 netdev with ndo_xdp_xmit are ready;
 - an XDP program attach/detach that restarts the rings is refused
   (-EBUSY) while xdp flows exist, serialised with tc flower flow
   install/removal through the flow offload mutex. Rollback order:
@@ -48,10 +68,11 @@ Prerequisites to activate on hardware:
 - WED active (mt7915 fill_forward_path needs it to create the offload).
 - The mac80211/mt76 XDP TX handoff patches.
 
-HW premise to validate before any activation: the PPE applies the L2
-rewrite (destination MAC = station) to a FOE entry bound to
-PSE_ADMA_PORT. Witness: rx_otherhost_dropped on eth1 stays 0 during a
-Wi-Fi download and the station receives the flow.
+HW premise to validate with mtk_handoff stats and xdp_tx: frames bound
+to PSE_ADMA_PORT reach PDMA with an invalid SRC_PORT and the station MAC
+rewritten. Witnesses: cand_match > 0, cand_handoff_ok > 0, xdp_in > 0,
+xdp_path_8023/submit_counted/queue_skb_ok increase, otherhost/dropped
+unchanged, station receives the flow.
 No upstream equivalent: fork-local PoC.
 diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
@@ -67,7 +88,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  /* How many packets one NAPI poll may take, on every TX and RX NAPI.
   * 256 is what the vendor SDK chose (999-2719); kept runtime-tunable through
   * /sys/module/mtk_eth/parameters/napi_weight so it can be lowered without
-@@ -2547,6 +2551,76 @@
+@@ -2547,6 +2551,83 @@
  		skb_free_frag(data);
  }
  
@@ -88,7 +109,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +		.max_len = MTK_PP_MAX_BUF_SIZE,
 +	};
 +	int nr = MTK_HAS_CAPS(eth->soc->caps, MTK_RSS) ? MTK_RX_RSS_NUM : 1;
-+	int i, err = 0;
++	int i, first_new = -1, err = 0;
 +
 +	/* One pool per RX NAPI: page_pool alloc/put caches are not safe for
 +	 * concurrent access from different NAPI contexts.
@@ -101,6 +122,8 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +
 +		if (READ_ONCE(eth->handoff_pp[i]))
 +			continue;
++		if (first_new < 0)
++			first_new = i;
 +
 +		pp = page_pool_create(&pp_params);
 +		if (IS_ERR(pp)) {
@@ -129,14 +152,19 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +	return 0;
 +
 +err:
-+	for (i = 0; i < nr; i++) {
-+		struct page_pool *pp = eth->handoff_pp[i];
++	/* Only destroy pools created by this call; pre-existing ones stay
++	 * in service for already-installed flows.
++	 */
++	if (first_new >= 0) {
++		for (i = first_new; i < nr; i++) {
++			struct page_pool *pp = eth->handoff_pp[i];
 +
-+		if (!pp)
-+			continue;
-+		xdp_rxq_info_unreg(&eth->handoff_q[i]);
-+		page_pool_destroy(pp);
-+		eth->handoff_pp[i] = NULL;
++			if (!pp)
++				continue;
++			xdp_rxq_info_unreg(&eth->handoff_q[i]);
++			page_pool_destroy(pp);
++			eth->handoff_pp[i] = NULL;
++		}
 +	}
 +	return err;
 +}
@@ -144,7 +172,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  static int mtk_xdp_frame_map(struct mtk_eth *eth, struct net_device *dev,
  			     struct mtk_tx_dma_desc_info *txd_info,
  			     struct mtk_tx_dma *txd, struct mtk_tx_buf *tx_buf,
-@@ -2852,6 +2926,86 @@
+@@ -2852,6 +2933,126 @@
  	return h ^ (h >> 16);
  }
  
@@ -152,15 +180,12 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 + * mac80211 netdev through ndo_xdp_xmit. The XDP frame is copied into a page
 + * from the dedicated handoff page_pool, so the RX ring does not need to be a
 + * page_pool ring and the MAC/link never has to be restarted.
-+ * Returns 0 when the frame is not an XDP flow (normal path), 1 when handed
-+ * off (bytes counted by the caller) and -1 when consumed but dropped.
++ * The caller already matched the flow and holds a reference on wdev.
++ * Returns 1 when handed off and -1 when consumed but dropped.
 + */
-+static int mtk_poll_rx_handoff(struct mtk_eth *eth, struct net_device *netdev,
-+			       const void *pkt, unsigned int pktlen,
-+			       int ppe_idx, int qid)
++static int mtk_poll_rx_handoff(struct mtk_eth *eth, struct net_device *wdev,
++			       const void *pkt, unsigned int pktlen, int qid)
 +{
-+	struct mtk_xdp_flow *flow;
-+	struct net_device *wdev = NULL;
 +	struct page_pool *pp;
 +	struct page *page;
 +	unsigned char *page_data;
@@ -168,29 +193,15 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +	struct xdp_frame *xdpf;
 +	int ret;
 +
-+	if (qid < 0 || qid >= MTK_RX_NAPI_NUM ||
-+	    list_empty_careful(&eth->xdp_flows) ||
++	if (qid < 0 || qid >= MTK_RX_NAPI_NUM || !wdev ||
 +	    pktlen < ETH_HLEN || pktlen > MTK_PP_MAX_BUF_SIZE)
-+		return 0;
++		goto drop;
 +
-+	/* Match assumes the PPE rewrote the destination MAC to the station
-+	 * MAC for a FOE entry bound to PSE_ADMA_PORT; the ingress PPE index
-+	 * discriminates the WAN port (see patch header).
-+	 */
 +	pp = READ_ONCE(eth->handoff_pp[qid]);
-+	if (!pp)
-+		return 0;
-+
-+	rcu_read_lock();
-+	flow = mtk_xdp_flow_lookup(eth, pkt);
-+	if (flow && flow->ppe_index == ppe_idx) {
-+		wdev = flow->dev;
-+		dev_hold(wdev);
++	if (!pp) {
++		atomic64_inc(&eth->hd_dbg.cand_nopp);
++		goto drop;
 +	}
-+	rcu_read_unlock();
-+
-+	if (!wdev)
-+		return 0;
 +
 +	page = page_pool_alloc_pages(pp, GFP_ATOMIC | __GFP_NOWARN);
 +	if (!page)
@@ -199,7 +210,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +	page_data = page_address(page);
 +	memcpy(page_data + MTK_PP_HEADROOM, pkt, pktlen);
 +
-+	if (!wdev->netdev_ops->ndo_xdp_xmit) {
++	if (!wdev->netdev_ops || !wdev->netdev_ops->ndo_xdp_xmit) {
 +		page_pool_put_full_page(pp, page, true);
 +		goto drop;
 +	}
@@ -219,51 +230,205 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 +		goto drop;
 +	}
 +
-+	dev_put(wdev);
++	atomic64_inc(&eth->hd_dbg.cand_handoff_ok);
 +	return 1;
 +
 +drop:
-+	netdev->stats.rx_dropped++;
-+	dev_put(wdev);
++	atomic64_inc(&eth->hd_dbg.cand_drop);
 +	return -1;
++}
++
++/* Called after the RX buffer has been synced for the CPU (or unmapped):
++ * look up the destination MAC, capture the first candidate for diagnosis,
++ * then hand the frame to the mac80211 netdev. Returns 1 when handed off,
++ * 0 when no flow matches (caller drops it as the vanilla path did) and -1
++ * when matched but dropped.
++ */
++static int mtk_poll_rx_cand(struct mtk_eth *eth, const void *pkt,
++			    unsigned int pktlen, int qid, u32 sport,
++			    u32 rxd4, u32 rxd5)
++{
++	struct mtk_xdp_flow *flow;
++	struct net_device *wdev = NULL;
++	u32 word = 0;
++	int ret;
++
++	atomic64_inc(&eth->hd_dbg.cand);
++	if (!READ_ONCE(eth->hd_dbg.first_cand_done)) {
++		memcpy(&word, pkt, sizeof(word));
++		eth->hd_dbg.first_cand_word = word;
++		eth->hd_dbg.first_cand_len = pktlen;
++		memcpy(eth->hd_dbg.first_cand_dest, pkt, ETH_ALEN);
++		memcpy(eth->hd_dbg.first_cand_saddr, pkt + ETH_ALEN, ETH_ALEN);
++		smp_wmb();
++		WRITE_ONCE(eth->hd_dbg.first_cand_done, true);
++	}
++
++	rcu_read_lock();
++	flow = mtk_xdp_flow_lookup(eth, pkt);
++	if (flow) {
++		wdev = flow->dev;
++		dev_hold(wdev);
++	}
++	rcu_read_unlock();
++
++	if (!wdev) {
++		atomic64_inc(&eth->hd_dbg.cand_nomatch);
++		return 0;
++	}
++
++	atomic64_inc(&eth->hd_dbg.cand_match);
++	if (!READ_ONCE(eth->hd_dbg.first_done)) {
++		eth->hd_dbg.first_sport = sport;
++		eth->hd_dbg.first_rxd4 = rxd4;
++		eth->hd_dbg.first_rxd5 = rxd5;
++		eth->hd_dbg.first_pktlen = pktlen;
++		eth->hd_dbg.first_reason = FIELD_GET(MTK_RXD4_PPE_CPU_REASON, rxd4);
++		eth->hd_dbg.first_hash = rxd4 & MTK_RXD4_FOE_ENTRY;
++		memcpy(eth->hd_dbg.first_dest, pkt, ETH_ALEN);
++		eth->hd_dbg.first_match = 1;
++		smp_wmb();
++		WRITE_ONCE(eth->hd_dbg.first_done, true);
++	}
++
++	ret = mtk_poll_rx_handoff(eth, wdev, pkt, pktlen, qid);
++	dev_put(wdev);
++	return ret;
 +}
 +
  static int mtk_poll_rx(struct napi_struct *napi, int budget,
  		       struct mtk_eth *eth)
  {
-@@ -2881,8 +3035,9 @@
+@@ -2867,7 +3068,7 @@
+ 	struct sk_buff *skb;
+ 	u64 addr64 = 0;
+ 	u8 *data, *new_data;
+-	struct mtk_rx_dma_v2 *rxd, trxd;
++	struct mtk_rx_dma_v2 *rxd, trxd = {};
+ 	int done = 0, bytes = 0;
+ 	dma_addr_t dma_addr = DMA_MAPPING_ERROR;
+ 	int ppe_idx = 0;
+@@ -2880,9 +3081,11 @@
+ 	while (done < budget) {
  		unsigned int pktlen, *rxdcsum;
  		struct net_device *netdev;
- 		u32 hash, reason;
+-		u32 hash, reason;
 -		int mac = 0;
++		u32 hash, reason, sport = 0;
++		bool cpu_cand = false;
 +		int mac = 0, hret = 0;
  
 +		dma_addr = DMA_MAPPING_ERROR;
  		idx = NEXT_DESP_IDX(ring->calc_idx, ring->dma_size);
  		rxd = ring->dma + RX_DESC_OFS(eth, idx);
  		prefetch(rxd);
-@@ -2891,7 +3046,10 @@
+@@ -2891,38 +3094,71 @@
  		if (!mtk_rx_get_desc(eth, &trxd, rxd, ring->in_sram))
  			break;
  
 -		/* find out which mac the packet come from. values start at 1 */
-+		/* find out which mac the packet come from. values start at 1.
-+		 * Note: SRC_PORT carries the ingress port (FOE
-+		 * BIND_SRC_PORT_V2), never the PSE destination port.
-+		 */
- 		if (v3) {
- 			u32 val = RX_DMA_GET_SPORT_V2(trxd.rxd5);
+-		if (v3) {
+-			u32 val = RX_DMA_GET_SPORT_V2(trxd.rxd5);
++		pktlen = RX_DMA_GET_PLEN0(trxd.rxd2);
  
-@@ -2942,6 +3100,18 @@
+-			switch (val) {
+-			case PSE_GDM1_PORT:
+-			case PSE_GDM2_PORT:
+-				mac = val - 1;
+-				break;
+-			case PSE_GDM3_PORT:
+-				mac = MTK_GMAC3_ID;
+-				break;
+-			default:
+-				break;
++		/* v2 only: a bound FOE entry delivering to the CPU/ADMA port
++		 * carries an invalid SRC_PORT (0, or 4..7) instead of the
++		 * ingress GDM port (1..3). Treat those frames as CPU-port
++		 * candidates when xdp flows exist; vanilla dropped them at
++		 * release_desc. sport 1..3 keeps the normal ingress path.
++		 */
++		if (eth->soc->version == 2 &&
++		    !(trxd.rxd4 & RX_DMA_SPECIAL_TAG)) {
++			bool flows_active;
++
++			sport = RX_DMA_GET_SPORT(trxd.rxd4);
++			flows_active = !list_empty_careful(&eth->xdp_flows);
++			if (flows_active && sport < ARRAY_SIZE(eth->hd_dbg.rx_sport))
++				atomic64_inc(&eth->hd_dbg.rx_sport[sport]);
++			if (!flows_active && (sport == 0 || sport >= 4))
++				atomic64_inc(&eth->hd_dbg.invalid_sport_idle);
++			cpu_cand = flows_active && (sport == 0 || sport >= 4);
++		}
++
++		if (cpu_cand) {
++			atomic64_inc(&eth->hd_dbg.cand);
++			if (pktlen < ETH_HLEN || pktlen > MTK_PP_MAX_BUF_SIZE) {
++				atomic64_inc(&eth->hd_dbg.cand_badlen);
++				goto release_desc;
+ 			}
+-		} else if (!MTK_HAS_CAPS(caps, MTK_SOC_MT7628) &&
+-			   !(trxd.rxd4 & RX_DMA_SPECIAL_TAG)) {
+-			mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
+-		}
++			netdev = eth->netdev[0] ? eth->netdev[0] :
++						  eth->netdev[1];
++			if (!netdev)
++				goto release_desc;
++		} else {
++			/* find out which mac the packet come from. values
++			 * start at 1.
++			 */
++			if (v3) {
++				u32 val = RX_DMA_GET_SPORT_V2(trxd.rxd5);
+ 
+-		if (unlikely(mac < 0 || mac >= MTK_MAX_DEVS ||
+-			     !eth->netdev[mac]))
+-			goto release_desc;
++				switch (val) {
++				case PSE_GDM1_PORT:
++				case PSE_GDM2_PORT:
++					mac = val - 1;
++					break;
++				case PSE_GDM3_PORT:
++					mac = MTK_GMAC3_ID;
++					break;
++				default:
++					break;
++				}
++			} else if (!MTK_HAS_CAPS(caps, MTK_SOC_MT7628) &&
++				   !(trxd.rxd4 & RX_DMA_SPECIAL_TAG)) {
++				mac = RX_DMA_GET_SPORT(trxd.rxd4) - 1;
++			}
+ 
+-		netdev = eth->netdev[mac];
+-		ppe_idx = eth->mac[mac]->ppe_idx;
++			if (unlikely(mac < 0 || mac >= MTK_MAX_DEVS ||
++				     !eth->netdev[mac]))
++				goto release_desc;
++
++			netdev = eth->netdev[mac];
++			ppe_idx = eth->mac[mac]->ppe_idx;
++		}
+ 
+ 		if (unlikely(test_bit(MTK_RESETTING, &eth->state)))
+ 			goto release_desc;
+ 
+-		pktlen = RX_DMA_GET_PLEN0(trxd.rxd2);
+-
+ 		/* alloc new buffer */
+ 		if (ring->page_pool) {
+ 			struct page *page = virt_to_head_page(data);
+@@ -2942,6 +3178,19 @@
  				pktlen, page_pool_get_dma_dir(ring->page_pool));
  
  			prefetch(data + MTK_PP_HEADROOM);
 +
-+			hret = mtk_poll_rx_handoff(eth, netdev,
-+						   data + headroom, pktlen,
-+						   ppe_idx,
-+						   rx_napi - eth->rx_napi);
-+			if (hret) {
++			if (cpu_cand) {
++				hret = mtk_poll_rx_cand(eth, data + headroom,
++							pktlen,
++							rx_napi - eth->rx_napi,
++							sport, trxd.rxd4,
++							trxd.rxd5);
 +				mtk_rx_put_buff(ring, data, true);
 +				if (hret > 0)
 +					bytes += pktlen;
@@ -273,15 +438,17 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  			if (static_branch_unlikely(&mtk_xdp_enabled)) {
  				struct bpf_prog *prog;
  				struct xdp_buff xdp;
-@@ -3010,6 +3180,17 @@
+@@ -3010,6 +3259,19 @@
  			dma_unmap_single(eth->dma_dev, ((u64)trxd.rxd1 | addr64),
  					 ring->buf_size, DMA_FROM_DEVICE);
  
-+			hret = mtk_poll_rx_handoff(eth, netdev,
-+						   data + NET_SKB_PAD + eth->ip_align,
-+						   pktlen, ppe_idx,
-+						   rx_napi - eth->rx_napi);
-+			if (hret) {
++			if (cpu_cand) {
++				hret = mtk_poll_rx_cand(eth,
++							data + NET_SKB_PAD + eth->ip_align,
++							pktlen,
++							rx_napi - eth->rx_napi,
++							sport, trxd.rxd4,
++							trxd.rxd5);
 +				skb_free_frag(data);
 +				if (hret > 0)
 +					bytes += pktlen;
@@ -291,7 +458,83 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  			net_prefetch(data + NET_SKB_PAD + NET_IP_ALIGN );
  			skb = napi_build_skb(data, ring->frag_size);
  			if (unlikely(!skb)) {
-@@ -4943,19 +5124,36 @@
+@@ -4192,6 +4454,67 @@
+ 	.release = single_release,
+ };
+ 
++static int mtk_handoff_show(struct seq_file *m, void *v)
++{
++	struct mtk_eth *eth = m->private;
++	struct mtk_eth *e = eth;
++	int i;
++
++	seq_printf(m, "invalid_sport_idle %lld\n",
++		   atomic64_read(&e->hd_dbg.invalid_sport_idle));
++	seq_printf(m, "flow_install_adma %lld\nflow_fallback_wdma %lld\n",
++		   atomic64_read(&e->hd_dbg.flow_install_adma),
++		   atomic64_read(&e->hd_dbg.flow_fallback_wdma));
++	seq_printf(m, "cand %lld\ncand_match %lld\ncand_nomatch %lld\n",
++		   atomic64_read(&e->hd_dbg.cand),
++		   atomic64_read(&e->hd_dbg.cand_match),
++		   atomic64_read(&e->hd_dbg.cand_nomatch));
++	seq_printf(m, "cand_handoff_ok %lld\ncand_drop %lld\ncand_nopp %lld\ncand_badlen %lld\n",
++		   atomic64_read(&e->hd_dbg.cand_handoff_ok),
++		   atomic64_read(&e->hd_dbg.cand_drop),
++		   atomic64_read(&e->hd_dbg.cand_nopp),
++		   atomic64_read(&e->hd_dbg.cand_badlen));
++	for (i = 0; i < ARRAY_SIZE(e->hd_dbg.rx_sport); i++)
++		seq_printf(m, "rx_sport%d %lld\n", i,
++			   atomic64_read(&e->hd_dbg.rx_sport[i]));
++	seq_printf(m, "first_done %d\nfirst_sport %u\nfirst_rxd4 0x%08x\nfirst_rxd5 0x%08x\n",
++		   (int)READ_ONCE(e->hd_dbg.first_done), e->hd_dbg.first_sport,
++		   e->hd_dbg.first_rxd4, e->hd_dbg.first_rxd5);
++	seq_printf(m, "first_pktlen %u\nfirst_reason 0x%x\nfirst_hash 0x%x\nfirst_match %u\n",
++		   e->hd_dbg.first_pktlen, e->hd_dbg.first_reason,
++		   e->hd_dbg.first_hash, e->hd_dbg.first_match);
++	seq_printf(m, "first_dest %pM\n", e->hd_dbg.first_dest);
++	seq_printf(m, "first_cand_done %d\nfirst_cand_word 0x%08x\nfirst_cand_len %u\n",
++		   (int)READ_ONCE(e->hd_dbg.first_cand_done),
++		   e->hd_dbg.first_cand_word, e->hd_dbg.first_cand_len);
++	seq_printf(m, "first_cand_dest %pM\nfirst_cand_saddr %pM\n",
++		   e->hd_dbg.first_cand_dest, e->hd_dbg.first_cand_saddr);
++	return 0;
++}
++
++static int mtk_handoff_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, mtk_handoff_show, inode->i_private);
++}
++
++static const struct file_operations mtk_handoff_fops = {
++	.owner = THIS_MODULE,
++	.open = mtk_handoff_open,
++	.read = seq_read,
++	.llseek = seq_lseek,
++	.release = single_release,
++};
++
++static void mtk_handoff_debugfs_init(struct mtk_eth *eth)
++{
++	struct dentry *root;
++
++	root = debugfs_create_dir("mtk_handoff", NULL);
++	if (IS_ERR_OR_NULL(root))
++		return;
++	debugfs_create_file("stats", 0400, root, eth, &mtk_handoff_fops);
++}
++
+ static void mtk_rss_debugfs_init(struct mtk_eth *eth)
+ {
+ 	struct dentry *root;
+@@ -4215,6 +4538,7 @@
+ #else
+ 
+ static inline void mtk_rss_debugfs_init(struct mtk_eth *eth) { }
++static inline void mtk_handoff_debugfs_init(struct mtk_eth *eth) { }
+ 
+ #endif
+ 
+@@ -4943,19 +5267,36 @@
  	struct mtk_eth *eth = mac->hw;
  	struct bpf_prog *old_prog;
  	bool need_update;
@@ -331,7 +574,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  	if (netif_running(dev) && need_update)
  		mtk_stop(dev);
  
-@@ -4967,15 +5165,13 @@
+@@ -4967,15 +5308,13 @@
  	old_prog = rcu_replace_pointer(eth->prog, prog, lockdep_rtnl_is_held());
  
  	if (netif_running(dev) && need_update) {
@@ -348,7 +591,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  		}
  	}
  
-@@ -4984,7 +5180,9 @@
+@@ -4984,7 +5323,9 @@
  	if (old_prog)
  		bpf_prog_put(old_prog);
  
@@ -359,7 +602,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  }
  
  static int mtk_xdp(struct net_device *dev, struct netdev_bpf *xdp)
-@@ -7295,6 +7493,8 @@
+@@ -7295,6 +7636,8 @@
  			goto err_free_dev;
  	}
  
@@ -368,7 +611,15 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
  	if (eth->soc->offload_version) {
  		u8 ppe_num = eth->soc->ppe_num;
  
-@@ -7413,6 +7613,14 @@
+@@ -7318,6 +7661,7 @@
+ 	}
+ 
+ 	mtk_rss_debugfs_init(eth);
++	mtk_handoff_debugfs_init(eth);
+ 
+ 	/* we run 2 devices on the same DMA ring so we need a dummy device
+ 	 * for NAPI to work. Allocate it before registering the netdevs so a
+@@ -7413,6 +7757,14 @@
  	mtk_wed_exit();
  	mtk_hw_deinit(eth);
  
@@ -386,7 +637,15 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.c b/drivers/net/ethernet/
 diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.h b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
-@@ -1434,6 +1434,14 @@
+@@ -10,6 +10,7 @@
+ #define MTK_ETH_H
+ 
+ #include <linux/dma-mapping.h>
++#include <linux/atomic.h>
+ #include <linux/netdevice.h>
+ #include <linux/of_net.h>
+ #include <linux/u64_stats_sync.h>
+@@ -1434,6 +1435,14 @@
  /* currently no SoC has more than 3 macs */
  #define MTK_MAX_DEVS	3
  
@@ -401,7 +660,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.h b/drivers/net/ethernet/
  /* struct mtk_eth -	This is the main datasructure for holding the state
   *			of the driver
   * @dev:		The device pointer
-@@ -1560,6 +1568,10 @@
+@@ -1560,6 +1569,26 @@
  
  	struct mtk_ppe			*ppe[3];
  	struct rhashtable		flow_table;
@@ -409,10 +668,26 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_eth_soc.h b/drivers/net/ethernet/
 +	/* PoC: dedicated page_pool per RX NAPI for the PPE -> mac80211 handoff */
 +	struct page_pool		*handoff_pp[MTK_RX_NAPI_NUM];
 +	struct xdp_rxq_info		handoff_q[MTK_RX_NAPI_NUM];
++	struct {
++		atomic64_t rx_sport[8];
++		atomic64_t cand, cand_match, cand_nomatch, cand_handoff_ok,
++			   cand_drop, cand_nopp, cand_badlen;
++		atomic64_t flow_install_adma, flow_fallback_wdma;
++		atomic64_t invalid_sport_idle;
++		u32 first_sport, first_rxd4, first_rxd5, first_pktlen;
++		u32 first_reason, first_hash;
++		u32 first_cand_word, first_cand_len;
++		u8 first_dest[ETH_ALEN];
++		u8 first_cand_dest[ETH_ALEN];
++		u8 first_cand_saddr[ETH_ALEN];
++		u8 first_match;
++		bool first_done;
++		bool first_cand_done;
++	} hd_dbg;
  
  	struct bpf_prog			__rcu *prog;
  
-@@ -1781,6 +1793,14 @@
+@@ -1781,6 +1810,14 @@
  				  struct mtk_flow_match *match);
  int mtk_flow_offload_idle_wcid(struct mtk_eth *eth, int wed_index, u16 wcid,
  			       const struct mtk_flow_match *match);
@@ -490,36 +765,80 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ether
  struct mtk_flow_data {
  	struct ethhdr eth;
  
-@@ -224,14 +270,27 @@
+@@ -91,7 +137,8 @@
+ }
+ 
+ static int
+-mtk_flow_get_wdma_info(struct net_device *dev, const u8 *addr, struct mtk_wdma_info *info)
++mtk_flow_get_wdma_info(struct net_device *dev, const u8 *addr,
++		       struct mtk_wdma_info *info, struct net_device **wdev)
+ {
+ 	struct net_device_path_stack stack;
+ 	struct net_device_path_ctx ctx = {
+@@ -118,6 +165,13 @@
+ 	if (path->type != DEV_PATH_MTK_WDMA)
+ 		return -1;
+ 
++	/* The forward path ends on the mac80211 netdev (phyX-apY), which is
++	 * the device that carries ndo_xdp_xmit(); odev itself is the
++	 * redirect device (br-lan for a routed flow).
++	 */
++	if (wdev)
++		*wdev = (struct net_device *)path->dev;
++
+ 	info->wdma_idx = path->mtk_wdma.wdma_idx;
+ 	info->queue = path->mtk_wdma.queue;
+ 	info->bss = path->mtk_wdma.bss;
+@@ -224,14 +278,39 @@
  static int
  mtk_flow_set_output_device(struct mtk_eth *eth, struct mtk_foe_entry *foe,
  			   struct net_device *dev, const u8 *dest_mac,
 -			   int *wed_index, u16 *wcid)
 +			   int *wed_index, u16 *wcid, bool allow_xdp,
-+			   bool *xdp_wifi)
++			   bool *xdp_wifi, struct net_device **xdp_wdev)
  {
  	struct mtk_wdma_info info = {};
++	struct net_device *wdev = NULL;
  	struct mtk_mac *mac;
  	int pse_port, dsa_port, queue;
  	u16 push_vid = 0;
  
+-	if (mtk_flow_get_wdma_info(dev, dest_mac, &info) == 0) {
 +	*xdp_wifi = false;
++	*xdp_wdev = NULL;
 +
- 	if (mtk_flow_get_wdma_info(dev, dest_mac, &info) == 0) {
++	if (mtk_flow_get_wdma_info(dev, dest_mac, &info, &wdev) == 0) {
 +		/* PoC: keep the frame on the CPU path for mac80211/AQL. */
-+		if (allow_xdp && READ_ONCE(ppe_wifi_xdp) &&
-+		    !mtk_xdp_handoff_init(eth)) {
-+			*xdp_wifi = true;
-+			*wed_index = -1;
-+			*wcid = 0;
-+			pse_port = PSE_ADMA_PORT;
-+			mtk_foe_entry_set_queue(eth, foe, 0);
-+			goto out;
++		if (allow_xdp && READ_ONCE(ppe_wifi_xdp)) {
++			if (eth->soc->version == 2 && wdev && wdev->netdev_ops &&
++			    wdev->netdev_ops->ndo_xdp_xmit &&
++			    !mtk_xdp_handoff_init(eth)) {
++				*xdp_wifi = true;
++				*xdp_wdev = wdev;
++				*wed_index = -1;
++				*wcid = 0;
++				pse_port = PSE_ADMA_PORT;
++				/* Keep QID 0 + PSE_QOS (ib2=00f08100), the
++				 * encoding of the only FOE witness collected
++				 * on hardware; only the dest port changes.
++				 */
++				mtk_foe_entry_set_queue(eth, foe, 0);
++				atomic64_inc(&eth->hd_dbg.flow_install_adma);
++				goto out;
++			}
++			atomic64_inc(&eth->hd_dbg.flow_fallback_wdma);
 +		}
  		mtk_foe_entry_set_wdma(eth, foe, info.wdma_idx, info.queue,
  				       info.bss, info.wcid, info.amsdu);
  		if (mtk_is_netsys_v2_or_greater(eth)) {
-@@ -319,6 +378,7 @@
+@@ -313,12 +392,14 @@
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct net_device *idev = NULL, *odev = NULL;
++	struct net_device *xdp_wdev = NULL;
+ 	struct flow_action_entry *act;
+ 	struct mtk_flow_data data = {};
+ 	struct mtk_foe_entry foe;
  	struct mtk_flow_entry *entry;
  	int offload_type = 0;
  	int wed_index = -1;
@@ -527,14 +846,14 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ether
  	u16 addr_type = 0;
  	u16 wcid = 0;
  	u8 l4proto = 0, dsfield = 0;
-@@ -540,11 +600,14 @@
+@@ -540,11 +621,14 @@
  	}
  
  	err = mtk_flow_set_output_device(eth, &foe, odev, data.eth.h_dest,
 -					 &wed_index, &wcid);
 +					 &wed_index, &wcid,
 +					 offload_type != MTK_PPE_PKT_TYPE_BRIDGE,
-+					 &xdp_wifi);
++					 &xdp_wifi, &xdp_wdev);
  	if (err)
  		return err;
  
@@ -544,13 +863,13 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ether
  		return err;
  
  	if (offload_type == MTK_PPE_PKT_TYPE_BRIDGE)
-@@ -567,6 +630,15 @@
+@@ -567,6 +651,15 @@
  	entry->ppe_index = ppe_index;
  	entry->wcid = wcid;
  
 +	if (xdp_wifi) {
-+		entry->xdp_flow = mtk_xdp_flow_add(eth, data.eth.h_dest, odev,
-+						   ppe_index);
++		entry->xdp_flow = mtk_xdp_flow_add(eth, data.eth.h_dest,
++						   xdp_wdev, ppe_index);
 +		if (!entry->xdp_flow) {
 +			err = -ENOMEM;
 +			goto free;
@@ -560,7 +879,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ether
  	err = mtk_foe_entry_commit(eth->ppe[entry->ppe_index], entry);
  	if (err < 0)
  		goto free;
-@@ -581,6 +653,7 @@
+@@ -581,6 +674,7 @@
  clear:
  	mtk_foe_entry_clear(eth->ppe[entry->ppe_index], entry);
  free:
@@ -568,7 +887,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ether
  	kfree(entry);
  	if (wed_index >= 0)
  	    mtk_wed_flow_remove(wed_index);
-@@ -623,6 +696,7 @@
+@@ -623,6 +717,7 @@
  			       mtk_flow_ht_params);
  	if (entry->wed_index >= 0)
  		mtk_wed_flow_remove(entry->wed_index);
@@ -576,7 +895,7 @@ diff --git a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c b/drivers/net/ether
  	kfree(entry);
  
  	return 0;
-@@ -645,6 +719,16 @@
+@@ -645,6 +740,16 @@
  
  static DEFINE_MUTEX(mtk_flow_offload_mutex);
  

@@ -11,8 +11,8 @@ one counter per failure/success exit of:
 - ieee80211_8023_xmit() / ieee80211_8023_submit() / ieee80211_tx_8023(),
 - the 802.3 slow path __ieee80211_subif_start_xmit().
 
-ieee80211_if_read_sdata() buffer raised from 200 to 2048 bytes so the
-38-line dump is not truncated. Counters are per sdata (atomic64_t) and
+ieee80211_if_read_sdata() buffer raised from 200 to 1536 bytes so the
+39-line dump is not truncated. Counters are per sdata (atomic64_t) and
 updated on both the VLAN and the BSS AP sdata for the submit path.
 
 Fork-local debug instrumentation, not intended for upstream. Must be
@@ -49,7 +49,7 @@ diff --git a/net/mac80211/ieee80211_i.h b/net/mac80211/ieee80211_i.h
 diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
 --- a/net/mac80211/iface.c
 +++ b/net/mac80211/iface.c
-@@ -1108,25 +1108,35 @@
+@@ -1110,25 +1110,35 @@
  	struct ieee80211_sub_if_data *sdata = IEEE80211_DEV_TO_SUB_IF(dev);
  	int i, sent = 0;
  
@@ -89,7 +89,7 @@ diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
  
  		skb_push(skb, ETH_HLEN);
  		skb_reset_mac_header(skb);
-@@ -1136,10 +1146,14 @@
+@@ -1152,10 +1162,14 @@
  		 */
  		skb->pkt_type = PACKET_HOST;
  
@@ -344,7 +344,7 @@ diff --git a/net/mac80211/debugfs_netdev.c b/net/mac80211/debugfs_netdev.c
  		.sdata = sdata,
  	};
 -	char buf[200];
-+	char buf[2048];
++	char buf[1536];
  
  	return wiphy_locked_debugfs_read(sdata->local->hw.wiphy,
  					 file, buf, sizeof(buf),

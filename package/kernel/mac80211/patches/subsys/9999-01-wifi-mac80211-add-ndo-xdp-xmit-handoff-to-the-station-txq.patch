@@ -47,18 +47,20 @@ diff --git a/net/mac80211/debugfs.c b/net/mac80211/debugfs.c
 diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
 --- a/net/mac80211/iface.c
 +++ b/net/mac80211/iface.c
-@@ -13,8 +13,10 @@
+@@ -13,8 +13,12 @@
  #include <linux/slab.h>
  #include <linux/kernel.h>
  #include <linux/if_arp.h>
 +#include <linux/if_packet.h>
++#include <linux/ip.h>
++#include <linux/ipv6.h>
  #include <linux/netdevice.h>
  #include <net/tx_segments.h>
 +#include <net/xdp.h>
  #include <linux/rtnetlink.h>
  #include <linux/kcov.h>
  #include <net/mac80211.h>
-@@ -964,6 +966,9 @@
+@@ -964,6 +968,9 @@
  	return drv_net_setup_tc(local, sdata, dev, type, type_data);
  }
  
@@ -68,7 +70,7 @@ diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
  static const struct net_device_ops ieee80211_dataif_ops = {
  	.ndo_open		= ieee80211_open,
  	.ndo_stop		= ieee80211_stop,
-@@ -972,6 +977,7 @@
+@@ -972,6 +979,7 @@
  	.ndo_set_rx_mode	= ieee80211_set_multicast_list,
  	.ndo_set_mac_address 	= ieee80211_change_mac,
  	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
@@ -76,7 +78,7 @@ diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
  };
  
  static u16 ieee80211_monitor_select_queue(struct net_device *dev,
-@@ -1086,8 +1092,60 @@
+@@ -1086,8 +1094,74 @@
  	.ndo_set_mac_address	= ieee80211_change_mac,
  	.ndo_fill_forward_path	= ieee80211_netdev_fill_forward_path,
  	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
@@ -119,6 +121,20 @@ diff --git a/net/mac80211/iface.c b/net/mac80211/iface.c
 +		skb_push(skb, ETH_HLEN);
 +		skb_reset_mac_header(skb);
 +		skb_set_network_header(skb, ETH_HLEN);
++		if (skb->protocol == htons(ETH_P_IP)) {
++			const struct iphdr *iph =
++				(const struct iphdr *)(skb->data + ETH_HLEN);
++
++			if (skb->len >= ETH_HLEN + sizeof(*iph) &&
++			    iph->version == 4 && iph->ihl >= 5 &&
++			    skb->len >= ETH_HLEN + iph->ihl * 4)
++				skb_set_transport_header(skb,
++							 ETH_HLEN + iph->ihl * 4);
++		} else if (skb->protocol == htons(ETH_P_IPV6) &&
++			   skb->len >= ETH_HLEN + sizeof(struct ipv6hdr)) {
++			skb_set_transport_header(skb,
++						 ETH_HLEN + sizeof(struct ipv6hdr));
++		}
 +		/* eth_type_trans() flagged these as OTHERHOST (dst is the
 +		 * station, not the AP): this is a locally injected TX frame.
 +		 */
